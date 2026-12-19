@@ -4,6 +4,7 @@
 #include "ui/EqPanel.h"
 #include "ui/LyricsWidget.h"
 #include "ui/Meters.h"
+#include "ui/SettingsPanel.h"
 #include "ui/Theme.h"
 
 #include <QCloseEvent>
@@ -297,6 +298,21 @@ void MainWindow::buildUi()
     auto *bottom = new QHBoxLayout;
     auto *bottomLeft = new QHBoxLayout;
     auto *bottomRight = new QHBoxLayout;
+    auto *gearBtn = makeButton(QStringLiteral("⚙"));
+    gearBtn->setFont(theme::uiFont(16));
+    gearBtn->setFixedSize(40, 36);
+    gearBtn->setToolTip(QStringLiteral("设置"));
+    bottomLeft->addWidget(gearBtn);
+    connect(gearBtn, &QPushButton::clicked, this, [this] {
+        if (!m_settingsPanel) {
+            m_settingsPanel = new SettingsPanel(m_app, this);
+            connect(m_settingsPanel, &SettingsPanel::openEqRequested, this,
+                    &MainWindow::openEqPanel);
+        }
+        m_settingsPanel->show();
+        m_settingsPanel->raise();
+        m_settingsPanel->activateWindow();
+    });
     m_vocalBtn = makeButton(QStringLiteral("VOCAL"));
     m_eqBtn = makeButton(QStringLiteral("EQ OFF"));
     bottomLeft->addWidget(m_vocalBtn);
@@ -309,7 +325,7 @@ void MainWindow::buildUi()
     bottomLeft->addWidget(m_rateLabel);
     auto *bottomLeftW = new QWidget;
     bottomLeftW->setLayout(bottomLeft);
-    bottomLeftW->setFixedWidth(470);
+    bottomLeftW->setFixedWidth(512);
     bottom->addWidget(bottomLeftW);
     bottom->addStretch(1);
     auto *prevBtn = makeButton(QStringLiteral("⏮"));
@@ -337,7 +353,7 @@ void MainWindow::buildUi()
     bottomRight->addWidget(m_volume);
     auto *bottomRightW = new QWidget;
     bottomRightW->setLayout(bottomRight);
-    bottomRightW->setFixedWidth(470);
+    bottomRightW->setFixedWidth(512);
     bottom->addWidget(bottomRightW);
     root->addLayout(bottom);
 
@@ -394,7 +410,11 @@ void MainWindow::connectSignals()
         if (p->duration() > 0)
             p->seek(ratio * p->duration());
     });
-    connect(m_lyrics, &LyricsWidget::seekRequested, player, &PlayerEngine::seek);
+    connect(m_lyrics, &LyricsWidget::seekRequested, this,
+            [this](double sec) {
+                m_app->player()->seek(
+                    qMax(0.0, sec - m_app->lyricsOffsetMs() / 1000.0));
+            });
     connect(m_waveform, &WaveformScanner::peaksChanged, this, [this] {
         m_wave->setPeaks(m_waveform->peaks());
     });
@@ -403,13 +423,7 @@ void MainWindow::connectSignals()
     });
     connect(m_vocalBtn, &QPushButton::clicked, player,
             &PlayerEngine::toggleVocal);
-    connect(m_eqBtn, &QPushButton::clicked, this, [this] {
-        if (!m_eqPanel)
-            m_eqPanel = new EqPanel(m_app->player(), this);
-        m_eqPanel->show();
-        m_eqPanel->raise();
-        m_eqPanel->activateWindow();
-    });
+    connect(m_eqBtn, &QPushButton::clicked, this, &MainWindow::openEqPanel);
     connect(player, &PlayerEngine::eqChanged, this, [this] {
         PlayerEngine *p = m_app->player();
         const bool vocal = p->eqEnabled() && p->eqPreset() == 1;
@@ -426,8 +440,26 @@ void MainWindow::connectSignals()
                              "padding:4px 10px;}")
             : theme::buttonStyle());
     });
+    connect(m_app, &AppController::settingsChanged, this,
+            &MainWindow::applySettings);
+    applySettings();
     m_volume->setValue(int(player->volume() * 100));
     m_waveform->scan(player->currentPath());
+}
+
+void MainWindow::applySettings()
+{
+    m_lyrics->setFontSize(m_app->lyricsFontSize());
+    m_lyrics->setCurrentColor(QColor(m_app->lyricsColor()));
+}
+
+void MainWindow::openEqPanel()
+{
+    if (!m_eqPanel)
+        m_eqPanel = new EqPanel(m_app->player(), this);
+    m_eqPanel->show();
+    m_eqPanel->raise();
+    m_eqPanel->activateWindow();
 }
 
 void MainWindow::loadCover(const QString &path, const QByteArray &data)
@@ -565,7 +597,7 @@ void MainWindow::onMeterTick()
         m_timeLabel->setText(theme::fmtTime(pos));
         if (p->duration() > 0)
             m_wave->setProgress(pos / p->duration());
-        m_app->lyrics()->setPosition(pos);
+        m_app->lyrics()->setPosition(pos + m_app->lyricsOffsetMs() / 1000.0);
         return;
     }
     const QVariantList levels = p->getLevels();
@@ -581,7 +613,7 @@ void MainWindow::onMeterTick()
     m_timeLabel->setText(theme::fmtTime(pos));
     if (p->duration() > 0)
         m_wave->setProgress(pos / p->duration());
-    m_app->lyrics()->setPosition(pos);
+    m_app->lyrics()->setPosition(pos + m_app->lyricsOffsetMs() / 1000.0);
 }
 
 void MainWindow::closeEvent(QCloseEvent *e)

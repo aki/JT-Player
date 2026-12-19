@@ -20,6 +20,7 @@ class WaveformWidget;
 class DiscWidget;
 class LyricsWidget;
 class EqPanel;
+class SettingsPanel;
 
 class MainWindow : public QMainWindow
 {
@@ -45,6 +46,8 @@ private:
     void loadCover(const QString &path, const QByteArray &data);
     void updateMeterTimer();   // 仅播放+可见才跑 20fps
     void onMeterTick();
+    void applySettings();      // 歌词字号/颜色立即生效
+    void openEqPanel();
 
     AppController *m_app;
     WaveformScanner *m_waveform;
@@ -79,6 +82,7 @@ private:
     QPushButton *m_vocalBtn = nullptr;
     QPushButton *m_eqBtn = nullptr;
     EqPanel *m_eqPanel = nullptr;
+    SettingsPanel *m_settingsPanel = nullptr;
     QSlider *m_volume = nullptr;
     QString m_coverKeyLoaded;
     QPixmap m_coverPixmap; // 缩放后封面（<=640），背景/缩略图共用

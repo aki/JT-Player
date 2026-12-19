@@ -35,7 +35,7 @@ AppController::AppController(QObject *parent)
     connect(&m_onlineLyrics, &OnlineLyrics::lyricsReady, this,
             [this](const QString &lrc, const QString &label) {
                 if (m_lyrics.loadFromText(lrc, label))
-                    m_lyrics.setPosition(m_player.position());
+                    applyLyricsPosition();
                 else
                     m_lyrics.setStatusLabel(QStringLiteral("未找到歌词"));
             });
@@ -49,25 +49,11 @@ AppController::AppController(QObject *parent)
         m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
                                    m_player.artist(), m_player.album(),
                                    m_player.duration());
-        m_onlineLyrics.cancel(); // 丢弃上一首的在途搜索
-        const bool local = m_lyrics.loadForTrack(m_player.currentPath());
-        if (!local) {
-            const QString embedded = m_player.embeddedLyrics();
-            const bool hasEmbedded = !embedded.trimmed().isEmpty()
-                && m_lyrics.loadFromText(embedded,
-                                         QStringLiteral("内嵌歌词"));
-            if (!hasEmbedded) {
-                m_lyrics.clear();
-                m_lyrics.setStatusLabel(QStringLiteral("搜索歌词…"));
-                m_onlineLyrics.fetch(currentTitle(), currentArtist());
-            }
-        }
-        m_lyrics.setPosition(m_player.position());
+        loadLyricsForCurrent();
         emit currentChanged();
     });
-    connect(&m_player, &PlayerEngine::positionChanged, this, [this] {
-        m_lyrics.setPosition(m_player.position());
-    });
+    connect(&m_player, &PlayerEngine::positionChanged, this,
+            [this] { applyLyricsPosition(); });
 
     // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多
     m_saveTimer.setInterval(5000);
@@ -125,6 +111,74 @@ void AppController::cycleRepeatMode()
     case RepeatMode::RepeatOne: setRepeatMode(RepeatMode::Shuffle); break;
     case RepeatMode::Shuffle: setRepeatMode(RepeatMode::ListLoop); break;
     }
+}
+
+void AppController::applyLyricsPosition()
+{
+    m_lyrics.setPosition(m_player.position() + m_lyricsOffsetMs / 1000.0);
+}
+
+void AppController::loadLyricsForCurrent()
+{
+    m_onlineLyrics.cancel(); // 丢弃上一首/上次的在途搜索
+    const bool local = m_lyrics.loadForTrack(m_player.currentPath());
+    if (!local) {
+        const QString embedded = m_player.embeddedLyrics();
+        const bool hasEmbedded = !embedded.trimmed().isEmpty()
+            && m_lyrics.loadFromText(embedded, QStringLiteral("内嵌歌词"));
+        if (!hasEmbedded) {
+            m_lyrics.clear();
+            if (m_onlineLyricsEnabled) {
+                m_lyrics.setStatusLabel(QStringLiteral("搜索歌词…"));
+                m_onlineLyrics.fetch(currentTitle(), currentArtist());
+            } else {
+                m_lyrics.setStatusLabel(QStringLiteral("在线歌词已关闭"));
+            }
+        }
+    }
+    applyLyricsPosition();
+}
+
+void AppController::setLyricsFontSize(int px)
+{
+    px = qBound(14, px, 40);
+    if (m_lyricsFontSize == px)
+        return;
+    m_lyricsFontSize = px;
+    emit settingsChanged();
+    m_saveDebounce.start();
+}
+
+void AppController::setLyricsColor(const QString &color)
+{
+    if (color.isEmpty() || m_lyricsColor == color)
+        return;
+    m_lyricsColor = color;
+    emit settingsChanged();
+    saveState();
+}
+
+void AppController::setLyricsOffsetMs(int ms)
+{
+    ms = qBound(-5000, ms, 5000);
+    if (m_lyricsOffsetMs == ms)
+        return;
+    m_lyricsOffsetMs = ms;
+    applyLyricsPosition(); // 立即按新偏移定位当前行
+    emit settingsChanged();
+    m_saveDebounce.start();
+}
+
+void AppController::setOnlineLyricsEnabled(bool enabled)
+{
+    if (m_onlineLyricsEnabled == enabled)
+        return;
+    m_onlineLyricsEnabled = enabled;
+    emit settingsChanged();
+    saveState();
+    // 当前曲没歌词时立即按新开关重走一遍（开=搜索，关=取消并提示）
+    if (!m_player.currentPath().isEmpty() && !m_lyrics.hasLyrics())
+        loadLyricsForCurrent();
 }
 
 int AppController::nextIndex(bool manual) const
@@ -235,6 +289,10 @@ void AppController::saveState() const
     for (int i = 0; i < eq::kBandCount; ++i)
         gains.append(m_player.eqGain(i));
     root[QStringLiteral("eqGains")] = gains;
+    root[QStringLiteral("lyricsFontSize")] = m_lyricsFontSize;
+    root[QStringLiteral("lyricsColor")] = m_lyricsColor;
+    root[QStringLiteral("lyricsOffsetMs")] = m_lyricsOffsetMs;
+    root[QStringLiteral("onlineLyricsEnabled")] = m_onlineLyricsEnabled;
 
     QDir().mkpath(QFileInfo(m_statePath).absolutePath());
     QFile f(m_statePath);
@@ -280,6 +338,18 @@ void AppController::restoreState()
                     .toLatin1().constData()),
             gains);
     }
+
+    m_lyricsFontSize = qBound(14,
+        root.value(QStringLiteral("lyricsFontSize")).toInt(24), 40);
+    const QString color =
+        root.value(QStringLiteral("lyricsColor")).toString();
+    if (!color.isEmpty())
+        m_lyricsColor = color;
+    m_lyricsOffsetMs = qBound(-5000,
+        root.value(QStringLiteral("lyricsOffsetMs")).toInt(0), 5000);
+    m_onlineLyricsEnabled =
+        root.value(QStringLiteral("onlineLyricsEnabled")).toBool(true);
+    emit settingsChanged();
 
     // 断点续播：恢复当前曲并定位到上次位置，暂停状态等用户按播放
     const int cur = m_playlist.currentIndex();

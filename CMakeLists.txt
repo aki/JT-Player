@@ -251,7 +251,9 @@ qt_add_executable(jt-player-qt
     src/ui/MainWindow.cpp
     src/ui/MainWindow.h
     src/ui/EqPanel.cpp
-    src/ui/EqPanel.h)
+    src/ui/EqPanel.h
+    src/ui/SettingsPanel.cpp
+    src/ui/SettingsPanel.h)
 target_link_libraries(jt-player-qt PRIVATE
     player_engine Qt6::Gui Qt6::Widgets)
 set_target_properties(jt-player-qt PROPERTIES

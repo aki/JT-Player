@@ -31,6 +31,11 @@ public:
     PlaylistModel *playlist() { return &m_playlist; }
     LyricsModel *lyrics() { return &m_lyrics; }
     RepeatMode repeatMode() const { return m_repeat; }
+    // 设置（齿轮面板）：歌词字号/当前行颜色/时间偏移/在线歌词开关
+    int lyricsFontSize() const { return m_lyricsFontSize; }
+    QString lyricsColor() const { return m_lyricsColor; }
+    int lyricsOffsetMs() const { return m_lyricsOffsetMs; }
+    bool onlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
     QString currentTitle() const;
     QString currentArtist() const;
     QString currentAlbum() const;
@@ -44,6 +49,10 @@ public:
 public slots:
     void setRepeatMode(RepeatMode mode);
     void cycleRepeatMode();
+    void setLyricsFontSize(int px);
+    void setLyricsColor(const QString &color); // "#RRGGBB"
+    void setLyricsOffsetMs(int ms);
+    void setOnlineLyricsEnabled(bool enabled);
     void playAtRow(int row);          // 双击列表行
     void playAtIndex(int sourceIndex);
     void playNext();
@@ -56,11 +65,15 @@ public slots:
 signals:
     void repeatModeChanged();
     void currentChanged();
+    void settingsChanged();
 
 private slots:
     void onPlaybackFinished();
 
 private:
+    void loadLyricsForCurrent(); // 本地 > 内嵌 > 在线（开关关则不搜）
+    void applyLyricsPosition();  // 播放位置 + 用户偏移 -> 歌词当前行
+
     PlayerEngine m_player;
     PlaylistModel m_playlist;
     LyricsModel m_lyrics;
@@ -70,4 +83,8 @@ private:
     QTimer m_saveTimer;
     QTimer m_saveDebounce;
     bool m_restoring = false;
+    int m_lyricsFontSize = 24;
+    QString m_lyricsColor = QStringLiteral("#3DDBD9"); // theme::signal
+    int m_lyricsOffsetMs = 0;
+    bool m_onlineLyricsEnabled = true;
 };

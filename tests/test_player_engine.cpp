@@ -395,6 +395,10 @@ private slots:
             app.playlist()->setCurrentIndex(1);
             app.setRepeatMode(AppController::RepeatMode::Shuffle);
             app.player()->setVolume(0.33);
+            app.setLyricsFontSize(30);
+            app.setLyricsColor(QStringLiteral("#D4A84B"));
+            app.setLyricsOffsetMs(-500);
+            app.setOnlineLyricsEnabled(false);
             app.saveState();
         }
         AppController restored;
@@ -405,6 +409,10 @@ private slots:
         QCOMPARE(restored.playlist()->currentIndex(), 1);
         QCOMPARE(restored.repeatMode(), AppController::RepeatMode::Shuffle);
         QCOMPARE(restored.player()->volume(), 0.33);
+        QCOMPARE(restored.lyricsFontSize(), 30);
+        QCOMPARE(restored.lyricsColor(), QStringLiteral("#D4A84B"));
+        QCOMPARE(restored.lyricsOffsetMs(), -500);
+        QVERIFY(!restored.onlineLyricsEnabled());
     }
     void eqPresetsAndClamp()
     {

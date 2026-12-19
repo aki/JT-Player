@@ -35,6 +35,18 @@ void LyricsWidget::setPlaying(bool playing)
 {
     if (m_playing != playing) { m_playing = playing; update(); }
 }
+void LyricsWidget::setFontSize(int px)
+{
+    px = qBound(14, px, 40);
+    if (m_fontSize != px) { m_fontSize = px; update(); }
+}
+void LyricsWidget::setCurrentColor(const QColor &color)
+{
+    if (color.isValid() && m_currentColor != color) {
+        m_currentColor = color;
+        update();
+    }
+}
 void LyricsWidget::resizeEvent(QResizeEvent *) { rebuildBackground(); }
 void LyricsWidget::rebuildBackground()
 {
@@ -88,7 +100,7 @@ void LyricsWidget::paintEvent(QPaintEvent *)
     }
     const auto &lines = m_model->lines();
     const int cur = (std::max)(0, m_model->currentIndex());
-    const int lineH = 34;
+    const int lineH = m_fontSize + 12;
     const int visible = height() / lineH + 2;
     const int start = std::clamp(cur - visible / 2, 0,
                                  (std::max)(0, int(lines.size()) - visible));
@@ -96,13 +108,13 @@ void LyricsWidget::paintEvent(QPaintEvent *)
         const int y = height() / 2 + (i - cur) * lineH - lineH / 2;
         const int dist = std::abs(i - cur);
         if (i == cur) {
-            p.setPen(theme::signal());
-            p.setFont(theme::uiFont(24, true));
+            p.setPen(m_currentColor);
+            p.setFont(theme::uiFont(m_fontSize, true));
         } else {
             QColor c = theme::ink();
             c.setAlpha(std::clamp(200 - dist * 28, 60, 200));
             p.setPen(c);
-            p.setFont(theme::uiFont(16));
+            p.setFont(theme::uiFont(qMax(12, m_fontSize * 2 / 3)));
         }
         p.drawText(QRect(30, y, width() - 60, lineH),
                    Qt::AlignCenter, lines[i].text);
@@ -112,7 +124,7 @@ void LyricsWidget::mousePressEvent(QMouseEvent *e)
 {
     if (!m_model || !m_model->hasLyrics())
         return;
-    const int lineH = 34;
+    const int lineH = m_fontSize + 12;
     const int cur = (std::max)(0, m_model->currentIndex());
     const int idx = cur + int(std::lround(
         double(e->pos().y() - height() / 2) / lineH));
