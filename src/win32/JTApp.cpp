@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <d2d1helper.h> // D2D1::ColorF/RectF 等辅助函数
-#include <windowsx.h> // TrackMouseEvent 等窗口辅助声明
+// 不要包含 windowsx.h：它的 Get/SetWindowLongPtr 等宏会污染
+// LONG_PTR/WNDPROC 转换（MSVC 报 C2632 'long' followed by 'long'、
+// C2440 LONG_PTR 与 WNDPROC 无法转换）。TrackMouseEvent 声明在
+// winuser.h，windows.h 已包含，无需 windowsx.h。
 #include <dwrite.h>
 #include <wincodec.h>
 
@@ -180,11 +183,14 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchEditId)),
         instance, nullptr);
     if (m_searchEdit) {
-        ::SetWindowLongPtrW(m_searchEdit, GWLP_USERDATA,
-                          reinterpret_cast<LONG_PTR>(this));
-        m_searchEditOldProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
-            m_searchEdit, GWLP_WNDPROC,
-            reinterpret_cast<LONG_PTR>(&JTApp::searchEditProc)));
+        ::SetWindowLongPtrW(
+            m_searchEdit, GWLP_USERDATA,
+            static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(this)));
+        m_searchEditOldProc = reinterpret_cast<WNDPROC>(static_cast<INT_PTR>(
+            ::SetWindowLongPtrW(
+                m_searchEdit, GWLP_WNDPROC,
+                static_cast<LONG_PTR>(
+                    reinterpret_cast<INT_PTR>(&JTApp::searchEditProc)))));
         ::SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"搜索歌曲 / 歌手"));
     }
@@ -222,9 +228,12 @@ LRESULT CALLBACK JTApp::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_NCCREATE) {
         auto *cs = reinterpret_cast<CREATESTRUCTW *>(lp);
         self = static_cast<JTApp *>(cs->lpCreateParams);
-        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        ::SetWindowLongPtrW(
+            hwnd, GWLP_USERDATA,
+            static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(self)));
     } else {
-        self = reinterpret_cast<JTApp *>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        self = reinterpret_cast<JTApp *>(static_cast<INT_PTR>(
+            ::GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
     }
     if (self)
         return self->handleMessage(hwnd, msg, wp, lp);
@@ -233,7 +242,8 @@ LRESULT CALLBACK JTApp::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 LRESULT CALLBACK JTApp::searchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto *self = reinterpret_cast<JTApp *>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto *self = reinterpret_cast<JTApp *>(static_cast<INT_PTR>(
+        ::GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
     if (self)
         return self->handleSearchMessage(hwnd, msg, wp, lp);
     return ::DefWindowProcW(hwnd, msg, wp, lp);
@@ -245,8 +255,9 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // 恢复原窗口过程，避免 EDIT 销毁后残留子类化指针。
         WNDPROC oldProc = m_searchEditOldProc;
         m_searchEditOldProc = nullptr;
-        ::SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
-                            reinterpret_cast<LONG_PTR>(oldProc));
+        ::SetWindowLongPtrW(
+            hwnd, GWLP_WNDPROC,
+            static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(oldProc)));
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return ::CallWindowProcW(oldProc, hwnd, msg, wp, lp);
     }
