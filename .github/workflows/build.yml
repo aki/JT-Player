@@ -1,0 +1,48 @@
+name: Build (Qt)
+
+on:
+  push:
+    branches: [qt-rewrite]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.8
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: Configure (CMake + MSVC, x64)
+        run: cmake -S . -B build -A x64
+
+      - name: Build (Release)
+        run: cmake --build build --config Release
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:QT_ROOT_DIR\bin;$env:PATH"
+          build\Release\test_player_engine.exe
+
+      - name: Package (windeployqt + zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "build\Release\JT Player.exe" dist\
+          Copy-Item build\Release\bass.dll dist\
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml "dist\JT Player.exe"
+          Compress-Archive -Path dist\* -DestinationPath JT-Player-Qt-win-x64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JT-Player-Qt-win-x64
+          path: JT-Player-Qt-win-x64.zip
+          if-no-files-found: error
