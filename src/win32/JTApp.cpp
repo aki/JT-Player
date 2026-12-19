@@ -1,7 +1,11 @@
-#include "win32/JTApp.h"
-
+// windows.h 必须最先（JTApp.h 内亦然），且目标版本宏由 CMake 定义
+// WINVER/_WIN32_WINNT/NTDDI_VERSION=Win10，避免 SDK 头文件按低版本
+// 裁掉 D2D1CreateFactory/DWriteCreateFactory 声明。
+#include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+
+#include "win32/JTApp.h"
 
 #include <string>
 
@@ -31,9 +35,13 @@ int JTApp::run(HINSTANCE instance, int showCmd)
             theme::loadFromFile(m_theme, dir.substr(0, slash) + L"\\skins\\default.json");
     }
 
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &m_d2dFactory)))
+    // 显式全局四参版 + GetAddressOf：不用 d2d1.h 的模板重载
+    // （&ComPtr 推导不出 Factory 类型），也不依赖无限定查找。
+    if (FAILED(::D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                   __uuidof(ID2D1Factory), nullptr,
+                                   reinterpret_cast<void **>(m_d2dFactory.GetAddressOf()))))
         return 1;
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+    if (FAILED(::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
                                    __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown **>(m_dwriteFactory.GetAddressOf()))))
         return 1;

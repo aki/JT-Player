@@ -5,7 +5,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # bass.h 引入 <wtypes.h>，Windows min/max 宏会污染 std::min/std::max（C2589）。
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
 add_compile_options(/utf-8)
 
 # 静态 CRT：单 exe 不依赖 VC++ 运行库
