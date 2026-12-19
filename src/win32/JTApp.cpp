@@ -8,6 +8,7 @@
 // C2440 LONG_PTR 与 WNDPROC 无法转换）。TrackMouseEvent 声明在
 // winuser.h，windows.h 已包含，无需 windowsx.h。
 #include <dwrite.h>
+#include <dwmapi.h> // 无边框窗口的 DWM 阴影/圆角
 #include <wincodec.h>
 
 #include "win32/JTApp.h"
@@ -33,8 +34,11 @@
 namespace {
 constexpr wchar_t kWindowClass[] = L"JTPlayerWin32Main";
 constexpr UINT_PTR kTickTimerId = 1;
-constexpr UINT kTickIntervalMs = 50;
+constexpr UINT kTickIntervalMs = 50; // 20fps：仪表刷新节拍
 constexpr int kSearchEditId = 1001;
+// 波形扫描完成/状态变化：扫描线程只 PostMessage，UI 线程再读结果
+constexpr UINT kWaveformReadyMsg = WM_APP + 1;
+constexpr int kSpectrumBands = 32;
 
 D2D1_COLOR_F toD2D(const theme::Color &c, float alpha = 1.0f)
 {
@@ -143,6 +147,18 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     };
     m_controller.setEvents(std::move(controllerEvents));
 
+    // 波形扫描事件可能在扫描线程触发：只投递消息，绝不直接碰 UI。
+    WaveformScanner::Events waveEvents;
+    waveEvents.onPeaksChanged = [this] {
+        if (m_hwnd)
+            ::PostMessageW(m_hwnd, kWaveformReadyMsg, 0, 0);
+    };
+    waveEvents.onScanningChanged = [this] {
+        if (m_hwnd)
+            ::PostMessageW(m_hwnd, kWaveformReadyMsg, 1, 0);
+    };
+    m_waveScanner.setEvents(std::move(waveEvents));
+
     LyricsModel::Events lyricsEvents;
     lyricsEvents.onLyricsChanged = [this] {
         m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
@@ -171,6 +187,11 @@ int JTApp::run(HINSTANCE instance, int showCmd)
                              nullptr, nullptr, instance, this);
     if (!m_hwnd)
         return 1;
+    // 去掉原生标题栏：保留 WS_OVERLAPPEDWINDOW（贴边吸附/最大化/任务栏
+    // 行为不变），WM_NCCALCSIZE 把客户区扩到整个窗口，顶栏自绘按钮。
+    applyFrameStyle();
+    ::SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
     const UINT windowDpi = ::GetDpiForWindow(m_hwnd);
     if (windowDpi > 0)
@@ -300,6 +321,72 @@ void JTApp::invalidate() const
         ::InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void JTApp::invalidateRect(const D2D1_RECT_F &rect) const
+{
+    if (!m_hwnd || rectWidth(rect) <= 0.0f || rectHeight(rect) <= 0.0f)
+        return;
+    RECT rc = {static_cast<LONG>(std::floor(rect.left)) - 2,
+               static_cast<LONG>(std::floor(rect.top)) - 2,
+               static_cast<LONG>(std::ceil(rect.right)) + 2,
+               static_cast<LONG>(std::ceil(rect.bottom)) + 2};
+    ::InvalidateRect(m_hwnd, &rc, FALSE);
+}
+
+void JTApp::applyFrameStyle()
+{
+    if (!m_hwnd)
+        return;
+    // 顶部延伸 1px 帧：保留 DWM 投影（无边框窗口没这步就没有阴影）
+    const MARGINS margins = {0, 0, 1, 0};
+    ::DwmExtendFrameIntoClientArea(m_hwnd, &margins);
+    // Win11 圆角（旧系统忽略失败）
+    const DWORD cornerPreference = 2; // DWMWCP_ROUND
+    ::DwmSetWindowAttribute(m_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                            &cornerPreference, sizeof(cornerPreference));
+}
+
+LRESULT JTApp::hitTestFrame(HWND hwnd, LPARAM lp)
+{
+    POINT pt = {static_cast<short>(LOWORD(lp)),
+                static_cast<short>(HIWORD(lp))};
+    ::ScreenToClient(hwnd, &pt);
+    const float x = static_cast<float>(pt.x);
+    const float y = static_cast<float>(pt.y);
+    const Layout layout = computeLayout();
+
+    // 标题栏按钮优先于缩放边（右上角归关闭按钮，与原生一致）
+    if (y < layout.topBar.bottom &&
+        x >= layout.topBar.right - dip(46.0) * 3.0f)
+        return HTCLIENT;
+    if (!::IsZoomed(hwnd)) {
+        const float border = std::max(dip(6.0), 6.0f);
+        const bool left = x < border;
+        const bool right = x >= layout.client.right - border;
+        const bool top = y < border;
+        const bool bottom = y >= layout.client.bottom - border;
+        if (top && left)
+            return HTTOPLEFT;
+        if (top && right)
+            return HTTOPRIGHT;
+        if (bottom && left)
+            return HTBOTTOMLEFT;
+        if (bottom && right)
+            return HTBOTTOMRIGHT;
+        if (left)
+            return HTLEFT;
+        if (right)
+            return HTRIGHT;
+        if (top)
+            return HTTOP;
+        if (bottom)
+            return HTBOTTOM;
+    }
+    // 顶栏空白区 = 标题栏：系统负责拖动、贴边吸附、双击最大化/还原
+    if (contains(layout.topBar, x, y))
+        return HTCAPTION;
+    return HTCLIENT;
+}
+
 void JTApp::showNotice(const std::wstring &text)
 {
     m_notice = text;
@@ -361,18 +448,18 @@ JTApp::Layout JTApp::computeLayout() const
                               layout.left.right - pad,
                               layout.search.top - spacing);
 
-    const float meterH = dip(54.0);
-    const float waveformH = dip(72.0);
-    layout.waveformPlaceholder = D2D1::RectF(
+    const float meterH = dip(66.0);
+    const float waveformH = dip(78.0);
+    layout.waveform = D2D1::RectF(
         layout.center.left, layout.center.bottom - waveformH,
         layout.center.right, layout.center.bottom);
-    layout.meterPlaceholder = D2D1::RectF(
+    layout.vuMeters = D2D1::RectF(
         layout.center.left,
-        layout.waveformPlaceholder.top - spacing - meterH,
-        layout.center.right, layout.waveformPlaceholder.top - spacing);
+        layout.waveform.top - spacing - meterH,
+        layout.center.right, layout.waveform.top - spacing);
     layout.lyricsStage = D2D1::RectF(
         layout.center.left, layout.center.top, layout.center.right,
-        layout.meterPlaceholder.top - spacing);
+        layout.vuMeters.top - spacing);
 
     y = layout.right.top + pad;
     layout.rightCover = D2D1::RectF(layout.right.left + pad, y,
@@ -462,6 +549,22 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
         repeatLabel = L"随机播放";
     bottomButton(ButtonId::Repeat, x, transportWidths[3], repeatLabel,
                  m_controller.repeatMode() != AppController::RepeatMode::ListLoop);
+
+    // 自绘标题栏按钮：顶栏右端三连（最小化/最大化-还原/关闭），
+    // 与原生标题栏同宽 46dip，贴窗口右上角。
+    const ButtonId captionIds[] = {ButtonId::Minimize, ButtonId::Maximize,
+                                   ButtonId::Close};
+    const float captionW = dip(46.0);
+    for (int i = 0; i < 3; ++i) {
+        Button b;
+        b.id = captionIds[i];
+        b.rect = D2D1::RectF(
+            layout.topBar.right - captionW * static_cast<float>(3 - i),
+            layout.topBar.top,
+            layout.topBar.right - captionW * static_cast<float>(2 - i),
+            layout.topBar.bottom);
+        buttons.push_back(std::move(b));
+    }
     return buttons;
 }
 
@@ -766,28 +869,462 @@ void JTApp::drawCover(const D2D1_RECT_F &rect, bool darkened)
         fillRect(rect, m_theme.colors.bg, 0.72f);
 }
 
-void JTApp::drawPlaceholder(const D2D1_RECT_F &rect, const std::wstring &title,
-                            const std::wstring &detail)
+void JTApp::drawPanelTitle(const D2D1_RECT_F &rect, const std::wstring &title,
+                           const std::wstring &rightText)
 {
-    fillRoundRect(rect, m_theme.colors.panel, 0.92f);
-    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
     const float pad = dip(m_theme.metrics.padding);
     drawText(title,
-             D2D1::RectF(rect.left + pad, rect.top + dip(4.0),
-                         rect.right - pad, rect.top + dip(28.0)),
+             D2D1::RectF(rect.left + pad, rect.top + dip(3.0),
+                         rect.right - pad, rect.top + dip(25.0)),
              m_formats.monoLeft.Get(), m_theme.colors.signal);
-    if (!detail.empty()) {
-        drawText(detail,
-                 D2D1::RectF(rect.left + pad, rect.top + dip(26.0),
-                             rect.right - pad, rect.bottom - dip(4.0)),
-                 m_formats.smallCenter.Get(), m_theme.colors.muted);
+    if (!rightText.empty()) {
+        drawText(rightText,
+                 D2D1::RectF(rect.left + pad, rect.top + dip(3.0),
+                             rect.right - pad, rect.top + dip(25.0)),
+                 m_formats.monoRight.Get(), m_theme.colors.muted);
     }
+}
+
+void JTApp::updateMeters(double dtSeconds)
+{
+    PlayerEngine *player = m_controller.player();
+    const bool playing = player->playing();
+    const double dt = std::clamp(dtSeconds, 0.001, 0.25);
+    const std::array<double, 2> levels =
+        playing ? player->getLevels() : std::array<double, 2>{0.0, 0.0};
+
+    for (int ch = 0; ch < 2; ++ch) {
+        const double norm = visual::levelToNormalized(levels[ch], -40.0, 0.0);
+        if (norm >= m_vuLevel[ch]) {
+            m_vuLevel[ch] = norm; // 上升即时跟随
+        } else {
+            const double fall = playing ? dt * 0.9 : dt * 2.2;
+            m_vuLevel[ch] = std::max(norm, m_vuLevel[ch] - fall);
+        }
+        m_vuPeak[ch].update(m_vuLevel[ch], playing ? 30 : 0,
+                            playing ? 0.008 : 0.05);
+        const double needleTarget = playing
+            ? visual::dbToNormalized(visual::levelToDb(levels[ch], -30.0),
+                                     -30.0, 0.0)
+            : 0.0;
+        m_needle[ch].step(needleTarget, dt);
+    }
+
+    const std::vector<double> raw =
+        playing ? player->getSpectrum(kSpectrumBands) : std::vector<double>();
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        const double value = i < static_cast<int>(raw.size()) ? raw[i] : 0.0;
+        if (value >= m_spectrum[i]) {
+            m_spectrum[i] = value;
+        } else {
+            const double fall = playing ? dt * 0.85 : dt * 2.6;
+            m_spectrum[i] = std::max(value, m_spectrum[i] - fall);
+        }
+        m_spectrumPeak[i].update(m_spectrum[i], playing ? 24 : 0,
+                                 playing ? 0.01 : 0.06);
+    }
+
+    if (playing) {
+        m_discAngle += dt * 1.4;
+        if (m_discAngle > 6.283185307179586)
+            m_discAngle -= 6.283185307179586;
+    }
+}
+
+bool JTApp::metersSettled() const
+{
+    for (int ch = 0; ch < 2; ++ch) {
+        if (m_vuLevel[ch] > 0.002 || m_vuPeak[ch].peak > 0.02 ||
+            std::abs(m_needle[ch].angle) > 0.004 ||
+            std::abs(m_needle[ch].velocity) > 0.02)
+            return false;
+    }
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        if (m_spectrum[i] > 0.002 || m_spectrumPeak[i].peak > 0.02)
+            return false;
+    }
+    return true;
+}
+
+void JTApp::ensureWaveformScan()
+{
+    const std::wstring path = m_controller.player()->currentPath();
+    if (path == m_wavePath)
+        return;
+    m_wavePath = path;
+    m_wavePeaks.clear();
+    m_waveScanning = !path.empty();
+    m_waveScanner.scan(path); // 缓存命中同步出结果，事件经 PostMessage 回来
+    invalidateRect(m_layout.waveform);
+}
+
+void JTApp::seekWaveformAt(float x, bool finalSeek)
+{
+    PlayerEngine *player = m_controller.player();
+    if (player->duration() <= 0.0)
+        return;
+    const float pad = dip(m_theme.metrics.padding);
+    const float left = m_layout.waveform.left + pad;
+    const float width = std::max(1.0f, rectWidth(m_layout.waveform) - pad * 2);
+    const double ratio =
+        std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0);
+    m_waveHoverRatio = ratio;
+    // 拖动中节流 seek（FFmpeg 格式 seek 要重建流），松手时落最终位置
+    const ULONGLONG now = GetTickCount64();
+    if (!finalSeek && now - m_lastWaveSeekMs < 150)
+        return;
+    m_lastWaveSeekMs = now;
+    player->seek(ratio * player->duration());
+    invalidateRect(m_layout.waveform);
+    invalidateRect(m_layout.bottomBar);
+}
+
+void JTApp::drawVuMeters(const Layout &layout)
+{
+    const D2D1_RECT_F rect = layout.vuMeters;
+    fillRoundRect(rect, m_theme.colors.panel, 0.92f);
+    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+
+    const double peakDb = -40.0 + std::max(m_vuLevel[0], m_vuLevel[1]) * 40.0;
+    std::wstring readout = L"— dB";
+    if (m_controller.player()->playing() && peakDb > -39.5) {
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"%.1f dB", peakDb);
+        readout = buf;
+    }
+    drawPanelTitle(rect, L"POWER · DUAL VU METERS", readout);
+
+    const float pad = dip(m_theme.metrics.padding);
+    const float labelW = dip(16.0);
+    const float barLeft = rect.left + pad + labelW;
+    const float barRight = rect.right - pad;
+    const float barWidth = std::max(1.0f, barRight - barLeft);
+    const int segments = std::max(10, static_cast<int>(barWidth / dip(7.0)));
+    const float segmentW = barWidth / static_cast<float>(segments);
+    const double midStart = visual::dbToNormalized(-12.0, -40.0, 0.0);
+    const double highStart = visual::dbToNormalized(-3.0, -40.0, 0.0);
+    const wchar_t *channelLabels[] = {L"L", L"R"};
+
+    for (int ch = 0; ch < 2; ++ch) {
+        const float barTop = rect.top + dip(27.0) + ch * dip(15.0);
+        const float barBottom = barTop + dip(10.0);
+        drawText(channelLabels[ch],
+                 D2D1::RectF(rect.left + pad, barTop - dip(3.0),
+                             barLeft - dip(2.0), barBottom + dip(3.0)),
+                 m_formats.monoLeft.Get(),
+                 m_controller.player()->playing() ? m_theme.colors.signal
+                                                  : m_theme.colors.muted);
+        for (int i = 0; i < segments; ++i) {
+            const double centerNorm =
+                (static_cast<double>(i) + 0.5) / segments;
+            theme::Color color = m_theme.colors.meterLow;
+            if (centerNorm >= highStart)
+                color = m_theme.colors.meterHigh;
+            else if (centerNorm >= midStart)
+                color = m_theme.colors.meterMid;
+            const bool lit = centerNorm <= m_vuLevel[ch];
+            const float x = barLeft + i * segmentW;
+            fillRect(D2D1::RectF(x + dip(0.5), barTop,
+                                 x + segmentW - dip(0.5), barBottom),
+                     color, lit ? 1.0f : 0.15f);
+        }
+        if (m_vuPeak[ch].peak > 0.01) {
+            const int peakSegment = std::clamp(
+                static_cast<int>(m_vuPeak[ch].peak * segments), 0, segments - 1);
+            const float x = barLeft + peakSegment * segmentW;
+            fillRect(D2D1::RectF(x + dip(0.5), barTop,
+                                 x + segmentW - dip(0.5), barBottom),
+                     m_theme.colors.gold);
+        }
+    }
+
+    // dB 刻度（-40..0）
+    const int scaleDb[] = {-40, -30, -20, -10, -6, -3, 0};
+    for (int db : scaleDb) {
+        const double norm = visual::dbToNormalized(db, -40.0, 0.0);
+        const float x = barLeft + static_cast<float>(norm) * barWidth;
+        drawLine(x, rect.bottom - dip(12.0), x, rect.bottom - dip(9.0),
+                 db >= -3 ? m_theme.colors.accent : m_theme.colors.muted,
+                 dip(m_theme.metrics.borderWidth));
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%d", db);
+        drawText(buf,
+                 D2D1::RectF(x - dip(16.0), rect.bottom - dip(11.0),
+                             x + dip(16.0), rect.bottom - dip(1.0)),
+                 m_formats.monoCenter.Get(),
+                 db >= -3 ? m_theme.colors.accent : m_theme.colors.muted);
+    }
+}
+
+void JTApp::drawWaveform(const Layout &layout)
+{
+    const D2D1_RECT_F rect = layout.waveform;
+    fillRoundRect(rect, m_theme.colors.panel, 0.92f);
+    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+
+    PlayerEngine *player = m_controller.player();
+    std::wstring rightText;
+    if (m_waveScanning)
+        rightText = L"扫描中…";
+    else if (m_waveHoverRatio >= 0.0 && player->duration() > 0.0)
+        rightText = formatTime(m_waveHoverRatio * player->duration());
+    drawPanelTitle(rect, L"WAVEFORM", rightText);
+
+    const float pad = dip(m_theme.metrics.padding);
+    const float left = rect.left + pad;
+    const float right = rect.right - pad;
+    const float top = rect.top + dip(26.0);
+    const float bottom = rect.bottom - dip(22.0);
+    const float centerY = (top + bottom) * 0.5f;
+    const float halfH = std::max(1.0f, (bottom - top) * 0.5f);
+    const double ratio = player->duration() > 0.0
+        ? std::clamp(player->positionNow() / player->duration(), 0.0, 1.0)
+        : 0.0;
+
+    if (m_wavePeaks.size() < 2) {
+        drawLine(left, centerY, right, centerY,
+                 m_theme.colors.waveformUnplayed,
+                 dip(m_theme.metrics.borderWidth));
+        drawText(m_waveScanning ? L"波形扫描中…"
+                                : (player->duration() > 0.0 ? L"暂无波形"
+                                                            : L"拖入音频文件"),
+                 D2D1::RectF(left, centerY - dip(12.0), right,
+                             centerY + dip(12.0)),
+                 m_formats.smallCenter.Get(), m_theme.colors.muted);
+    } else {
+        const int buckets = static_cast<int>(m_wavePeaks.size()) / 2;
+        const int columns = std::max(1, static_cast<int>(right - left));
+        const float columnW = (right - left) / static_cast<float>(columns);
+        for (int col = 0; col < columns; ++col) {
+            const int b0 = col * buckets / columns;
+            const int b1 = std::max(b0 + 1, (col + 1) * buckets / columns);
+            double peak = 0.0;
+            for (int b = b0; b < b1 && b < buckets; ++b) {
+                peak = std::max(peak, m_wavePeaks[static_cast<size_t>(b) * 2]);
+                peak = std::max(peak, m_wavePeaks[static_cast<size_t>(b) * 2 + 1]);
+            }
+            const float h = std::max(dip(1.0),
+                                     static_cast<float>(peak) * halfH);
+            const float x = left + col * columnW;
+            const bool played =
+                static_cast<double>(col) / columns <= ratio;
+            fillRect(D2D1::RectF(x, centerY - h, x + std::max(1.0f, columnW - dip(0.5f)),
+                                 centerY + h),
+                     played ? m_theme.colors.signal
+                            : m_theme.colors.waveformUnplayed,
+                     played ? 0.95f : 0.85f);
+        }
+    }
+
+    if (player->duration() > 0.0) {
+        const float playX = left + static_cast<float>(ratio) * (right - left);
+        drawLine(playX, top - dip(2.0), playX, bottom + dip(2.0),
+                 m_theme.colors.accent, dip(2.0));
+        if (m_waveHoverRatio >= 0.0 && !m_draggingWaveform) {
+            const float hoverX =
+                left + static_cast<float>(m_waveHoverRatio) * (right - left);
+            drawLine(hoverX, top, hoverX, bottom, m_theme.colors.muted,
+                     dip(m_theme.metrics.borderWidth), 0.7f);
+        }
+    }
+
+    drawText(formatTime(player->positionNow()),
+             D2D1::RectF(left, rect.bottom - dip(21.0), left + dip(90.0),
+                         rect.bottom - dip(1.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+    drawText(formatTime(player->duration()),
+             D2D1::RectF(right - dip(90.0), rect.bottom - dip(21.0), right,
+                         rect.bottom - dip(1.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+}
+
+void JTApp::drawAnalogDial(const D2D1_RECT_F &rect, int channel,
+                           const std::wstring &title)
+{
+    fillRoundRect(rect, m_theme.colors.panelAlt);
+    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    drawPanelTitle(rect, title);
+
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = rect.bottom - dip(20.0);
+    const float radius = std::min(rectWidth(rect) * 0.5f - dip(14.0),
+                                  rectHeight(rect) - dip(54.0));
+    if (radius < dip(18.0))
+        return;
+    // 归一化 0..1 -> 135°..405°（屏幕坐标顺时针：左下 -> 顶 -> 右下）
+    auto dialPoint = [&](double norm, float r) {
+        const double theta = (135.0 + 270.0 * norm) * 3.141592653589793 / 180.0;
+        return D2D1::Point2F(cx + r * static_cast<float>(std::cos(theta)),
+                             cy + r * static_cast<float>(std::sin(theta)));
+    };
+    const double redStart = visual::dbToNormalized(-3.0, -30.0, 0.0);
+
+    // 刻度弧（分段折线，红区单独着色）
+    const int arcSegments = 72;
+    for (int i = 0; i < arcSegments; ++i) {
+        const double n0 = static_cast<double>(i) / arcSegments;
+        const double n1 = static_cast<double>(i + 1) / arcSegments;
+        const D2D1_POINT_2F p0 = dialPoint(n0, radius);
+        const D2D1_POINT_2F p1 = dialPoint(n1, radius);
+        drawLine(p0.x, p0.y, p1.x, p1.y,
+                 n0 >= redStart ? m_theme.colors.accent : m_theme.colors.line,
+                 dip(2.0));
+    }
+    const int tickDb[] = {-30, -20, -10, -6, -3, 0};
+    for (int db : tickDb) {
+        const double norm = visual::dbToNormalized(db, -30.0, 0.0);
+        const D2D1_POINT_2F inner = dialPoint(norm, radius - dip(7.0));
+        const D2D1_POINT_2F outer = dialPoint(norm, radius);
+        const bool red = db >= -3;
+        drawLine(inner.x, inner.y, outer.x, outer.y,
+                 red ? m_theme.colors.accent : m_theme.colors.muted,
+                 dip(m_theme.metrics.borderWidth));
+        const D2D1_POINT_2F labelPos = dialPoint(norm, radius - dip(17.0));
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%d", db);
+        drawText(buf,
+                 D2D1::RectF(labelPos.x - dip(14.0), labelPos.y - dip(8.0),
+                             labelPos.x + dip(14.0), labelPos.y + dip(8.0)),
+                 m_formats.monoCenter.Get(),
+                 red ? m_theme.colors.accent : m_theme.colors.muted);
+    }
+
+    // 峰值标记点（金点落在弧上）
+    if (m_vuPeak[channel].peak > 0.01) {
+        const double peakDb = -40.0 + m_vuPeak[channel].peak * 40.0;
+        const double norm = visual::dbToNormalized(peakDb, -30.0, 0.0);
+        const D2D1_POINT_2F pos = dialPoint(norm, radius + dip(5.0));
+        m_brush->SetColor(toD2D(m_theme.colors.gold));
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(pos, dip(2.5), dip(2.5)), m_brush.Get());
+    }
+
+    // 表针（阻尼弹簧驱动，带短尾）
+    const double needleNorm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
+    const D2D1_POINT_2F tip = dialPoint(needleNorm, radius - dip(4.0));
+    const D2D1_POINT_2F tail = dialPoint(needleNorm + 0.5, dip(10.0));
+    drawLine(tail.x, tail.y, tip.x, tip.y, m_theme.colors.ink, dip(2.0));
+    m_brush->SetColor(toD2D(m_theme.colors.gold));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(5.0), dip(5.0)),
+        m_brush.Get());
+    m_brush->SetColor(toD2D(m_theme.colors.bg));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(2.0), dip(2.0)),
+        m_brush.Get());
+}
+
+void JTApp::drawSpectrum(const D2D1_RECT_F &rect)
+{
+    fillRoundRect(rect, m_theme.colors.panelAlt);
+    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    drawPanelTitle(rect, L"RTA · SPECTRUM", L"32 BAND");
+
+    const float pad = dip(m_theme.metrics.padding);
+    const float left = rect.left + pad;
+    const float right = rect.right - pad;
+    const float top = rect.top + dip(28.0);
+    const float bottom = rect.bottom - dip(24.0);
+    const float height = std::max(1.0f, bottom - top);
+
+    const int gridDb[] = {-12, -24, -36, -48};
+    for (int db : gridDb) {
+        const double norm = visual::dbToNormalized(db, -60.0, 0.0);
+        const float y = bottom - static_cast<float>(norm) * height;
+        drawLine(left, y, right, y, m_theme.colors.line,
+                 dip(m_theme.metrics.borderWidth), 0.35f);
+    }
+
+    const float bandW = (right - left) / kSpectrumBands;
+    const float barW = std::max(1.0f, bandW * 0.68f);
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        const double value = std::clamp(m_spectrum[i], 0.0, 1.0);
+        const float x = left + i * bandW + (bandW - barW) * 0.5f;
+        if (value > 0.003) {
+            theme::Color color = m_theme.colors.meterLow;
+            if (value >= 0.85)
+                color = m_theme.colors.meterHigh;
+            else if (value >= 0.66)
+                color = m_theme.colors.meterMid;
+            fillRect(D2D1::RectF(x, bottom - static_cast<float>(value) * height,
+                                 x + barW, bottom),
+                     color, 0.92f);
+        }
+        if (m_spectrumPeak[i].peak > 0.01) {
+            const float y = bottom -
+                static_cast<float>(std::clamp(m_spectrumPeak[i].peak, 0.0, 1.0)) *
+                    height;
+            fillRect(D2D1::RectF(x, y - dip(1.0), x + barW, y + dip(1.0)),
+                     m_theme.colors.gold);
+        }
+    }
+    drawLine(left, bottom, right, bottom, m_theme.colors.line,
+             dip(m_theme.metrics.borderWidth));
+
+    drawText(L"20Hz",
+             D2D1::RectF(left, bottom + dip(2.0), left + dip(60.0),
+                         rect.bottom - dip(2.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.muted);
+    drawText(L"1kHz",
+             D2D1::RectF((left + right) * 0.5f - dip(30.0), bottom + dip(2.0),
+                         (left + right) * 0.5f + dip(30.0),
+                         rect.bottom - dip(2.0)),
+             m_formats.monoCenter.Get(), m_theme.colors.muted);
+    drawText(L"16kHz",
+             D2D1::RectF(right - dip(60.0), bottom + dip(2.0), right,
+                         rect.bottom - dip(2.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
 }
 
 void JTApp::drawButton(const Button &button)
 {
     const bool hover = button.enabled && m_hoverButton == button.id;
     const bool pressed = button.enabled && m_pressedButton == button.id;
+
+    // 自绘标题栏按钮：贴顶栏右上角，关闭悬停红底，其余悬停面板色
+    if (button.id == ButtonId::Minimize || button.id == ButtonId::Maximize ||
+        button.id == ButtonId::Close) {
+        if (pressed)
+            fillRect(button.rect,
+                     button.id == ButtonId::Close ? m_theme.colors.accent
+                                                  : m_theme.colors.buttonPressed,
+                     button.id == ButtonId::Close ? 0.85f : 1.0f);
+        else if (hover)
+            fillRect(button.rect,
+                     button.id == ButtonId::Close ? m_theme.colors.accent
+                                                  : m_theme.colors.panelAlt);
+        const theme::Color glyph = (hover || pressed) &&
+                button.id == ButtonId::Close
+            ? m_theme.colors.ink
+            : (m_windowActive ? m_theme.colors.ink : m_theme.colors.muted);
+        const float cx = (button.rect.left + button.rect.right) * 0.5f;
+        const float cy = (button.rect.top + button.rect.bottom) * 0.5f;
+        const float g = dip(5.0); // 字形半宽
+        const float stroke = std::max(1.0f, dip(1.2));
+        if (button.id == ButtonId::Minimize) {
+            drawLine(cx - g, cy + g * 0.6f, cx + g, cy + g * 0.6f, glyph,
+                     stroke);
+        } else if (button.id == ButtonId::Close) {
+            drawLine(cx - g, cy - g, cx + g, cy + g, glyph, stroke);
+            drawLine(cx - g, cy + g, cx + g, cy - g, glyph, stroke);
+        } else if (m_hwnd && ::IsZoomed(m_hwnd)) {
+            // 还原：双叠方框
+            strokeRect(D2D1::RectF(cx - g + dip(2.5), cy - g,
+                                   cx + g, cy + g - dip(2.5)),
+                       glyph, stroke);
+            fillRect(D2D1::RectF(cx - g, cy - g + dip(2.5),
+                                 cx + g - dip(2.5), cy + g),
+                     hover || pressed ? m_theme.colors.panelAlt
+                                      : m_theme.colors.panel);
+            strokeRect(D2D1::RectF(cx - g, cy - g + dip(2.5),
+                                   cx + g - dip(2.5), cy + g),
+                       glyph, stroke);
+        } else {
+            strokeRect(D2D1::RectF(cx - g, cy - g, cx + g, cy + g), glyph,
+                       stroke);
+        }
+        return;
+    }
     theme::Color fill = m_theme.colors.panelAlt;
     if (button.active)
         fill = m_theme.colors.accent;
@@ -864,7 +1401,8 @@ void JTApp::drawButton(const Button &button)
              m_formats.smallCenter.Get(), textColor);
 }
 
-void JTApp::drawTopBar(const Layout &layout)
+void JTApp::drawTopBar(const Layout &layout,
+                       const std::vector<Button> &buttons)
 {
     fillRect(layout.topBar, m_theme.colors.panel);
     drawLine(layout.topBar.left, layout.topBar.bottom - dip(1.0),
@@ -874,16 +1412,21 @@ void JTApp::drawTopBar(const Layout &layout)
     drawText(L"JT PLAYER  静听 HiFi 音乐",
              D2D1::RectF(layout.topBar.left + pad, layout.topBar.top,
                          layout.topBar.left + dip(280.0), layout.topBar.bottom),
-             m_formats.smallLeft.Get(), m_theme.colors.gold);
+             m_formats.smallLeft.Get(),
+             m_windowActive ? m_theme.colors.gold : m_theme.colors.muted);
 
     std::wstring now = joinDisplay(m_controller.currentTitle(),
                                    m_controller.currentArtist(), L" - ");
     if (!now.empty())
         now = L"正在播放：" + now;
+    // 右端留给状态文字 + 三个自绘标题栏按钮（46dip × 3）
+    const float captionReserve = dip(46.0) * 3.0f;
     drawText(now,
              D2D1::RectF(layout.topBar.left + dip(290.0), layout.topBar.top,
-                         layout.topBar.right - dip(170.0), layout.topBar.bottom),
-             m_formats.smallCenter.Get(), m_theme.colors.accent);
+                         layout.topBar.right - captionReserve - dip(170.0),
+                         layout.topBar.bottom),
+             m_formats.smallCenter.Get(),
+             m_windowActive ? m_theme.colors.accent : m_theme.colors.muted);
 
     std::wstring state = L"● STOPPED";
     theme::Color stateColor = m_theme.colors.muted;
@@ -898,9 +1441,17 @@ void JTApp::drawTopBar(const Layout &layout)
         stateColor = m_theme.colors.accent;
     }
     drawText(state,
-             D2D1::RectF(layout.topBar.right - dip(160.0), layout.topBar.top,
-                         layout.topBar.right - pad, layout.topBar.bottom),
+             D2D1::RectF(layout.topBar.right - captionReserve - dip(160.0),
+                         layout.topBar.top,
+                         layout.topBar.right - captionReserve - pad,
+                         layout.topBar.bottom),
              m_formats.monoRight.Get(), stateColor);
+    for (const Button &button : buttons) {
+        if (button.id == ButtonId::Minimize ||
+            button.id == ButtonId::Maximize ||
+            button.id == ButtonId::Close)
+            drawButton(button);
+    }
 
     if (!m_notice.empty() && GetTickCount64() < m_noticeUntil) {
         const float w = dip(300.0);
@@ -1161,45 +1712,8 @@ void JTApp::drawCenterPanel(const Layout &layout)
     }
     m_renderTarget->PopAxisAlignedClip();
 
-    drawPlaceholder(layout.meterPlaceholder,
-                    L"POWER · DUAL VU METERS",
-                    L"W3 仪表接入");
-    drawPlaceholder(layout.waveformPlaceholder,
-                    L"WAVEFORM",
-                    L"");
-    // W3 前先用进度条占位并支持点击 seek，波形峰值在 W3 替换。
-    PlayerEngine *player = m_controller.player();
-    const double ratio = player->duration() > 0.0
-        ? std::clamp(player->positionNow() / player->duration(), 0.0, 1.0)
-        : 0.0;
-    D2D1_RECT_F progress = D2D1::RectF(
-        layout.waveformPlaceholder.left + pad,
-        layout.waveformPlaceholder.top + dip(38.0),
-        layout.waveformPlaceholder.right - pad,
-        layout.waveformPlaceholder.top + dip(46.0));
-    fillRoundRect(progress, m_theme.colors.waveformUnplayed);
-    if (ratio > 0.0) {
-        D2D1_RECT_F played = progress;
-        played.right = played.left + rectWidth(progress) * static_cast<float>(ratio);
-        fillRoundRect(played, m_theme.colors.signal);
-        fillRect(D2D1::RectF(played.right - dip(1.0),
-                             layout.waveformPlaceholder.top + dip(32.0),
-                             played.right + dip(1.0),
-                             layout.waveformPlaceholder.bottom - dip(8.0)),
-                 m_theme.colors.accent);
-    }
-    drawText(formatTime(player->positionNow()),
-             D2D1::RectF(layout.waveformPlaceholder.left + pad,
-                         layout.waveformPlaceholder.bottom - dip(24.0),
-                         layout.waveformPlaceholder.left + dip(90.0),
-                         layout.waveformPlaceholder.bottom - dip(2.0)),
-             m_formats.monoLeft.Get(), m_theme.colors.signal);
-    drawText(formatTime(player->duration()),
-             D2D1::RectF(layout.waveformPlaceholder.right - dip(90.0),
-                         layout.waveformPlaceholder.bottom - dip(24.0),
-                         layout.waveformPlaceholder.right - pad,
-                         layout.waveformPlaceholder.bottom - dip(2.0)),
-             m_formats.monoRight.Get(), m_theme.colors.muted);
+    drawVuMeters(layout);
+    drawWaveform(layout);
     (void)spacing;
 }
 
@@ -1236,6 +1750,22 @@ void JTApp::drawRightPanel(const Layout &layout)
     m_renderTarget->FillEllipse(
         D2D1::Ellipse(D2D1::Point2F(discCx, discCy), dip(11.0), dip(11.0)),
         m_brush.Get());
+    // 碟面旋转标记：金点 + 高光弧随播放转动（角度由 updateMeters 推进）
+    {
+        const float markerR = discSize * 0.38f;
+        const float mx = discCx + markerR * static_cast<float>(std::cos(m_discAngle));
+        const float my = discCy + markerR * static_cast<float>(std::sin(m_discAngle));
+        m_brush->SetColor(toD2D(m_theme.colors.gold));
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(mx, my), dip(3.5), dip(3.5)),
+            m_brush.Get());
+        const float hx = discCx + markerR * static_cast<float>(std::cos(m_discAngle + 3.141592653589793));
+        const float hy = discCy + markerR * static_cast<float>(std::sin(m_discAngle + 3.141592653589793));
+        m_brush->SetColor(toD2D(m_theme.colors.ink, 0.55f));
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(hx, hy), dip(2.0), dip(2.0)),
+            m_brush.Get());
+    }
     m_brush->SetColor(toD2D(player->playing() ? m_theme.colors.signal
                                               : m_theme.colors.muted));
     m_renderTarget->FillEllipse(
@@ -1335,21 +1865,21 @@ void JTApp::drawRightPanel(const Layout &layout)
 
     if (rectHeight(layout.rightMeters) > dip(70.0)) {
         const float halfW = (rectWidth(layout.rightMeters) - spacing) * 0.5f;
-        const float vuH = std::min(dip(118.0), rectHeight(layout.rightMeters) * 0.52f);
-        drawPlaceholder(D2D1::RectF(layout.rightMeters.left, layout.rightMeters.top,
-                                    layout.rightMeters.left + halfW,
-                                    layout.rightMeters.top + vuH),
-                        L"ANALOG VU L", L"W3");
-        drawPlaceholder(D2D1::RectF(layout.rightMeters.left + halfW + spacing,
-                                    layout.rightMeters.top,
-                                    layout.rightMeters.right,
-                                    layout.rightMeters.top + vuH),
-                        L"ANALOG VU R", L"W3");
+        const float vuH = std::min(dip(132.0), rectHeight(layout.rightMeters) * 0.52f);
+        drawAnalogDial(D2D1::RectF(layout.rightMeters.left, layout.rightMeters.top,
+                                   layout.rightMeters.left + halfW,
+                                   layout.rightMeters.top + vuH),
+                       0, L"ANALOG VU L");
+        drawAnalogDial(D2D1::RectF(layout.rightMeters.left + halfW + spacing,
+                                   layout.rightMeters.top,
+                                   layout.rightMeters.right,
+                                   layout.rightMeters.top + vuH),
+                       1, L"ANALOG VU R");
         D2D1_RECT_F spectrum = D2D1::RectF(
             layout.rightMeters.left, layout.rightMeters.top + vuH + spacing,
             layout.rightMeters.right, layout.rightMeters.bottom);
         if (rectHeight(spectrum) > dip(44.0))
-            drawPlaceholder(spectrum, L"RTA · SPECTRUM", L"W3 频谱接入");
+            drawSpectrum(spectrum);
     }
 }
 
@@ -1395,8 +1925,11 @@ void JTApp::drawBottomBar(const Layout &layout,
         if (button.id == ButtonId::AddFiles ||
             button.id == ButtonId::AddFolder ||
             button.id == ButtonId::DeleteSelected ||
-            button.id == ButtonId::ClearPlaylist)
-            continue;
+            button.id == ButtonId::ClearPlaylist ||
+            button.id == ButtonId::Minimize ||
+            button.id == ButtonId::Maximize ||
+            button.id == ButtonId::Close)
+            continue; // 列表按钮与标题栏按钮在各自面板里画
         drawButton(button);
     }
 
@@ -1439,7 +1972,7 @@ void JTApp::onPaint()
         drawLeftPanel(m_layout);
         drawCenterPanel(m_layout);
         drawRightPanel(m_layout);
-        drawTopBar(m_layout);
+        drawTopBar(m_layout, m_buttons);
         drawBottomBar(m_layout, m_buttons);
         for (const Button &button : m_buttons) {
             if (button.id == ButtonId::AddFiles ||
@@ -1591,6 +2124,15 @@ void JTApp::activateButton(ButtonId id)
     case ButtonId::Repeat:
         m_controller.cycleRepeatMode();
         break;
+    case ButtonId::Minimize:
+        ::ShowWindow(m_hwnd, SW_MINIMIZE);
+        break;
+    case ButtonId::Maximize:
+        ::ShowWindow(m_hwnd, ::IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        break;
+    case ButtonId::Close:
+        ::PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+        break;
     case ButtonId::None:
         break;
     }
@@ -1694,7 +2236,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_TIMER:
         if (wp == kTickTimerId) {
+            const ULONGLONG nowMs = GetTickCount64();
+            const double dt = m_lastTickMs > 0
+                ? static_cast<double>(nowMs - m_lastTickMs) / 1000.0
+                : 0.05;
+            m_lastTickMs = nowMs;
             m_controller.tick();
+            ensureWaveformScan();
             const int current = m_controller.lyrics()->currentIndex();
             const double target = std::max(0, current);
             if (m_lyricsDisplayIndex < 0.0 ||
@@ -1705,15 +2253,72 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (std::abs(m_lyricsDisplayIndex - target) < 0.002)
                     m_lyricsDisplayIndex = target;
             }
-            if (m_controller.player()->playing() ||
-                std::abs(m_lyricsDisplayIndex - target) > 0.002 ||
-                (!m_notice.empty() && GetTickCount64() < m_noticeUntil + 100))
-                invalidate();
-            if (!m_notice.empty() && GetTickCount64() >= m_noticeUntil) {
+            // 仪表 20fps 局部重绘：仅播放（或暂停后回落未停）且窗口可见时；
+            // 隐藏/最小化时停刷省 CPU，控制器 tick 不受影响（切歌照常）。
+            const bool visible = ::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
+            const bool playing = m_controller.player()->playing();
+            if (visible && (playing || !metersSettled())) {
+                updateMeters(dt);
+                m_layout = computeLayout();
+                invalidateRect(m_layout.vuMeters);
+                invalidateRect(m_layout.waveform);
+                invalidateRect(m_layout.rightMeters);
+                invalidateRect(m_layout.rightCover); // 旋转碟
+                invalidateRect(m_layout.bottomBar);  // 时间读数
+                if (current != m_lastLyricsIndex ||
+                    std::abs(m_lyricsDisplayIndex - target) > 0.002)
+                    invalidateRect(m_layout.lyricsStage);
+            }
+            m_lastLyricsIndex = current;
+            if (!m_notice.empty() && nowMs >= m_noticeUntil) {
                 m_notice.clear();
                 invalidate();
             }
         }
+        return 0;
+    case kWaveformReadyMsg:
+        // 扫描线程投递：回 UI 线程后才读 peaks 并拷贝持有
+        if (m_waveScanner.currentPath() == m_wavePath) {
+            m_wavePeaks = m_waveScanner.peaks();
+            m_waveScanning = m_waveScanner.scanning();
+            invalidateRect(m_layout.waveform);
+        }
+        return 0;
+    case WM_NCCALCSIZE:
+        if (wp) {
+            auto *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(lp);
+            const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (style & WS_MAXIMIZE) {
+                // 最大化时窗口矩形比工作区大一圈帧厚，客户区内缩回来，
+                // 内容正好落在工作区，不遮任务栏、不出屏。
+                const UINT dpi = ::GetDpiForWindow(hwnd);
+                const int frameX =
+                    ::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                    ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                const int frameY =
+                    ::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                    ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                params->rgrc[0].left += frameX;
+                params->rgrc[0].right -= frameX;
+                params->rgrc[0].top += frameY;
+                params->rgrc[0].bottom -= frameY;
+            }
+            return 0; // 客户区 = 整个窗口（最大化时为工作区）
+        }
+        break;
+    case WM_NCHITTEST:
+        return hitTestFrame(hwnd, lp);
+    case WM_NCACTIVATE:
+        m_windowActive = wp != 0;
+        invalidateRect(m_layout.topBar);
+        return TRUE; // 阻止系统重绘已去掉的非客户区边框
+    case WM_ACTIVATE:
+        m_windowActive = LOWORD(wp) != WA_INACTIVE;
+        invalidateRect(m_layout.topBar);
+        break;
+    case WM_DWMCOMPOSITIONCHANGED:
+        applyFrameStyle();
+        invalidate();
         return 0;
     case WM_SIZE:
         onResize(LOWORD(lp), HIWORD(lp));
@@ -1775,6 +2380,27 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             setVolumeFromX(x);
             return 0;
         }
+        if (m_draggingWaveform) {
+            seekWaveformAt(x, false);
+            return 0;
+        }
+        // 波形悬停预览线 + 时间
+        {
+            double hoverRatio = -1.0;
+            if (contains(m_layout.waveform, x, y) &&
+                m_controller.player()->duration() > 0.0) {
+                const float pad = dip(m_theme.metrics.padding);
+                const float left = m_layout.waveform.left + pad;
+                const float width =
+                    std::max(1.0f, rectWidth(m_layout.waveform) - pad * 2);
+                hoverRatio = std::clamp(
+                    static_cast<double>((x - left) / width), 0.0, 1.0);
+            }
+            if (std::abs(hoverRatio - m_waveHoverRatio) > 0.0005) {
+                m_waveHoverRatio = hoverRatio;
+                invalidateRect(m_layout.waveform);
+            }
+        }
         if (m_draggingScrollbar) {
             const float rowH = dip(m_theme.metrics.rowHeight);
             const double contentH = m_controller.playlist()->count() *
@@ -1803,6 +2429,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         m_mouseTracking = false;
         m_hoverButton = ButtonId::None;
+        if (m_waveHoverRatio >= 0.0) {
+            m_waveHoverRatio = -1.0;
+            invalidateRect(m_layout.waveform);
+        }
         invalidate();
         return 0;
     case WM_LBUTTONDOWN: {
@@ -1871,15 +2501,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
-        if (contains(m_layout.waveformPlaceholder, x, y) &&
+        if (contains(m_layout.waveform, x, y) &&
             m_controller.player()->duration() > 0.0) {
-            const float pad = dip(m_theme.metrics.padding);
-            const float left = m_layout.waveformPlaceholder.left + pad;
-            const float width = rectWidth(m_layout.waveformPlaceholder) - pad * 2;
-            const double ratio = std::clamp(
-                static_cast<double>((x - left) / std::max(1.0f, width)), 0.0, 1.0);
-            m_controller.player()->seek(ratio * m_controller.player()->duration());
-            invalidate();
+            m_draggingWaveform = true;
+            ::SetCapture(hwnd);
+            seekWaveformAt(x, true);
             return 0;
         }
         return 0;
@@ -1887,6 +2513,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONUP: {
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        if (m_draggingWaveform) {
+            m_draggingWaveform = false;
+            ::ReleaseCapture();
+            seekWaveformAt(x, true); // 松手落最终位置
+            invalidate();
+            return 0;
+        }
         if (m_draggingVolume || m_draggingScrollbar) {
             m_draggingVolume = false;
             m_draggingScrollbar = false;

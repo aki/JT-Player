@@ -1,8 +1,11 @@
 #pragma once
-// W2 界面：Win32 主窗口 + Direct2D/DirectWrite 自绘三栏布局。
-// 左栏封面卡 + 虚拟滚动播放列表，中央歌词大屏（WIC 封面压暗背景），
-// 右栏属性区与仪表占位，底栏播放键居中。仪表/EQ/设置面板在 W3/W4 接入。
-// 绘制颜色、字体与主要尺寸全部读取 Theme token，不硬编码颜色。
+// W3 界面：Win32 主窗口 + Direct2D/DirectWrite 自绘三栏布局。
+// 左栏封面卡 + 虚拟滚动播放列表，中央歌词大屏（WIC 封面压暗背景）
+// + 双 VU 条 + 真实波形 seek 条，右栏属性区 + 双模拟表盘 + 32 段频谱，
+// 底栏播放键居中。原生标题栏已去掉（WM_NCCALCSIZE 无边框方案，保留
+// DWM 阴影/圆角/贴边吸附），最小化/最大化/关闭与顶栏机架风格融合自绘。
+// EQ/设置面板在 W4 接入。绘制颜色、字体与主要尺寸全部读取 Theme token，
+// 不硬编码颜色。
 #include <windows.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
@@ -11,13 +14,16 @@
 #include <wrl/client.h>
 #include <shellapi.h>
 
+#include <array>
 #include <cstdint>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "app/AppController.h"
+#include "audio/WaveformScanner.h"
 #include "ui/Theme.h"
+#include "visual/VisualMath.h"
 
 class JTApp
 {
@@ -43,6 +49,9 @@ private:
         PlayPause,
         Next,
         Repeat,
+        Minimize,
+        Maximize,
+        Close,
     };
 
     struct Button {
@@ -66,8 +75,8 @@ private:
         D2D1_RECT_F search{};
         D2D1_RECT_F listButtons{};
         D2D1_RECT_F lyricsStage{};
-        D2D1_RECT_F meterPlaceholder{};
-        D2D1_RECT_F waveformPlaceholder{};
+        D2D1_RECT_F vuMeters{};
+        D2D1_RECT_F waveform{};
         D2D1_RECT_F rightCover{};
         D2D1_RECT_F metadata{};
         D2D1_RECT_F rightMeters{};
@@ -109,15 +118,25 @@ private:
     float scale() const { return m_dpiScale; }
     float dip(double value) const { return static_cast<float>(value * m_dpiScale); }
 
-    void drawTopBar(const Layout &layout);
+    void drawTopBar(const Layout &layout, const std::vector<Button> &buttons);
     void drawLeftPanel(const Layout &layout);
     void drawCenterPanel(const Layout &layout);
     void drawRightPanel(const Layout &layout);
     void drawBottomBar(const Layout &layout, const std::vector<Button> &buttons);
     void drawButton(const Button &button);
-    void drawPlaceholder(const D2D1_RECT_F &rect, const std::wstring &title,
-                         const std::wstring &detail);
     void drawCover(const D2D1_RECT_F &rect, bool darkened);
+    // W3 仪表绘制（数据由 updateMeters 在 20fps 节拍里更新）
+    void drawVuMeters(const Layout &layout);
+    void drawWaveform(const Layout &layout);
+    void drawAnalogDial(const D2D1_RECT_F &rect, int channel,
+                        const std::wstring &title);
+    void drawSpectrum(const D2D1_RECT_F &rect);
+    void drawPanelTitle(const D2D1_RECT_F &rect, const std::wstring &title,
+                        const std::wstring &rightText = std::wstring());
+    void updateMeters(double dtSeconds);
+    bool metersSettled() const;
+    void ensureWaveformScan();
+    void seekWaveformAt(float x, bool finalSeek);
     void ensureCoverBitmap();
 
     void fillRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha = 1.0f);
@@ -147,6 +166,10 @@ private:
     void setVolumeFromX(float x);
     void showNotice(const std::wstring &text);
     void invalidate() const;
+    void invalidateRect(const D2D1_RECT_F &rect) const;
+    // 无边框标题栏：DWM 阴影/圆角、命中测试（拖动/缩放/吸附走系统）
+    void applyFrameStyle();
+    LRESULT hitTestFrame(HWND hwnd, LPARAM lp);
 
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
@@ -177,6 +200,26 @@ private:
     bool m_draggingVolume = false;
     bool m_draggingScrollbar = false;
     float m_scrollbarGrabOffset = 0.0f;
+    bool m_windowActive = true;
+
+    // W3 仪表状态：电平平滑 + 峰值保持 + 表针阻尼 + 频谱回落
+    std::array<double, 2> m_vuLevel{0.0, 0.0};   // 归一化 0..1（-40..0dB）
+    std::array<visual::PeakHold, 2> m_vuPeak;
+    std::array<visual::Needle, 2> m_needle;
+    std::array<double, 32> m_spectrum{};
+    std::array<visual::PeakHold, 32> m_spectrumPeak;
+    double m_discAngle = 0.0;                     // CD 碟旋转角（弧度）
+    ULONGLONG m_lastTickMs = 0;
+    int m_lastLyricsIndex = -2;
+
+    // 波形：后台扫描整曲峰值，结果经 PostMessage 回 UI 线程
+    WaveformScanner m_waveScanner;
+    std::vector<double> m_wavePeaks;              // 交织 [L,R,...] 0..1
+    std::wstring m_wavePath;
+    bool m_waveScanning = false;
+    bool m_draggingWaveform = false;
+    double m_waveHoverRatio = -1.0;               // -1 = 无悬停预览
+    ULONGLONG m_lastWaveSeekMs = 0;
 
     std::set<int> m_selectedRows;
     int m_anchorRow = -1;

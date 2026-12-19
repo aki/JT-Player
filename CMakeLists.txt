@@ -271,15 +271,16 @@ endforeach()
 add_test(NAME jt_tests COMMAND jt_tests)
 
 # ---------------------------------------------------------------------------
-# W2 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏列表/歌词界面
-# windowscodecs=WIC 封面解码，comdlg32=添加文件对话框（系统库，零第三方界面依赖）
+# W3 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏界面 + 仪表 + 自绘标题栏
+# windowscodecs=WIC 封面解码，comdlg32=添加文件对话框，
+# dwmapi=无边框窗口阴影/圆角（系统库，零第三方界面依赖）
 # ---------------------------------------------------------------------------
 add_executable(JTPlayer WIN32
     src/app_win32.cpp
     src/win32/JTApp.cpp
     src/win32/JTApp.h)
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
-    windowscodecs comdlg32 comctl32)
+    windowscodecs comdlg32 comctl32 dwmapi)
 target_link_options(JTPlayer PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(JTPlayer PRIVATE delayimp)
 add_custom_command(TARGET JTPlayer POST_BUILD
