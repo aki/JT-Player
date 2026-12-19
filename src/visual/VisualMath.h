@@ -14,7 +14,7 @@ inline double levelToDb(double level, double floorDb = -60.0)
 {
     if (level <= 0.0)
         return floorDb;
-    return std::max(floorDb, 20.0 * std::log10(level));
+    return (std::max)(floorDb, 20.0 * std::log10(level));
 }
 
 // dB 映射到 0..1 显示比例，量程 [floorDb, ceilDb]
@@ -43,7 +43,7 @@ inline std::vector<double> spectrumBands(const std::vector<float> &fft,
     if (fft.empty() || sampleRate <= 0)
         return out;
     const double nyquist = sampleRate / 2.0;
-    maxFreq = std::min(maxFreq, nyquist);
+    maxFreq = (std::min)(maxFreq, nyquist);
     if (maxFreq <= minFreq)
         return out;
     const double binHz = nyquist / static_cast<double>(fft.size());
@@ -58,7 +58,7 @@ inline std::vector<double> spectrumBands(const std::vector<float> &fft,
         i1 = std::clamp(i1, i0 + 1, static_cast<int>(fft.size()));
         float peak = 0.0f;
         for (int i = i0; i < i1; ++i)
-            peak = std::max(peak, fft[static_cast<std::size_t>(i)]);
+            peak = (std::max)(peak, fft[static_cast<std::size_t>(i)]);
         // BASS FFT 幅度约 0..1 对应满幅正弦，量程放宽到 -60dB 让弱信号可见
         out[static_cast<std::size_t>(b)] = levelToNormalized(peak, -60.0, 0.0);
     }
@@ -81,13 +81,13 @@ inline std::vector<double> waveformPeaks(const std::vector<float> &samples,
         const std::size_t f0 = frames * static_cast<std::size_t>(b) / buckets;
         std::size_t f1 = frames * static_cast<std::size_t>(b + 1) / buckets;
         if (f1 <= f0)
-            f1 = std::min(frames, f0 + 1);
+            f1 = (std::min)(frames, f0 + 1);
         double peakL = 0.0, peakR = 0.0;
         for (std::size_t f = f0; f < f1; ++f) {
             const float l = samples[f * channels];
             const float r = channels > 1 ? samples[f * channels + 1] : l;
-            peakL = std::max(peakL, double(std::fabs(l)));
-            peakR = std::max(peakR, double(std::fabs(r)));
+            peakL = (std::max)(peakL, double(std::fabs(l)));
+            peakR = (std::max)(peakR, double(std::fabs(r)));
         }
         out[static_cast<std::size_t>(b) * 2] = std::clamp(peakL, 0.0, 1.0);
         out[static_cast<std::size_t>(b) * 2 + 1] = std::clamp(peakR, 0.0, 1.0);
@@ -107,7 +107,7 @@ struct PeakHold {
         } else if (holdLeft > 0) {
             --holdLeft;
         } else {
-            peak = std::max(value, peak - decayPerFrame);
+            peak = (std::max)(value, peak - decayPerFrame);
         }
     }
     void reset() { peak = 0.0; holdLeft = 0; }
@@ -121,7 +121,7 @@ struct Needle {
     {
         if (dt <= 0.0)
             return;
-        dt = std::min(dt, 0.05); // 防卡顿后大步长发散
+        dt = (std::min)(dt, 0.05); // 防卡顿后大步长发散
         const double stiffness = 90.0;
         const double damping = 11.0; // 略欠阻尼，指针有模拟表摆动感
         const double accel = stiffness * (target - angle) - damping * velocity;

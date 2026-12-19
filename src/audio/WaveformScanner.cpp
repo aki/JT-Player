@@ -60,8 +60,8 @@ static QVariantList scanFile(const QString &path)
             const float r = channels > 1 ? buffer[f * channels + 1] : l;
             double &pl = peaks[bucket * 2];
             double &pr = peaks[bucket * 2 + 1];
-            pl = std::max(pl, double(std::fabs(l)));
-            pr = std::max(pr, double(std::fabs(r)));
+            pl = (std::max)(pl, double(std::fabs(l)));
+            pr = (std::max)(pr, double(std::fabs(r)));
         }
         if (got < buffer.size() * sizeof(float))
             break;

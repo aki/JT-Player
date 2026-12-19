@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
+# bass.h 引入 <wtypes.h>，Windows min/max 宏会污染 std::min/std::max（C2589）。
+# 全局禁用宏；源码里 std::min/max 也已用 (std::min) 括号形式双保险。
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+
 if(NOT WIN32)
     message(FATAL_ERROR "JT Player Qt 版只支持 Windows x64（BASS 使用 Windows 包）。")
 endif()

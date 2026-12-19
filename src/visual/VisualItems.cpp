@@ -126,7 +126,7 @@ void AnalogVuItem::paint(QPainter *p)
     const QRectF r = boundingRect();
     insetPanel(p, r);
     const QPointF center(r.center().x(), r.bottom() - 18);
-    const double radius = std::min(r.width() * 0.42, r.height() * 0.78);
+    const double radius = (std::min)(r.width() * 0.42, r.height() * 0.78);
     const double startDeg = 215.0; // 左下
     const double sweepDeg = 110.0; // 到右下偏上
     auto pointAt = [&](double norm, double rad) {
@@ -290,10 +290,10 @@ void WaveformItem::paint(QPainter *p)
             const double pr = std::clamp(m_peaks[i * 2 + 1].toDouble(), 0.0, 1.0);
             p->setPen(Qt::NoPen);
             p->setBrush(x <= playedX ? kSignal : QColor(0x3A, 0x3F, 0x4A));
-            const double w = std::max(1.0, barW - 0.5);
+            const double w = (std::max)(1.0, barW - 0.5);
             p->drawRect(QRectF(x, midY - halfH * pl, w,
-                               std::max(1.0, halfH * pl)));
-            p->drawRect(QRectF(x, midY, w, std::max(1.0, halfH * pr)));
+                               (std::max)(1.0, halfH * pl)));
+            p->drawRect(QRectF(x, midY, w, (std::max)(1.0, halfH * pr)));
         }
     }
     // 播放头
@@ -333,7 +333,7 @@ void DiscBayItem::paint(QPainter *p)
 {
     const QRectF r = boundingRect();
     const QPointF center = r.center();
-    const double radius = std::min(r.width(), r.height()) / 2.0 - 4;
+    const double radius = (std::min)(r.width(), r.height()) / 2.0 - 4;
     // 舱体外圈
     p->setPen(QPen(kLine, 1));
     p->setBrush(kPanel);
