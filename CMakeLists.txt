@@ -268,3 +268,29 @@ foreach(_dll ${FFMPEG_DLLS})
                 "$<TARGET_FILE_DIR:jt_tests>/${_dll}")
 endforeach()
 add_test(NAME jt_tests COMMAND jt_tests)
+
+# ---------------------------------------------------------------------------
+# W1 主程序：Win32 窗口 + Direct2D/DirectWrite 骨架
+# ---------------------------------------------------------------------------
+add_executable(JTPlayer WIN32
+    src/app_win32.cpp
+    src/win32/JTApp.cpp
+    src/win32/JTApp.h)
+target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite)
+target_link_options(JTPlayer PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
+target_link_libraries(JTPlayer PRIVATE delayimp)
+add_custom_command(TARGET JTPlayer POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASS_DLL}" "$<TARGET_FILE_DIR:JTPlayer>/bass.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:JTPlayer>/bassflac.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:JTPlayer>/bass_fx.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/skins" "$<TARGET_FILE_DIR:JTPlayer>/skins")
+foreach(_dll ${FFMPEG_DLLS})
+    add_custom_command(TARGET JTPlayer POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FFMPEG_ROOT}/bin/${_dll}"
+                "$<TARGET_FILE_DIR:JTPlayer>/${_dll}")
+endforeach()
