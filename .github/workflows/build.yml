@@ -3,7 +3,11 @@ name: Build (Win32)
 on:
   push:
     branches: [win32-d2d]
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -25,7 +29,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build\Release\jt_tests.exe dist\
+          Copy-Item build\Release\JTPlayer.exe dist\
           Copy-Item build\Release\bass.dll dist\
           Copy-Item build\Release\bassflac.dll dist\
           Copy-Item build\Release\bass_fx.dll dist\
@@ -34,11 +38,55 @@ jobs:
           Copy-Item build\Release\avutil-60.dll dist\
           Copy-Item build\Release\swresample-6.dll dist\
           Copy-Item -Recurse skins dist\
-          Copy-Item build\Release\JTPlayer.exe dist\
+          Copy-Item README.md dist\
+          Copy-Item LICENSE dist\
+          $ffLicense = Get-ChildItem build\_deps\ffmpeg -Recurse -Filter LICENSE.txt |
+            Select-Object -First 1
+          if ($ffLicense) {
+            Copy-Item $ffLicense.FullName dist\LICENSE-FFmpeg.txt
+          } else {
+            Write-Warning "未找到 FFmpeg LICENSE.txt，发布包缺 LGPL 文本"
+          }
+
+      - name: Verify package contents
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse dist | ForEach-Object {
+            $_.FullName.Replace("$PWD\dist\", "")
+          }
+          if (-not (Test-Path dist\JTPlayer.exe)) {
+            throw "发布包缺 JTPlayer.exe"
+          }
+          if (Test-Path dist\jt_tests.exe) {
+            throw "jt_tests.exe 不应进发布包"
+          }
+          $dlls = (Get-ChildItem dist -Filter *.dll).Count
+          if ($dlls -ne 7) {
+            throw "发布包 DLL 应为 7 个，实际 $dlls 个"
+          }
+          if (-not (Test-Path dist\skins\default.json)) {
+            throw "发布包缺 skins\default.json"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JT-Player-Win32-W0
+          name: JT-Player-Win32
           path: dist/*
           if-no-files-found: error
+
+      - name: Make release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\* -DestinationPath JT-Player-Win32.zip -Force
+          Get-Item JT-Player-Win32.zip | Select-Object Name, Length
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: JT Player ${{ github.ref_name }} (Win32)
+          files: JT-Player-Win32.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
