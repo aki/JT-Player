@@ -1,32 +1,98 @@
-// windows.h 必须最先（JTApp.h 内亦然），且目标版本宏由 CMake 定义
-// WINVER/_WIN32_WINNT/NTDDI_VERSION=Win10，避免 SDK 头文件按低版本
-// 裁掉 D2D1CreateFactory/DWriteCreateFactory 声明。
+// windows.h 必须最先，且目标版本宏由 CMake 定义 Win10，避免 SDK 头文件
+// 按低版本裁掉 D2D1CreateFactory/DWriteCreateFactory 声明。
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <wincodec.h>
 
 #include "win32/JTApp.h"
 
+#include <algorithm>
+#include <cmath>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <string>
+#include <utility>
+
+#include "audio/EqSettings.h"
+#include "platform/Text.h"
 
 namespace {
 constexpr wchar_t kWindowClass[] = L"JTPlayerWin32Main";
 constexpr UINT_PTR kTickTimerId = 1;
-constexpr UINT kTickIntervalMs = 100; // AppController::tick 建议 <=250ms
+constexpr UINT kTickIntervalMs = 50;
+constexpr int kSearchEditId = 1001;
 
-D2D1_COLOR_F toD2D(const theme::Color &c)
+D2D1_COLOR_F toD2D(const theme::Color &c, float alpha = 1.0f)
 {
-    return D2D1::ColorF(c.rf(), c.gf(), c.bf(), c.af());
+    return D2D1::ColorF(c.rf(), c.gf(), c.bf(),
+                        c.af() * std::clamp(alpha, 0.0f, 1.0f));
+}
+
+float rectWidth(const D2D1_RECT_F &r) { return std::max(0.0f, r.right - r.left); }
+float rectHeight(const D2D1_RECT_F &r) { return std::max(0.0f, r.bottom - r.top); }
+bool contains(const D2D1_RECT_F &r, float x, float y)
+{
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+D2D1_RECT_F insetRect(D2D1_RECT_F r, float dx, float dy)
+{
+    r.left += dx;
+    r.right -= dx;
+    r.top += dy;
+    r.bottom -= dy;
+    if (r.right < r.left)
+        r.right = r.left;
+    if (r.bottom < r.top)
+        r.bottom = r.top;
+    return r;
+}
+
+std::wstring formatTime(double seconds)
+{
+    if (!(seconds > 0.0) || !std::isfinite(seconds))
+        return L"--:--";
+    const int total = static_cast<int>(std::llround(seconds));
+    wchar_t buf[32] = {};
+    swprintf_s(buf, L"%d:%02d", total / 60, total % 60);
+    return buf;
+}
+
+std::wstring upperAscii(std::wstring s)
+{
+    for (wchar_t &c : s) {
+        if (c >= L'a' && c <= L'z')
+            c = static_cast<wchar_t>(c - L'a' + L'A');
+    }
+    return s;
+}
+
+std::wstring joinDisplay(const std::wstring &a, const std::wstring &b,
+                         const wchar_t *sep)
+{
+    if (a.empty())
+        return b;
+    if (b.empty())
+        return a;
+    return a + sep + b;
 }
 } // namespace
 
-JTApp::~JTApp() = default;
+JTApp::~JTApp()
+{
+    if (m_searchFont)
+        DeleteObject(m_searchFont);
+    if (m_searchBrush)
+        DeleteObject(m_searchBrush);
+}
 
 int JTApp::run(HINSTANCE instance, int showCmd)
 {
     m_instance = instance;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // 皮肤：exe 同目录 skins/default.json，读不到用内置默认。
     wchar_t exePath[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
         std::wstring dir(exePath);
@@ -35,8 +101,6 @@ int JTApp::run(HINSTANCE instance, int showCmd)
             theme::loadFromFile(m_theme, dir.substr(0, slash) + L"\\skins\\default.json");
     }
 
-    // 显式全局四参版 + GetAddressOf：不用 d2d1.h 的模板重载
-    // （&ComPtr 推导不出 Factory 类型），也不依赖无限定查找。
     if (FAILED(::D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                                    __uuidof(ID2D1Factory), nullptr,
                                    reinterpret_cast<void **>(m_d2dFactory.GetAddressOf()))))
@@ -45,26 +109,93 @@ int JTApp::run(HINSTANCE instance, int showCmd)
                                    __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown **>(m_dwriteFactory.GetAddressOf()))))
         return 1;
+    // WIC 只用于封面解码；失败时界面仍可运行，只是无封面背景。
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&m_wicFactory));
+
+    AppController::Events controllerEvents;
+    controllerEvents.onCurrentChanged = [this] {
+        m_coverKey.clear();
+        const int row = m_controller.playlist()->currentRow();
+        if (row >= 0) {
+            m_focusRow = row;
+            m_anchorRow = row;
+            m_selectedRows = {row};
+            ensureRowVisible(row);
+        }
+        invalidate();
+    };
+    controllerEvents.onRepeatModeChanged = [this] { invalidate(); };
+    controllerEvents.onSettingsChanged = [this] {
+        m_formatsDirty = true;
+        invalidate();
+    };
+    m_controller.setEvents(std::move(controllerEvents));
+
+    LyricsModel::Events lyricsEvents;
+    lyricsEvents.onLyricsChanged = [this] {
+        m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
+        invalidate();
+    };
+    lyricsEvents.onCurrentChanged = [this] { invalidate(); };
+    m_controller.lyrics()->setEvents(std::move(lyricsEvents));
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &JTApp::wndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc))
         return 1;
 
-    m_hwnd = CreateWindowExW(0, kWindowClass, L"JT Player",
+    const UINT systemDpi = GetDpiForSystem();
+    m_dpiScale = systemDpi > 0 ? systemDpi / 96.0f : 1.0f;
+    m_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, L"JT Player",
                              WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                             1280, 800, nullptr, nullptr, instance, this);
+                             static_cast<int>(1440 * m_dpiScale),
+                             static_cast<int>(860 * m_dpiScale),
+                             nullptr, nullptr, instance, this);
     if (!m_hwnd)
         return 1;
 
+    const UINT windowDpi = GetDpiForWindow(m_hwnd);
+    if (windowDpi > 0)
+        m_dpiScale = windowDpi / 96.0f;
+
+    m_searchEdit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+        0, 0, 10, 10, m_hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchEditId)),
+        instance, nullptr);
+    if (m_searchEdit) {
+        SetWindowLongPtrW(m_searchEdit, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(this));
+        m_searchEditOldProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            m_searchEdit, GWLP_WNDPROC,
+            reinterpret_cast<LONG_PTR>(&JTApp::searchEditProc)));
+        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(L"搜索歌曲 / 歌手"));
+    }
+    layoutSearchEdit();
+    DragAcceptFiles(m_hwnd, TRUE);
+
     m_controller.restoreState();
+    const int currentRow = m_controller.playlist()->currentRow();
+    if (currentRow >= 0) {
+        m_focusRow = currentRow;
+        m_anchorRow = currentRow;
+        m_selectedRows = {currentRow};
+        ensureRowVisible(currentRow);
+    }
+    m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
+
     ShowWindow(m_hwnd, showCmd);
     UpdateWindow(m_hwnd);
+    SetFocus(m_hwnd);
     SetTimer(m_hwnd, kTickTimerId, kTickIntervalMs, nullptr);
 
     MSG msg = {};
@@ -72,6 +203,8 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (SUCCEEDED(comHr))
+        CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
 
@@ -90,27 +223,270 @@ LRESULT CALLBACK JTApp::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+LRESULT CALLBACK JTApp::searchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    switch (msg) {
-    case WM_TIMER:
-        if (wp == kTickTimerId)
-            m_controller.tick();
-        return 0;
-    case WM_SIZE:
-        onResize(LOWORD(lp), HIWORD(lp));
-        return 0;
-    case WM_PAINT:
-        onPaint();
-        return 0;
-    case WM_DESTROY:
-        KillTimer(hwnd, kTickTimerId);
-        m_controller.saveState();
-        PostQuitMessage(0);
-        return 0;
-    default:
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    auto *self = reinterpret_cast<JTApp *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self)
+        return self->handleSearchMessage(hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) {
+            SetWindowTextW(hwnd, L"");
+            m_controller.playlist()->setFilter(L"");
+            m_selectedRows.clear();
+            m_focusRow = -1;
+            m_anchorRow = -1;
+            m_listScrollY = 0.0;
+            SetFocus(m_hwnd);
+            invalidate();
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            if (m_controller.playlist()->count() > 0) {
+                selectRow(0, false, false);
+                m_controller.playAtRow(0);
+            }
+            SetFocus(m_hwnd);
+            return 0;
+        }
+        if (wp == VK_DOWN) {
+            SetFocus(m_hwnd);
+            if (m_controller.playlist()->count() > 0)
+                selectRow(0, false, false);
+            invalidate();
+            return 0;
+        }
     }
+    if (m_searchEditOldProc)
+        return CallWindowProcW(m_searchEditOldProc, hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void JTApp::invalidate() const
+{
+    if (m_hwnd)
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void JTApp::showNotice(const std::wstring &text)
+{
+    m_notice = text;
+    m_noticeUntil = GetTickCount64() + 2200;
+    invalidate();
+}
+
+JTApp::Layout JTApp::computeLayout() const
+{
+    Layout layout;
+    RECT rc = {};
+    if (m_hwnd)
+        GetClientRect(m_hwnd, &rc);
+    const float width = static_cast<float>(rc.right - rc.left);
+    const float height = static_cast<float>(rc.bottom - rc.top);
+    layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
+
+    const float spacing = dip(m_theme.metrics.spacing);
+    const float topH = dip(m_theme.metrics.topBarHeight);
+    const float bottomH = dip(m_theme.metrics.bottomBarHeight);
+    float leftW = dip(m_theme.metrics.leftSidebarWidth);
+    float rightW = dip(m_theme.metrics.rightSidebarWidth);
+    const float minCenter = dip(380.0);
+    if (leftW + rightW + minCenter + spacing * 2 > width) {
+        const float available = std::max(dip(480.0), width - minCenter - spacing * 2);
+        const float ratio = available / std::max(1.0f, leftW + rightW);
+        leftW *= ratio;
+        rightW *= ratio;
+    }
+
+    layout.topBar = D2D1::RectF(0.0f, 0.0f, width, topH);
+    layout.bottomBar = D2D1::RectF(0.0f, height - bottomH, width, height);
+    const float bodyTop = topH;
+    const float bodyBottom = height - bottomH;
+    layout.left = D2D1::RectF(0.0f, bodyTop, leftW, bodyBottom);
+    layout.right = D2D1::RectF(width - rightW, bodyTop, width, bodyBottom);
+    layout.center = D2D1::RectF(leftW + spacing, bodyTop,
+                                width - rightW - spacing, bodyBottom);
+
+    const float pad = dip(m_theme.metrics.padding);
+    float y = layout.left.top + pad;
+    layout.coverCard = D2D1::RectF(layout.left.left + pad, y,
+                                   layout.left.right - pad, y + dip(92.0));
+    y = layout.coverCard.bottom + spacing;
+    layout.listHeader = D2D1::RectF(layout.left.left + pad, y,
+                                    layout.left.right - pad, y + dip(26.0));
+    y = layout.listHeader.bottom;
+    const float searchH = dip(30.0);
+    const float buttonsH = dip(38.0);
+    layout.listButtons = D2D1::RectF(layout.left.left + pad,
+                                     layout.left.bottom - pad - buttonsH,
+                                     layout.left.right - pad,
+                                     layout.left.bottom - pad);
+    layout.search = D2D1::RectF(layout.left.left + pad,
+                                layout.listButtons.top - spacing - searchH,
+                                layout.left.right - pad,
+                                layout.listButtons.top - spacing);
+    layout.list = D2D1::RectF(layout.left.left + pad, y,
+                              layout.left.right - pad,
+                              layout.search.top - spacing);
+
+    const float meterH = dip(54.0);
+    const float waveformH = dip(72.0);
+    layout.waveformPlaceholder = D2D1::RectF(
+        layout.center.left, layout.center.bottom - waveformH,
+        layout.center.right, layout.center.bottom);
+    layout.meterPlaceholder = D2D1::RectF(
+        layout.center.left,
+        layout.waveformPlaceholder.top - spacing - meterH,
+        layout.center.right, layout.waveformPlaceholder.top - spacing);
+    layout.lyricsStage = D2D1::RectF(
+        layout.center.left, layout.center.top, layout.center.right,
+        layout.meterPlaceholder.top - spacing);
+
+    y = layout.right.top + pad;
+    layout.rightCover = D2D1::RectF(layout.right.left + pad, y,
+                                    layout.right.right - pad, y + dip(178.0));
+    y = layout.rightCover.bottom + spacing;
+    layout.metadata = D2D1::RectF(layout.right.left + pad, y,
+                                  layout.right.right - pad,
+                                  std::min(layout.right.bottom - pad, y + dip(252.0)));
+    layout.rightMeters = D2D1::RectF(layout.right.left + pad,
+                                     layout.metadata.bottom + spacing,
+                                     layout.right.right - pad,
+                                     layout.right.bottom - pad);
+
+    const float volumeW = dip(150.0);
+    layout.volumeTrack = D2D1::RectF(width - pad - volumeW,
+                                     layout.bottomBar.top + bottomH * 0.5f - dip(3.0),
+                                     width - pad,
+                                     layout.bottomBar.top + bottomH * 0.5f + dip(3.0));
+    return layout;
+}
+
+std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
+{
+    std::vector<Button> buttons;
+    const float spacing = dip(m_theme.metrics.spacing);
+    const float pad = dip(m_theme.metrics.padding);
+
+    const ButtonId listIds[] = {ButtonId::AddFiles, ButtonId::AddFolder,
+                                ButtonId::DeleteSelected, ButtonId::ClearPlaylist};
+    const wchar_t *listLabels[] = {L"添加", L"文件夹", L"删除", L"清空"};
+    const float listButtonW =
+        (rectWidth(layout.listButtons) - spacing * 3.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        Button b;
+        b.id = listIds[i];
+        b.label = listLabels[i];
+        b.rect = D2D1::RectF(layout.listButtons.left + i * (listButtonW + spacing),
+                             layout.listButtons.top,
+                             layout.listButtons.left + i * (listButtonW + spacing) + listButtonW,
+                             layout.listButtons.bottom);
+        b.enabled = i != 2 || !m_selectedRows.empty();
+        buttons.push_back(std::move(b));
+    }
+
+    const float bottomCenterY =
+        (layout.bottomBar.top + layout.bottomBar.bottom) * 0.5f;
+    auto bottomButton = [&](ButtonId id, float left, float width,
+                            std::wstring label, bool active = false) {
+        Button b;
+        b.id = id;
+        b.label = std::move(label);
+        b.active = active;
+        b.rect = D2D1::RectF(left, bottomCenterY - dip(20.0),
+                             left + width, bottomCenterY + dip(20.0));
+        buttons.push_back(std::move(b));
+    };
+
+    float x = pad;
+    bottomButton(ButtonId::Gear, x, dip(42.0), L"⚙");
+    x += dip(42.0) + spacing;
+    const bool vocalActive = m_controller.player()->eqEnabled() &&
+        eq::presets()[std::clamp(m_controller.player()->eqPreset(), 0,
+                                 static_cast<int>(eq::presets().size()) - 1)].name ==
+            std::string("VOCAL");
+    bottomButton(ButtonId::Vocal, x, dip(62.0), L"VOCAL", vocalActive);
+    x += dip(62.0) + spacing;
+    bottomButton(ButtonId::Eq, x, dip(62.0),
+                 m_controller.player()->eqEnabled() ? L"EQ ON" : L"EQ",
+                 m_controller.player()->eqEnabled());
+
+    const float transportWidths[] = {dip(46.0), dip(58.0), dip(46.0), dip(72.0)};
+    const float transportTotal = transportWidths[0] + transportWidths[1] +
+        transportWidths[2] + transportWidths[3] + spacing * 3.0f;
+    x = (rectWidth(layout.client) - transportTotal) * 0.5f;
+    bottomButton(ButtonId::Previous, x, transportWidths[0], L"上一首");
+    x += transportWidths[0] + spacing;
+    bottomButton(ButtonId::PlayPause, x, transportWidths[1],
+                 m_controller.player()->playing() ? L"暂停" : L"播放",
+                 m_controller.player()->playing());
+    x += transportWidths[1] + spacing;
+    bottomButton(ButtonId::Next, x, transportWidths[2], L"下一首");
+    x += transportWidths[2] + spacing;
+    std::wstring repeatLabel = L"列表循环";
+    if (m_controller.repeatMode() == AppController::RepeatMode::RepeatOne)
+        repeatLabel = L"单曲循环";
+    else if (m_controller.repeatMode() == AppController::RepeatMode::Shuffle)
+        repeatLabel = L"随机播放";
+    bottomButton(ButtonId::Repeat, x, transportWidths[3], repeatLabel,
+                 m_controller.repeatMode() != AppController::RepeatMode::ListLoop);
+    return buttons;
+}
+
+bool JTApp::ensureTextFormats(bool force)
+{
+    if (!m_dwriteFactory)
+        return false;
+    if (!force && !m_formatsDirty && m_formats.baseLeft)
+        return true;
+
+    auto make = [&](Microsoft::WRL::ComPtr<IDWriteTextFormat> &out,
+                    const std::wstring &family, double size,
+                    DWRITE_TEXT_ALIGNMENT alignment, bool bold = false) {
+        out.Reset();
+        HRESULT hr = m_dwriteFactory->CreateTextFormat(
+            family.c_str(), nullptr,
+            bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            static_cast<float>(size * m_dpiScale), L"zh-cn", &out);
+        if (FAILED(hr) || !out)
+            return false;
+        out->SetTextAlignment(alignment);
+        out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trimming{};
+        trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+        out->SetTrimming(&trimming, nullptr);
+        return true;
+    };
+
+    const auto &fonts = m_theme.fonts;
+    const double small = std::max(10.0, fonts.baseSize - 1.0);
+    const double lyrics = std::clamp(
+        static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+    bool ok = true;
+    ok = make(m_formats.smallLeft, fonts.family, small, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
+    ok = make(m_formats.smallCenter, fonts.family, small, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    ok = make(m_formats.smallRight, fonts.family, small, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
+    ok = make(m_formats.baseLeft, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
+    ok = make(m_formats.baseCenter, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    ok = make(m_formats.baseRight, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
+    ok = make(m_formats.titleLeft, fonts.family, fonts.titleSize, DWRITE_TEXT_ALIGNMENT_LEADING, true) && ok;
+    ok = make(m_formats.titleCenter, fonts.family, fonts.titleSize, DWRITE_TEXT_ALIGNMENT_CENTER, true) && ok;
+    ok = make(m_formats.monoLeft, fonts.monoFamily, fonts.telemetrySize, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
+    ok = make(m_formats.monoCenter, fonts.monoFamily, fonts.telemetrySize, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    ok = make(m_formats.monoRight, fonts.monoFamily, fonts.telemetrySize, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
+    ok = make(m_formats.lyricsCurrent, fonts.family, lyrics, DWRITE_TEXT_ALIGNMENT_CENTER, true) && ok;
+    ok = make(m_formats.lyricsNeighbor, fonts.family, std::max(13.0, lyrics * 0.72),
+              DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    ok = make(m_formats.iconCenter, fonts.family, fonts.titleSize + 4.0,
+              DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    m_formatsDirty = !ok;
+    return ok;
 }
 
 bool JTApp::createDeviceResources()
@@ -120,56 +496,1514 @@ bool JTApp::createDeviceResources()
     RECT rc = {};
     GetClientRect(m_hwnd, &rc);
     const D2D1_SIZE_U size = D2D1::SizeU(
-        static_cast<UINT32>(rc.right - rc.left),
-        static_cast<UINT32>(rc.bottom - rc.top));
+        static_cast<UINT32>(std::max(1L, rc.right - rc.left)),
+        static_cast<UINT32>(std::max(1L, rc.bottom - rc.top)));
     if (FAILED(m_d2dFactory->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(),
             D2D1::HwndRenderTargetProperties(m_hwnd, size),
             &m_renderTarget)))
         return false;
-    if (FAILED(m_renderTarget->CreateSolidColorBrush(toD2D(m_theme.colors.ink), &m_brush)))
+    if (FAILED(m_renderTarget->CreateSolidColorBrush(
+            toD2D(m_theme.colors.ink), &m_brush)))
         return false;
-    if (!m_textFormat) {
-        if (FAILED(m_dwriteFactory->CreateTextFormat(
-                m_theme.fonts.family.c_str(), nullptr,
-                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                static_cast<float>(m_theme.fonts.titleSize), L"zh-cn",
-                &m_textFormat)))
-            return false;
-    }
-    return true;
+    m_coverKey.clear();
+    m_coverBitmap.Reset();
+    return ensureTextFormats();
 }
 
 void JTApp::discardDeviceResources()
 {
+    m_coverBitmap.Reset();
+    m_coverKey.clear();
     m_brush.Reset();
     m_renderTarget.Reset();
 }
 
+void JTApp::layoutSearchEdit()
+{
+    if (!m_hwnd || !m_searchEdit)
+        return;
+    m_layout = computeLayout();
+    const D2D1_RECT_F r = m_layout.search;
+    MoveWindow(m_searchEdit, static_cast<int>(r.left), static_cast<int>(r.top),
+               static_cast<int>(rectWidth(r)), static_cast<int>(rectHeight(r)), TRUE);
+
+    if (m_searchFont)
+        DeleteObject(m_searchFont);
+    m_searchFont = CreateFontW(
+        -static_cast<int>(std::llround(m_theme.fonts.baseSize * m_dpiScale)),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, m_theme.fonts.family.c_str());
+    if (m_searchFont)
+        SendMessageW(m_searchEdit, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(m_searchFont), TRUE);
+    if (m_searchBrush)
+        DeleteObject(m_searchBrush);
+    const theme::Color c = m_theme.colors.panelAlt;
+    m_searchBrush = CreateSolidBrush(RGB(c.r, c.g, c.b));
+}
+
 void JTApp::onResize(UINT width, UINT height)
 {
-    if (m_renderTarget)
+    if (m_renderTarget && width > 0 && height > 0)
         m_renderTarget->Resize(D2D1::SizeU(width, height));
+    layoutSearchEdit();
+    clampListScroll();
+    invalidate();
+}
+
+void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
+{
+    if (dpi > 0)
+        m_dpiScale = dpi / 96.0f;
+    m_formatsDirty = true;
+    if (suggested) {
+        SetWindowPos(m_hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    layoutSearchEdit();
+    clampListScroll();
+    invalidate();
+}
+
+void JTApp::ensureCoverBitmap()
+{
+    if (!m_renderTarget || !m_wicFactory)
+        return;
+    PlayerEngine *player = m_controller.player();
+    std::wstring key = player->currentPath() + L"|" + player->coverPath() +
+        L"|" + std::to_wstring(player->coverData().size());
+    if (!player->coverData().empty()) {
+        key += L"|" + std::to_wstring(player->coverData().front()) +
+               L"|" + std::to_wstring(player->coverData().back());
+    }
+    std::wstring themeBackground;
+    if (player->coverData().empty() && player->coverPath().empty() &&
+        !m_theme.images.background.empty()) {
+        themeBackground = m_theme.images.background;
+        if (!m_theme.skinDir.empty() &&
+            themeBackground.find(L':') == std::wstring::npos &&
+            (themeBackground.empty() || themeBackground[0] != L'\\')) {
+            themeBackground = m_theme.skinDir + L"\\" + themeBackground;
+        }
+        key += L"|" + themeBackground;
+    }
+    if (key == m_coverKey)
+        return;
+    m_coverKey = key;
+    m_coverBitmap.Reset();
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (!player->coverData().empty()) {
+        Microsoft::WRL::ComPtr<IWICStream> stream;
+        if (FAILED(m_wicFactory->CreateStream(&stream)) ||
+            FAILED(stream->InitializeFromMemory(
+                const_cast<BYTE *>(player->coverData().data()),
+                static_cast<DWORD>(player->coverData().size()))))
+            return;
+        if (FAILED(m_wicFactory->CreateDecoderFromStream(
+                stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)))
+            return;
+    } else {
+        const std::wstring path = !player->coverPath().empty()
+            ? player->coverPath() : themeBackground;
+        if (path.empty())
+            return;
+        if (FAILED(m_wicFactory->CreateDecoderFromFilename(
+                path.c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand, &decoder)))
+            return;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)))
+        return;
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0)
+        return;
+    const UINT maxSide = 640;
+    if (width > maxSide || height > maxSide) {
+        const double ratio = static_cast<double>(maxSide) /
+                             static_cast<double>(std::max(width, height));
+        width = std::max(1u, static_cast<UINT>(std::llround(width * ratio)));
+        height = std::max(1u, static_cast<UINT>(std::llround(height * ratio)));
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(m_wicFactory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(frame.Get(), width, height,
+                                  WICBitmapInterpolationModeFant)))
+        return;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(m_wicFactory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(scaler.Get(),
+                                     GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom)))
+        return;
+    m_renderTarget->CreateBitmapFromWicBitmap(converter.Get(), nullptr,
+                                              &m_coverBitmap);
+}
+
+void JTApp::fillRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha)
+{
+    if (!m_renderTarget || !m_brush)
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->FillRectangle(rect, m_brush.Get());
+}
+
+void JTApp::strokeRect(const D2D1_RECT_F &rect, const theme::Color &color,
+                       float width, float alpha)
+{
+    if (!m_renderTarget || !m_brush)
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->DrawRectangle(rect, m_brush.Get(), width);
+}
+
+void JTApp::fillRoundRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha)
+{
+    if (!m_renderTarget || !m_brush)
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->FillRoundedRectangle(
+        D2D1::RoundedRect(rect, dip(m_theme.metrics.cornerRadius),
+                          dip(m_theme.metrics.cornerRadius)),
+        m_brush.Get());
+}
+
+void JTApp::strokeRoundRect(const D2D1_RECT_F &rect, const theme::Color &color,
+                            float width, float alpha)
+{
+    if (!m_renderTarget || !m_brush)
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->DrawRoundedRectangle(
+        D2D1::RoundedRect(rect, dip(m_theme.metrics.cornerRadius),
+                          dip(m_theme.metrics.cornerRadius)),
+        m_brush.Get(), width);
+}
+
+void JTApp::drawText(const std::wstring &text, const D2D1_RECT_F &rect,
+                     IDWriteTextFormat *format, const theme::Color &color,
+                     float alpha)
+{
+    if (!m_renderTarget || !m_brush || !format || text.empty())
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                              format, rect, m_brush.Get(),
+                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void JTApp::drawLine(float x1, float y1, float x2, float y2,
+                     const theme::Color &color, float width, float alpha)
+{
+    if (!m_renderTarget || !m_brush)
+        return;
+    m_brush->SetColor(toD2D(color, alpha));
+    m_renderTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2),
+                             m_brush.Get(), width);
+}
+
+void JTApp::drawCover(const D2D1_RECT_F &rect, bool darkened)
+{
+    ensureCoverBitmap();
+    fillRect(rect, m_theme.colors.panelAlt);
+    if (m_coverBitmap) {
+        const D2D1_SIZE_F bmp = m_coverBitmap->GetSize();
+        const float targetRatio = rectWidth(rect) / std::max(1.0f, rectHeight(rect));
+        const float sourceRatio = bmp.width / std::max(1.0f, bmp.height);
+        D2D1_RECT_F source = D2D1::RectF(0.0f, 0.0f, bmp.width, bmp.height);
+        if (sourceRatio > targetRatio) {
+            const float w = bmp.height * targetRatio;
+            source.left = (bmp.width - w) * 0.5f;
+            source.right = source.left + w;
+        } else if (sourceRatio < targetRatio) {
+            const float h = bmp.width / std::max(0.01f, targetRatio);
+            source.top = (bmp.height - h) * 0.5f;
+            source.bottom = source.top + h;
+        }
+        m_renderTarget->DrawBitmap(m_coverBitmap.Get(), rect, 1.0f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                   source);
+    } else {
+        drawText(L"JT", rect, m_formats.iconCenter.Get(), m_theme.colors.gold);
+    }
+    if (darkened)
+        fillRect(rect, m_theme.colors.bg, 0.72f);
+}
+
+void JTApp::drawPlaceholder(const D2D1_RECT_F &rect, const std::wstring &title,
+                            const std::wstring &detail)
+{
+    fillRoundRect(rect, m_theme.colors.panel, 0.92f);
+    strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    const float pad = dip(m_theme.metrics.padding);
+    drawText(title,
+             D2D1::RectF(rect.left + pad, rect.top + dip(4.0),
+                         rect.right - pad, rect.top + dip(28.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+    if (!detail.empty()) {
+        drawText(detail,
+                 D2D1::RectF(rect.left + pad, rect.top + dip(26.0),
+                             rect.right - pad, rect.bottom - dip(4.0)),
+                 m_formats.smallCenter.Get(), m_theme.colors.muted);
+    }
+}
+
+void JTApp::drawButton(const Button &button)
+{
+    const bool hover = button.enabled && m_hoverButton == button.id;
+    const bool pressed = button.enabled && m_pressedButton == button.id;
+    theme::Color fill = m_theme.colors.panelAlt;
+    if (button.active)
+        fill = m_theme.colors.accent;
+    else if (pressed)
+        fill = m_theme.colors.buttonPressed;
+    fillRoundRect(button.rect, fill, button.enabled ? 1.0f : 0.55f);
+    strokeRoundRect(button.rect,
+                    hover ? m_theme.colors.buttonHover : m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth),
+                    button.enabled ? 1.0f : 0.55f);
+
+    const theme::Color textColor = !button.enabled ? m_theme.colors.disabled
+        : button.active ? m_theme.colors.ink : m_theme.colors.ink;
+    if (button.id == ButtonId::Gear) {
+        drawText(button.label, button.rect, m_formats.iconCenter.Get(),
+                 hover ? m_theme.colors.signal : textColor);
+        return;
+    }
+    if (button.id == ButtonId::PlayPause) {
+        const float cx = (button.rect.left + button.rect.right) * 0.5f;
+        const float cy = (button.rect.top + button.rect.bottom) * 0.5f;
+        const float s = dip(9.0);
+        m_brush->SetColor(toD2D(textColor));
+        if (m_controller.player()->playing()) {
+            m_renderTarget->FillRectangle(
+                D2D1::RectF(cx - s * 0.75f, cy - s, cx - s * 0.2f, cy + s),
+                m_brush.Get());
+            m_renderTarget->FillRectangle(
+                D2D1::RectF(cx + s * 0.2f, cy - s, cx + s * 0.75f, cy + s),
+                m_brush.Get());
+        } else {
+            Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+            if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geometry))) {
+                Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geometry->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(cx - s * 0.65f, cy - s),
+                                      D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(cx + s, cy));
+                    sink->AddLine(D2D1::Point2F(cx - s * 0.65f, cy + s));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    m_renderTarget->FillGeometry(geometry.Get(), m_brush.Get());
+                }
+            }
+        }
+        return;
+    }
+    if (button.id == ButtonId::Previous || button.id == ButtonId::Next) {
+        const float cx = (button.rect.left + button.rect.right) * 0.5f;
+        const float cy = (button.rect.top + button.rect.bottom) * 0.5f;
+        const float s = dip(8.0);
+        const float dir = button.id == ButtonId::Next ? 1.0f : -1.0f;
+        m_brush->SetColor(toD2D(textColor));
+        m_renderTarget->FillRectangle(
+            D2D1::RectF(cx + dir * s - dip(1.5), cy - s,
+                        cx + dir * s + dip(1.5), cy + s),
+            m_brush.Get());
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geometry))) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geometry->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx - dir * s, cy - s),
+                                  D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx + dir * s * 0.55f, cy));
+                sink->AddLine(D2D1::Point2F(cx - dir * s, cy + s));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                m_renderTarget->FillGeometry(geometry.Get(), m_brush.Get());
+            }
+        }
+        return;
+    }
+    drawText(button.label, insetRect(button.rect, dip(4.0), 0.0f),
+             m_formats.smallCenter.Get(), textColor);
+}
+
+void JTApp::drawTopBar(const Layout &layout)
+{
+    fillRect(layout.topBar, m_theme.colors.panel);
+    drawLine(layout.topBar.left, layout.topBar.bottom - dip(1.0),
+             layout.topBar.right, layout.topBar.bottom - dip(1.0),
+             m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    const float pad = dip(m_theme.metrics.padding);
+    drawText(L"JT PLAYER  静听 HiFi 音乐",
+             D2D1::RectF(layout.topBar.left + pad, layout.topBar.top,
+                         layout.topBar.left + dip(280.0), layout.topBar.bottom),
+             m_formats.smallLeft.Get(), m_theme.colors.gold);
+
+    std::wstring now = joinDisplay(m_controller.currentTitle(),
+                                   m_controller.currentArtist(), L" - ");
+    if (!now.empty())
+        now = L"正在播放：" + now;
+    drawText(now,
+             D2D1::RectF(layout.topBar.left + dip(290.0), layout.topBar.top,
+                         layout.topBar.right - dip(170.0), layout.topBar.bottom),
+             m_formats.smallCenter.Get(), m_theme.colors.accent);
+
+    std::wstring state = L"● STOPPED";
+    theme::Color stateColor = m_theme.colors.muted;
+    if (m_controller.player()->playing()) {
+        state = L"● PLAYING";
+        stateColor = m_theme.colors.signal;
+    } else if (m_controller.player()->state() == PlayerEngine::State::Paused) {
+        state = L"● PAUSED";
+        stateColor = m_theme.colors.gold;
+    } else if (m_controller.player()->state() == PlayerEngine::State::Error) {
+        state = L"● ERROR";
+        stateColor = m_theme.colors.accent;
+    }
+    drawText(state,
+             D2D1::RectF(layout.topBar.right - dip(160.0), layout.topBar.top,
+                         layout.topBar.right - pad, layout.topBar.bottom),
+             m_formats.monoRight.Get(), stateColor);
+
+    if (!m_notice.empty() && GetTickCount64() < m_noticeUntil) {
+        const float w = dip(300.0);
+        D2D1_RECT_F chip = D2D1::RectF(
+            (layout.client.right - w) * 0.5f, layout.topBar.bottom + dip(8.0),
+            (layout.client.right + w) * 0.5f, layout.topBar.bottom + dip(38.0));
+        fillRoundRect(chip, m_theme.colors.panelAlt, 0.96f);
+        strokeRoundRect(chip, m_theme.colors.signal,
+                        dip(m_theme.metrics.borderWidth));
+        drawText(m_notice, chip, m_formats.smallCenter.Get(),
+                 m_theme.colors.signal);
+    }
+}
+
+void JTApp::drawLeftPanel(const Layout &layout)
+{
+    fillRect(layout.left, m_theme.colors.panel);
+    drawLine(layout.left.right - dip(1.0), layout.left.top,
+             layout.left.right - dip(1.0), layout.left.bottom,
+             m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    const float pad = dip(m_theme.metrics.padding);
+    const float spacing = dip(m_theme.metrics.spacing);
+    PlayerEngine *player = m_controller.player();
+
+    fillRoundRect(layout.coverCard, m_theme.colors.panelAlt);
+    strokeRoundRect(layout.coverCard, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+    const float thumb = rectHeight(layout.coverCard) - pad;
+    D2D1_RECT_F coverRect = D2D1::RectF(
+        layout.coverCard.left + pad * 0.5f,
+        layout.coverCard.top + pad * 0.5f,
+        layout.coverCard.left + pad * 0.5f + thumb,
+        layout.coverCard.bottom - pad * 0.5f);
+    drawCover(coverRect, false);
+    strokeRect(coverRect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+
+    const float textLeft = coverRect.right + spacing;
+    std::wstring title = m_controller.currentTitle();
+    if (title.empty())
+        title = L"未选择歌曲";
+    drawText(title,
+             D2D1::RectF(textLeft, layout.coverCard.top + dip(8.0),
+                         layout.coverCard.right - pad,
+                         layout.coverCard.top + dip(36.0)),
+             m_formats.titleLeft.Get(), m_theme.colors.signal);
+    drawText(m_controller.currentArtist(),
+             D2D1::RectF(textLeft, layout.coverCard.top + dip(36.0),
+                         layout.coverCard.right - pad,
+                         layout.coverCard.top + dip(58.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    std::wstring badges;
+    if (player->lossless())
+        badges = L"HI-FI  无损";
+    if (!player->formatName().empty())
+        badges = joinDisplay(badges, upperAscii(player->formatName()), L"  ");
+    if (player->sampleRate() > 0) {
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"%.1f kHz", player->sampleRate() / 1000.0);
+        badges = joinDisplay(badges, buf, L"  ");
+    }
+    drawText(badges,
+             D2D1::RectF(textLeft, layout.coverCard.bottom - dip(28.0),
+                         layout.coverCard.right - pad,
+                         layout.coverCard.bottom - dip(4.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.gold);
+
+    drawText(L"播放列表  PLAYLIST", layout.listHeader,
+             m_formats.monoLeft.Get(), m_theme.colors.muted);
+    wchar_t countBuf[64] = {};
+    swprintf_s(countBuf, L"%d / %d 首", m_controller.playlist()->count(),
+               m_controller.playlist()->totalCount());
+    drawText(countBuf, layout.listHeader, m_formats.monoRight.Get(),
+             m_theme.colors.muted);
+
+    fillRoundRect(layout.list, m_theme.colors.bg, 0.55f);
+    strokeRoundRect(layout.list, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+
+    PlaylistModel *playlist = m_controller.playlist();
+    const float rowH = dip(m_theme.metrics.rowHeight);
+    const int count = playlist->count();
+    if (count == 0) {
+        drawText(playlist->totalCount() == 0
+                     ? L"拖入音频文件，或点“添加”"
+                     : L"没有匹配的歌曲",
+                 layout.list, m_formats.baseCenter.Get(),
+                 m_theme.colors.muted);
+    } else {
+        m_renderTarget->PushAxisAlignedClip(layout.list,
+                                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        const int first = std::max(0, static_cast<int>(m_listScrollY / rowH));
+        const int visible = static_cast<int>(rectHeight(layout.list) / rowH) + 2;
+        const int last = std::min(count, first + visible);
+        const float indexW = dip(38.0);
+        const float durationW = dip(48.0);
+        const float artistW = dip(82.0);
+        for (int row = first; row < last; ++row) {
+            const int source = playlist->sourceIndexAtRow(row);
+            const Track track = playlist->trackAt(source);
+            const float top = layout.list.top + row * rowH -
+                              static_cast<float>(m_listScrollY);
+            D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
+                                              layout.list.right, top + rowH);
+            const bool current = source == playlist->currentIndex();
+            const bool selected = m_selectedRows.count(row) != 0;
+            if (current)
+                fillRect(rowRect, m_theme.colors.accent, 0.34f);
+            else if (selected)
+                fillRect(rowRect, m_theme.colors.panelAlt);
+            if (current) {
+                fillRect(D2D1::RectF(rowRect.left, rowRect.top,
+                                     rowRect.left + dip(3.0), rowRect.bottom),
+                         m_theme.colors.accent);
+            }
+            if (row == m_focusRow) {
+                strokeRect(insetRect(rowRect, dip(1.0), dip(1.0)),
+                           m_theme.colors.signal,
+                           dip(m_theme.metrics.borderWidth), 0.65f);
+            }
+            wchar_t indexBuf[16] = {};
+            swprintf_s(indexBuf, L"%02d", row + 1);
+            drawText(indexBuf,
+                     D2D1::RectF(rowRect.left + dip(6.0), rowRect.top,
+                                 rowRect.left + indexW, rowRect.bottom),
+                     m_formats.monoLeft.Get(),
+                     current ? m_theme.colors.signal : m_theme.colors.muted);
+            const float titleLeft = rowRect.left + indexW;
+            const float artistLeft = rowRect.right - durationW - artistW;
+            drawText(track.title.empty() ? text::baseName(track.path) : track.title,
+                     D2D1::RectF(titleLeft, rowRect.top,
+                                 artistLeft - spacing, rowRect.bottom),
+                     m_formats.baseLeft.Get(),
+                     current ? m_theme.colors.signal : m_theme.colors.ink);
+            drawText(track.artist,
+                     D2D1::RectF(artistLeft, rowRect.top,
+                                 rowRect.right - durationW, rowRect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            drawText(formatTime(track.duration),
+                     D2D1::RectF(rowRect.right - durationW, rowRect.top,
+                                 rowRect.right - dip(6.0), rowRect.bottom),
+                     m_formats.monoRight.Get(), m_theme.colors.muted);
+            drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
+                     rowRect.right - pad, rowRect.bottom - dip(1.0),
+                     m_theme.colors.line, dip(m_theme.metrics.borderWidth), 0.45f);
+        }
+        m_renderTarget->PopAxisAlignedClip();
+
+        const double contentH = count * static_cast<double>(rowH);
+        const double viewportH = rectHeight(layout.list);
+        if (contentH > viewportH) {
+            const float trackW = dip(7.0);
+            D2D1_RECT_F track = D2D1::RectF(layout.list.right - trackW,
+                                            layout.list.top,
+                                            layout.list.right, layout.list.bottom);
+            fillRect(track, m_theme.colors.panelAlt, 0.8f);
+            const float thumbH = std::max(
+                dip(28.0), static_cast<float>(viewportH * viewportH / contentH));
+            const float maxScroll = static_cast<float>(contentH - viewportH);
+            const float thumbTop = track.top +
+                (rectHeight(track) - thumbH) *
+                    static_cast<float>(m_listScrollY / std::max(1.0f, maxScroll));
+            fillRoundRect(D2D1::RectF(track.left + dip(1.0), thumbTop,
+                                      track.right - dip(1.0), thumbTop + thumbH),
+                          m_theme.colors.muted, 0.85f);
+        }
+    }
+
+    // EDIT 本体由系统绘制，这里只画边框与底色衬底。
+    fillRoundRect(layout.search, m_theme.colors.panelAlt);
+    strokeRoundRect(layout.search, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+}
+
+void JTApp::drawCenterPanel(const Layout &layout)
+{
+    const float pad = dip(m_theme.metrics.padding);
+    const float spacing = dip(m_theme.metrics.spacing);
+    fillRoundRect(layout.lyricsStage, m_theme.colors.panel);
+    strokeRoundRect(layout.lyricsStage, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+
+    D2D1_RECT_F stageInner = insetRect(layout.lyricsStage, dip(1.0), dip(1.0));
+    m_renderTarget->PushAxisAlignedClip(stageInner,
+                                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    drawCover(stageInner, true);
+
+    LyricsModel *lyrics = m_controller.lyrics();
+    std::wstring source = lyrics->sourceLabel();
+    if (source.empty())
+        source = lyrics->hasLyrics() ? L"歌词" : L"LYRICS";
+    const float chipW = std::min(rectWidth(stageInner) - pad * 2, dip(230.0));
+    D2D1_RECT_F chip = D2D1::RectF(stageInner.left + pad,
+                                   stageInner.top + pad,
+                                   stageInner.left + pad + chipW,
+                                   stageInner.top + pad + dip(28.0));
+    fillRoundRect(chip, m_theme.colors.panel, 0.82f);
+    strokeRoundRect(chip, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    drawText(source, insetRect(chip, dip(8.0), 0.0f),
+             m_formats.smallLeft.Get(), m_theme.colors.gold);
+
+    const std::wstring playState = m_controller.player()->playing()
+        ? L"PLAYING" : L"PAUSE";
+    drawText(playState,
+             D2D1::RectF(stageInner.right - dip(110.0),
+                         stageInner.bottom - dip(34.0),
+                         stageInner.right - pad, stageInner.bottom - dip(6.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+
+    if (!lyrics->hasLyrics()) {
+        std::wstring title = m_controller.currentTitle();
+        if (title.empty())
+            title = L"JT Player";
+        drawText(title,
+                 D2D1::RectF(stageInner.left + pad,
+                             stageInner.top + rectHeight(stageInner) * 0.42f,
+                             stageInner.right - pad,
+                             stageInner.top + rectHeight(stageInner) * 0.42f + dip(44.0)),
+                 m_formats.titleCenter.Get(), m_theme.colors.ink);
+        drawText(source,
+                 D2D1::RectF(stageInner.left + pad,
+                             stageInner.top + rectHeight(stageInner) * 0.42f + dip(46.0),
+                             stageInner.right - pad,
+                             stageInner.top + rectHeight(stageInner) * 0.42f + dip(76.0)),
+                 m_formats.smallCenter.Get(), m_theme.colors.muted);
+    } else {
+        theme::Color currentColor = m_theme.colors.signal;
+        theme::parseColor(m_controller.lyricsColor(), currentColor);
+        const double fontPx = std::clamp(
+            static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+        const float lineH = dip(fontPx * 1.62);
+        const float centerY = (stageInner.top + stageInner.bottom) * 0.5f;
+        const int current = lyrics->currentIndex();
+        const double display = m_lyricsDisplayIndex >= 0.0
+            ? m_lyricsDisplayIndex : std::max(0, current);
+        const int radius = static_cast<int>(rectHeight(stageInner) / lineH) + 2;
+        const int first = std::max(0, static_cast<int>(std::floor(display)) - radius);
+        const int last = std::min(lyrics->lineCount(),
+                                  static_cast<int>(std::ceil(display)) + radius + 1);
+        for (int i = first; i < last; ++i) {
+            const float y = centerY + static_cast<float>(i - display) * lineH;
+            D2D1_RECT_F lineRect = D2D1::RectF(
+                stageInner.left + pad * 2, y - lineH * 0.5f,
+                stageInner.right - pad * 2, y + lineH * 0.5f);
+            if (lineRect.bottom < stageInner.top || lineRect.top > stageInner.bottom)
+                continue;
+            const double distance = std::abs(i - display);
+            const float alpha = static_cast<float>(
+                std::clamp(1.0 - distance * 0.13, 0.18, 1.0));
+            if (i == current) {
+                drawText(lyrics->lines()[i].text, lineRect,
+                         m_formats.lyricsCurrent.Get(), currentColor, 1.0f);
+            } else {
+                drawText(lyrics->lines()[i].text, lineRect,
+                         m_formats.lyricsNeighbor.Get(),
+                         m_theme.colors.lyricsNormal, alpha);
+            }
+        }
+    }
+    m_renderTarget->PopAxisAlignedClip();
+
+    drawPlaceholder(layout.meterPlaceholder,
+                    L"POWER · DUAL VU METERS",
+                    L"W3 仪表接入");
+    drawPlaceholder(layout.waveformPlaceholder,
+                    L"WAVEFORM",
+                    L"");
+    // W3 前先用进度条占位并支持点击 seek，波形峰值在 W3 替换。
+    PlayerEngine *player = m_controller.player();
+    const double ratio = player->duration() > 0.0
+        ? std::clamp(player->positionNow() / player->duration(), 0.0, 1.0)
+        : 0.0;
+    D2D1_RECT_F progress = D2D1::RectF(
+        layout.waveformPlaceholder.left + pad,
+        layout.waveformPlaceholder.top + dip(38.0),
+        layout.waveformPlaceholder.right - pad,
+        layout.waveformPlaceholder.top + dip(46.0));
+    fillRoundRect(progress, m_theme.colors.waveformUnplayed);
+    if (ratio > 0.0) {
+        D2D1_RECT_F played = progress;
+        played.right = played.left + rectWidth(progress) * static_cast<float>(ratio);
+        fillRoundRect(played, m_theme.colors.signal);
+        fillRect(D2D1::RectF(played.right - dip(1.0),
+                             layout.waveformPlaceholder.top + dip(32.0),
+                             played.right + dip(1.0),
+                             layout.waveformPlaceholder.bottom - dip(8.0)),
+                 m_theme.colors.accent);
+    }
+    drawText(formatTime(player->positionNow()),
+             D2D1::RectF(layout.waveformPlaceholder.left + pad,
+                         layout.waveformPlaceholder.bottom - dip(24.0),
+                         layout.waveformPlaceholder.left + dip(90.0),
+                         layout.waveformPlaceholder.bottom - dip(2.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+    drawText(formatTime(player->duration()),
+             D2D1::RectF(layout.waveformPlaceholder.right - dip(90.0),
+                         layout.waveformPlaceholder.bottom - dip(24.0),
+                         layout.waveformPlaceholder.right - pad,
+                         layout.waveformPlaceholder.bottom - dip(2.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+    (void)spacing;
+}
+
+void JTApp::drawRightPanel(const Layout &layout)
+{
+    fillRect(layout.right, m_theme.colors.panel);
+    drawLine(layout.right.left, layout.right.top, layout.right.left,
+             layout.right.bottom, m_theme.colors.line,
+             dip(m_theme.metrics.borderWidth));
+    const float pad = dip(m_theme.metrics.padding);
+    const float spacing = dip(m_theme.metrics.spacing);
+    PlayerEngine *player = m_controller.player();
+
+    fillRoundRect(layout.rightCover, m_theme.colors.panelAlt);
+    strokeRoundRect(layout.rightCover, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+    drawText(L"CD-CHAMBER / MASTER",
+             D2D1::RectF(layout.rightCover.left + pad, layout.rightCover.top + dip(4.0),
+                         layout.rightCover.right - pad, layout.rightCover.top + dip(28.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+
+    const float discSize = dip(104.0);
+    const float discCx = layout.rightCover.left + pad + discSize * 0.5f;
+    const float discCy = layout.rightCover.top + dip(86.0);
+    for (int i = 5; i >= 1; --i) {
+        const float r = discSize * 0.5f * i / 5.0f;
+        m_brush->SetColor(toD2D(i % 2 ? m_theme.colors.accent
+                                      : m_theme.colors.panel,
+                                0.88f));
+        m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(discCx, discCy), r, r),
+                                    m_brush.Get());
+    }
+    m_brush->SetColor(toD2D(m_theme.colors.bg));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(discCx, discCy), dip(11.0), dip(11.0)),
+        m_brush.Get());
+    m_brush->SetColor(toD2D(player->playing() ? m_theme.colors.signal
+                                              : m_theme.colors.muted));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(discCx, discCy), dip(4.0), dip(4.0)),
+        m_brush.Get());
+
+    D2D1_RECT_F squareCover = D2D1::RectF(
+        layout.rightCover.right - pad - discSize,
+        layout.rightCover.top + dip(34.0),
+        layout.rightCover.right - pad,
+        layout.rightCover.top + dip(34.0) + discSize);
+    drawCover(squareCover, false);
+    strokeRect(squareCover, m_theme.colors.line,
+               dip(m_theme.metrics.borderWidth));
+
+    std::vector<std::wstring> chips;
+    if (!player->formatName().empty())
+        chips.push_back(upperAscii(player->formatName()));
+    chips.push_back(player->lossless() ? L"lossless" : L"lossy");
+    if (player->sampleRate() > 0)
+        chips.push_back(std::to_wstring(player->sampleRate()));
+    if (player->bitDepth() > 0)
+        chips.push_back(std::to_wstring(player->bitDepth()) + L"bit");
+    float chipX = layout.rightCover.left + pad;
+    const float chipY = layout.rightCover.bottom - dip(34.0);
+    for (const std::wstring &chip : chips) {
+        const float chipW = dip(58.0);
+        if (chipX + chipW > layout.rightCover.right - pad)
+            break;
+        D2D1_RECT_F chipRect = D2D1::RectF(chipX, chipY, chipX + chipW,
+                                           chipY + dip(24.0));
+        fillRoundRect(chipRect, m_theme.colors.panel);
+        strokeRoundRect(chipRect, m_theme.colors.line,
+                        dip(m_theme.metrics.borderWidth));
+        drawText(chip, chipRect, m_formats.monoCenter.Get(),
+                 m_theme.colors.gold);
+        chipX += chipW + spacing * 0.5f;
+    }
+
+    fillRoundRect(layout.metadata, m_theme.colors.panelAlt);
+    strokeRoundRect(layout.metadata, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+    drawText(L"AUDIO METADATA",
+             D2D1::RectF(layout.metadata.left + pad, layout.metadata.top + dip(4.0),
+                         layout.metadata.right - pad, layout.metadata.top + dip(30.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+    drawText(L"MASTER",
+             D2D1::RectF(layout.metadata.right - dip(90.0),
+                         layout.metadata.top + dip(4.0),
+                         layout.metadata.right - pad,
+                         layout.metadata.top + dip(30.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+
+    std::wstring sampleRate = L"—";
+    if (player->sampleRate() > 0) {
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"%d Hz", player->sampleRate());
+        sampleRate = buf;
+    }
+    std::wstring bitrate = L"—";
+    if (player->bitrateKbps() > 0) {
+        bitrate = std::to_wstring(player->bitrateKbps()) + L" kbps";
+        if (player->bitDepth() > 0)
+            bitrate += L" · " + std::to_wstring(player->bitDepth()) + L"-bit";
+    }
+    const std::pair<std::wstring, std::wstring> rows[] = {
+        {L"曲目名称", m_controller.currentTitle()},
+        {L"主要歌手", m_controller.currentArtist()},
+        {L"所属专辑", m_controller.currentAlbum()},
+        {L"音频编码", player->codecName().empty()
+                          ? upperAscii(player->formatName()) : player->codecName()},
+        {L"采样频率", sampleRate},
+        {L"码率 / 位深", bitrate},
+        {L"声道", player->channels() == 2 ? L"STEREO"
+                    : player->channels() == 1 ? L"MONO"
+                    : player->channels() > 0 ? std::to_wstring(player->channels()) + L" CH"
+                                             : L"—"},
+        {L"无损状态", player->lossless() ? L"LOSSLESS" : L"—"},
+    };
+    float rowY = layout.metadata.top + dip(36.0);
+    const float rowH = dip(26.0);
+    for (const auto &row : rows) {
+        if (rowY + rowH > layout.metadata.bottom - dip(4.0))
+            break;
+        drawText(row.first,
+                 D2D1::RectF(layout.metadata.left + pad, rowY,
+                             layout.metadata.left + dip(92.0), rowY + rowH),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+        drawText(row.second.empty() ? L"—" : row.second,
+                 D2D1::RectF(layout.metadata.left + dip(98.0), rowY,
+                             layout.metadata.right - pad, rowY + rowH),
+                 m_formats.smallRight.Get(),
+                 row.first == L"采样频率" || row.first == L"码率 / 位深"
+                     ? m_theme.colors.signal : m_theme.colors.ink);
+        rowY += rowH;
+    }
+
+    if (rectHeight(layout.rightMeters) > dip(70.0)) {
+        const float halfW = (rectWidth(layout.rightMeters) - spacing) * 0.5f;
+        const float vuH = std::min(dip(118.0), rectHeight(layout.rightMeters) * 0.52f);
+        drawPlaceholder(D2D1::RectF(layout.rightMeters.left, layout.rightMeters.top,
+                                    layout.rightMeters.left + halfW,
+                                    layout.rightMeters.top + vuH),
+                        L"ANALOG VU L", L"W3");
+        drawPlaceholder(D2D1::RectF(layout.rightMeters.left + halfW + spacing,
+                                    layout.rightMeters.top,
+                                    layout.rightMeters.right,
+                                    layout.rightMeters.top + vuH),
+                        L"ANALOG VU R", L"W3");
+        D2D1_RECT_F spectrum = D2D1::RectF(
+            layout.rightMeters.left, layout.rightMeters.top + vuH + spacing,
+            layout.rightMeters.right, layout.rightMeters.bottom);
+        if (rectHeight(spectrum) > dip(44.0))
+            drawPlaceholder(spectrum, L"RTA · SPECTRUM", L"W3 频谱接入");
+    }
+}
+
+void JTApp::drawBottomBar(const Layout &layout,
+                          const std::vector<Button> &buttons)
+{
+    fillRect(layout.bottomBar, m_theme.colors.panel);
+    drawLine(layout.bottomBar.left, layout.bottomBar.top,
+             layout.bottomBar.right, layout.bottomBar.top,
+             m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    const float pad = dip(m_theme.metrics.padding);
+    PlayerEngine *player = m_controller.player();
+
+    // 左侧信息放在齿轮/VOCAL/EQ 下方，避免挤压居中的播放键。
+    const int current = m_controller.playlist()->currentIndex();
+    wchar_t trackBuf[64] = {};
+    swprintf_s(trackBuf, L"TRACK %02d / %02d", current >= 0 ? current + 1 : 0,
+               m_controller.playlist()->totalCount());
+    drawText(trackBuf,
+             D2D1::RectF(layout.bottomBar.left + pad,
+                         layout.bottomBar.bottom - dip(30.0),
+                         layout.bottomBar.left + dip(150.0),
+                         layout.bottomBar.bottom - dip(4.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.muted);
+    drawText(formatTime(player->positionNow()),
+             D2D1::RectF(layout.bottomBar.left + dip(150.0),
+                         layout.bottomBar.bottom - dip(34.0),
+                         layout.bottomBar.left + dip(230.0),
+                         layout.bottomBar.bottom - dip(2.0)),
+             m_formats.titleLeft.Get(), m_theme.colors.signal);
+    std::wstring formatInfo;
+    if (player->bitrateKbps() > 0)
+        formatInfo = std::to_wstring(player->bitrateKbps()) + L" KBPS";
+    formatInfo = joinDisplay(formatInfo, upperAscii(player->formatName()), L"  ");
+    drawText(formatInfo,
+             D2D1::RectF(layout.bottomBar.left + dip(232.0),
+                         layout.bottomBar.bottom - dip(30.0),
+                         layout.bottomBar.left + dip(360.0),
+                         layout.bottomBar.bottom - dip(4.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.gold);
+
+    for (const Button &button : buttons) {
+        if (button.id == ButtonId::AddFiles ||
+            button.id == ButtonId::AddFolder ||
+            button.id == ButtonId::DeleteSelected ||
+            button.id == ButtonId::ClearPlaylist)
+            continue;
+        drawButton(button);
+    }
+
+    drawText(L"VOLUME",
+             D2D1::RectF(layout.volumeTrack.left,
+                         layout.bottomBar.top + dip(8.0),
+                         layout.volumeTrack.right,
+                         layout.bottomBar.top + dip(30.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+    fillRoundRect(layout.volumeTrack, m_theme.colors.waveformUnplayed);
+    const float volume = static_cast<float>(std::clamp(player->volume(), 0.0, 1.0));
+    D2D1_RECT_F filled = layout.volumeTrack;
+    filled.right = filled.left + rectWidth(layout.volumeTrack) * volume;
+    fillRoundRect(filled, m_theme.colors.signal);
+    const float knobX = filled.right;
+    const float knobY = (layout.volumeTrack.top + layout.volumeTrack.bottom) * 0.5f;
+    m_brush->SetColor(toD2D(m_theme.colors.ink));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(knobX, knobY), dip(7.0), dip(7.0)),
+        m_brush.Get());
+    wchar_t volumeBuf[32] = {};
+    swprintf_s(volumeBuf, L"%d%%", static_cast<int>(std::llround(volume * 100.0)));
+    drawText(volumeBuf,
+             D2D1::RectF(layout.volumeTrack.left,
+                         layout.bottomBar.bottom - dip(30.0),
+                         layout.volumeTrack.right,
+                         layout.bottomBar.bottom - dip(4.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
 }
 
 void JTApp::onPaint()
 {
     PAINTSTRUCT ps = {};
     BeginPaint(m_hwnd, &ps);
-    if (createDeviceResources()) {
+    if (createDeviceResources() && ensureTextFormats()) {
+        m_layout = computeLayout();
+        m_buttons = buildButtons(m_layout);
         m_renderTarget->BeginDraw();
         m_renderTarget->Clear(toD2D(m_theme.colors.bg));
-        const std::wstring title = m_controller.currentTitle().empty()
-            ? L"JT Player"
-            : m_controller.currentTitle();
-        const D2D1_SIZE_F size = m_renderTarget->GetSize();
-        m_brush->SetColor(toD2D(m_theme.colors.ink));
-        m_renderTarget->DrawTextW(
-            title.c_str(), static_cast<UINT32>(title.size()), m_textFormat.Get(),
-            D2D1::RectF(16.0f, 12.0f, size.width - 16.0f, 48.0f), m_brush.Get());
+        drawLeftPanel(m_layout);
+        drawCenterPanel(m_layout);
+        drawRightPanel(m_layout);
+        drawTopBar(m_layout);
+        drawBottomBar(m_layout, m_buttons);
+        for (const Button &button : m_buttons) {
+            if (button.id == ButtonId::AddFiles ||
+                button.id == ButtonId::AddFolder ||
+                button.id == ButtonId::DeleteSelected ||
+                button.id == ButtonId::ClearPlaylist)
+                drawButton(button);
+        }
         if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
             discardDeviceResources();
     }
     EndPaint(m_hwnd, &ps);
+}
+
+const JTApp::Button *JTApp::buttonAt(float x, float y) const
+{
+    for (const Button &button : m_buttons) {
+        if (contains(button.rect, x, y))
+            return &button;
+    }
+    return nullptr;
+}
+
+int JTApp::listRowAt(float x, float y)
+{
+    if (!contains(m_layout.list, x, y))
+        return -1;
+    const float rowH = dip(m_theme.metrics.rowHeight);
+    const int row = static_cast<int>((y - m_layout.list.top + m_listScrollY) / rowH);
+    return row >= 0 && row < m_controller.playlist()->count() ? row : -1;
+}
+
+void JTApp::clampListScroll()
+{
+    const float rowH = dip(m_theme.metrics.rowHeight);
+    const double contentH = m_controller.playlist()->count() *
+                            static_cast<double>(rowH);
+    const double viewportH = rectHeight(m_layout.list);
+    m_listScrollY = std::clamp(m_listScrollY, 0.0,
+                               std::max(0.0, contentH - viewportH));
+}
+
+void JTApp::ensureRowVisible(int row)
+{
+    if (row < 0)
+        return;
+    if (rectHeight(m_layout.list) <= 0.0f)
+        m_layout = computeLayout();
+    const float rowH = dip(m_theme.metrics.rowHeight);
+    const double top = row * static_cast<double>(rowH);
+    const double bottom = top + rowH;
+    if (top < m_listScrollY)
+        m_listScrollY = top;
+    else if (bottom > m_listScrollY + rectHeight(m_layout.list))
+        m_listScrollY = bottom - rectHeight(m_layout.list);
+    clampListScroll();
+}
+
+void JTApp::selectRow(int row, bool ctrl, bool shift, bool ensureVisible)
+{
+    const int count = m_controller.playlist()->count();
+    if (count == 0)
+        return;
+    row = std::clamp(row, 0, count - 1);
+    if (shift && m_anchorRow >= 0) {
+        if (!ctrl)
+            m_selectedRows.clear();
+        const int first = std::min(m_anchorRow, row);
+        const int last = std::max(m_anchorRow, row);
+        for (int i = first; i <= last; ++i)
+            m_selectedRows.insert(i);
+    } else if (ctrl) {
+        if (m_selectedRows.count(row))
+            m_selectedRows.erase(row);
+        else
+            m_selectedRows.insert(row);
+        m_anchorRow = row;
+    } else {
+        m_selectedRows = {row};
+        m_anchorRow = row;
+    }
+    m_focusRow = row;
+    if (ensureVisible)
+        ensureRowVisible(row);
+}
+
+void JTApp::deleteSelectedRows()
+{
+    if (m_selectedRows.empty())
+        return;
+    std::vector<int> rows(m_selectedRows.begin(), m_selectedRows.end());
+    m_controller.playlist()->removeRowsAt(rows);
+    m_selectedRows.clear();
+    m_focusRow = -1;
+    m_anchorRow = -1;
+    clampListScroll();
+    invalidate();
+}
+
+void JTApp::setVolumeFromX(float x)
+{
+    const float width = rectWidth(m_layout.volumeTrack);
+    if (width <= 0.0f)
+        return;
+    const double volume = std::clamp(
+        static_cast<double>((x - m_layout.volumeTrack.left) / width), 0.0, 1.0);
+    m_controller.player()->setVolume(volume);
+    invalidate();
+}
+
+void JTApp::activateButton(ButtonId id)
+{
+    switch (id) {
+    case ButtonId::AddFiles:
+        addFilesDialog();
+        break;
+    case ButtonId::AddFolder:
+        addFolderDialog();
+        break;
+    case ButtonId::DeleteSelected:
+        deleteSelectedRows();
+        break;
+    case ButtonId::ClearPlaylist:
+        m_controller.playlist()->clear();
+        m_selectedRows.clear();
+        m_focusRow = -1;
+        m_anchorRow = -1;
+        m_listScrollY = 0.0;
+        break;
+    case ButtonId::Gear:
+        showNotice(L"设置面板将在 W4 接入");
+        break;
+    case ButtonId::Vocal:
+        m_controller.player()->toggleVocal();
+        break;
+    case ButtonId::Eq:
+        m_controller.player()->setEqEnabled(!m_controller.player()->eqEnabled());
+        showNotice(L"EQ 面板将在 W4 接入");
+        break;
+    case ButtonId::Previous:
+        m_controller.playPrevious();
+        break;
+    case ButtonId::PlayPause:
+        m_controller.togglePlayPause();
+        break;
+    case ButtonId::Next:
+        m_controller.playNext();
+        break;
+    case ButtonId::Repeat:
+        m_controller.cycleRepeatMode();
+        break;
+    case ButtonId::None:
+        break;
+    }
+    invalidate();
+}
+
+void JTApp::addFilesDialog()
+{
+    std::vector<wchar_t> buffer(65536, L'\0');
+    static const wchar_t filter[] =
+        L"音频文件\0*.mp3;*.flac;*.ogg;*.wav;*.m4a;*.aac;*.opus;*.webm;*.mp4;*.wma;*.ape;*.dsf;*.dff;*.aiff;*.aif\0"
+        L"所有文件\0*.*\0";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(buffer.size());
+    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST |
+                OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn))
+        return;
+
+    std::vector<std::wstring> paths;
+    const wchar_t *p = buffer.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        paths.push_back(first);
+    } else {
+        while (*p != L'\0') {
+            std::wstring name(p);
+            paths.push_back(first + L"\\" + name);
+            p += name.size() + 1;
+        }
+    }
+    if (!paths.empty())
+        m_controller.addPathsAndPlay(paths);
+}
+
+void JTApp::addFolderDialog()
+{
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = m_hwnd;
+    bi.lpszTitle = L"选择音乐文件夹";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl)
+        return;
+    wchar_t path[MAX_PATH] = {};
+    const bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok)
+        return;
+    const int before = m_controller.playlist()->totalCount();
+    m_controller.playlist()->addFolderPath(path);
+    if (m_controller.playlist()->totalCount() > before)
+        m_controller.playAtIndex(before);
+    invalidate();
+}
+
+void JTApp::handleDroppedFiles(HDROP drop)
+{
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> files;
+    int firstAdded = -1;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        if (len == 0)
+            continue;
+        std::vector<wchar_t> buf(len + 1, L'\0');
+        if (DragQueryFileW(drop, i, buf.data(), len + 1) == 0)
+            continue;
+        std::wstring path(buf.data());
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            const int before = m_controller.playlist()->totalCount();
+            m_controller.playlist()->addFolderPath(path);
+            if (firstAdded < 0 &&
+                m_controller.playlist()->totalCount() > before)
+                firstAdded = before;
+        } else {
+            files.push_back(std::move(path));
+        }
+    }
+    DragFinish(drop);
+    if (!files.empty()) {
+        const int before = m_controller.playlist()->totalCount();
+        m_controller.playlist()->addPaths(files);
+        if (firstAdded < 0 && m_controller.playlist()->totalCount() > before)
+            firstAdded = before;
+    }
+    if (firstAdded >= 0)
+        m_controller.playAtIndex(firstAdded);
+    invalidate();
+}
+
+LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_TIMER:
+        if (wp == kTickTimerId) {
+            m_controller.tick();
+            const int current = m_controller.lyrics()->currentIndex();
+            const double target = std::max(0, current);
+            if (m_lyricsDisplayIndex < 0.0 ||
+                std::abs(m_lyricsDisplayIndex - target) > 12.0) {
+                m_lyricsDisplayIndex = target;
+            } else {
+                m_lyricsDisplayIndex += (target - m_lyricsDisplayIndex) * 0.28;
+                if (std::abs(m_lyricsDisplayIndex - target) < 0.002)
+                    m_lyricsDisplayIndex = target;
+            }
+            if (m_controller.player()->playing() ||
+                std::abs(m_lyricsDisplayIndex - target) > 0.002 ||
+                (!m_notice.empty() && GetTickCount64() < m_noticeUntil + 100))
+                invalidate();
+            if (!m_notice.empty() && GetTickCount64() >= m_noticeUntil) {
+                m_notice.clear();
+                invalidate();
+            }
+        }
+        return 0;
+    case WM_SIZE:
+        onResize(LOWORD(lp), HIWORD(lp));
+        return 0;
+    case WM_DPICHANGED:
+        onDpiChanged(HIWORD(wp), reinterpret_cast<const RECT *>(lp));
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto *info = reinterpret_cast<MINMAXINFO *>(lp);
+        info->ptMinTrackSize.x = static_cast<LONG>(1024 * m_dpiScale);
+        info->ptMinTrackSize.y = static_cast<LONG>(640 * m_dpiScale);
+        return 0;
+    }
+    case WM_PAINT:
+        onPaint();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DROPFILES:
+        handleDroppedFiles(reinterpret_cast<HDROP>(wp));
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == kSearchEditId && HIWORD(wp) == EN_CHANGE &&
+            reinterpret_cast<HWND>(lp) == m_searchEdit) {
+            const int len = GetWindowTextLengthW(m_searchEdit);
+            std::vector<wchar_t> buf(static_cast<size_t>(len) + 1, L'\0');
+            GetWindowTextW(m_searchEdit, buf.data(), len + 1);
+            m_controller.playlist()->setFilter(buf.data());
+            m_selectedRows.clear();
+            m_focusRow = -1;
+            m_anchorRow = -1;
+            m_listScrollY = 0.0;
+            invalidate();
+            return 0;
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == m_searchEdit) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            const theme::Color ink = m_theme.colors.ink;
+            const theme::Color bg = m_theme.colors.panelAlt;
+            SetTextColor(dc, RGB(ink.r, ink.g, ink.b));
+            SetBkColor(dc, RGB(bg.r, bg.g, bg.b));
+            return reinterpret_cast<LRESULT>(m_searchBrush);
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        if (!m_mouseTracking) {
+            TRACKMOUSEEVENT tme = {};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            m_mouseTracking = true;
+        }
+        if (m_draggingVolume) {
+            setVolumeFromX(x);
+            return 0;
+        }
+        if (m_draggingScrollbar) {
+            const float rowH = dip(m_theme.metrics.rowHeight);
+            const double contentH = m_controller.playlist()->count() *
+                                    static_cast<double>(rowH);
+            const double viewportH = rectHeight(m_layout.list);
+            const float thumbH = std::max(
+                dip(28.0), static_cast<float>(viewportH * viewportH /
+                                              std::max(1.0, contentH)));
+            const double trackRange = std::max(1.0, viewportH - thumbH);
+            const double ratio = std::clamp(
+                static_cast<double>((y - m_scrollbarGrabOffset -
+                                     m_layout.list.top) / trackRange),
+                0.0, 1.0);
+            m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
+            invalidate();
+            return 0;
+        }
+        const Button *button = buttonAt(x, y);
+        const ButtonId hover = button && button->enabled ? button->id : ButtonId::None;
+        if (hover != m_hoverButton) {
+            m_hoverButton = hover;
+            invalidate();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        m_mouseTracking = false;
+        m_hoverButton = ButtonId::None;
+        invalidate();
+        return 0;
+    case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
+        const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        m_layout = computeLayout();
+        m_buttons = buildButtons(m_layout);
+        if (const Button *button = buttonAt(x, y)) {
+            if (button->enabled) {
+                m_pressedButton = button->id;
+                SetCapture(hwnd);
+                invalidate();
+            }
+            return 0;
+        }
+        D2D1_RECT_F volumeHit = insetRect(m_layout.volumeTrack, 0.0f, -dip(12.0));
+        if (contains(volumeHit, x, y)) {
+            m_draggingVolume = true;
+            SetCapture(hwnd);
+            setVolumeFromX(x);
+            return 0;
+        }
+        const float rowH = dip(m_theme.metrics.rowHeight);
+        const double contentH = m_controller.playlist()->count() *
+                                static_cast<double>(rowH);
+        if (contains(m_layout.list, x, y) &&
+            x >= m_layout.list.right - dip(10.0) &&
+            contentH > rectHeight(m_layout.list)) {
+            const float thumbH = std::max(
+                dip(28.0),
+                static_cast<float>(rectHeight(m_layout.list) *
+                                   rectHeight(m_layout.list) / contentH));
+            const float maxScroll = static_cast<float>(
+                contentH - rectHeight(m_layout.list));
+            const float thumbTop = m_layout.list.top +
+                (rectHeight(m_layout.list) - thumbH) *
+                    static_cast<float>(m_listScrollY / std::max(1.0f, maxScroll));
+            m_scrollbarGrabOffset = y >= thumbTop && y <= thumbTop + thumbH
+                ? y - thumbTop : thumbH * 0.5f;
+            m_draggingScrollbar = true;
+            SetCapture(hwnd);
+            SendMessageW(hwnd, WM_MOUSEMOVE, wp, lp);
+            return 0;
+        }
+        const int row = listRowAt(x, y);
+        if (row >= 0) {
+            selectRow(row, (wp & MK_CONTROL) != 0, (wp & MK_SHIFT) != 0);
+            invalidate();
+            return 0;
+        }
+        if (contains(m_layout.lyricsStage, x, y) &&
+            m_controller.lyrics()->hasLyrics()) {
+            const double fontPx = std::clamp(
+                static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+            const float lineH = dip(fontPx * 1.62);
+            const float centerY =
+                (m_layout.lyricsStage.top + m_layout.lyricsStage.bottom) * 0.5f;
+            const int index = static_cast<int>(std::llround(
+                m_lyricsDisplayIndex + (y - centerY) / lineH));
+            if (index >= 0 && index < m_controller.lyrics()->lineCount()) {
+                const double target = m_controller.lyrics()->lines()[index].time -
+                    m_controller.lyricsOffsetMs() / 1000.0;
+                m_controller.player()->seek(std::max(0.0, target));
+                invalidate();
+            }
+            return 0;
+        }
+        if (contains(m_layout.waveformPlaceholder, x, y) &&
+            m_controller.player()->duration() > 0.0) {
+            const float pad = dip(m_theme.metrics.padding);
+            const float left = m_layout.waveformPlaceholder.left + pad;
+            const float width = rectWidth(m_layout.waveformPlaceholder) - pad * 2;
+            const double ratio = std::clamp(
+                static_cast<double>((x - left) / std::max(1.0f, width)), 0.0, 1.0);
+            m_controller.player()->seek(ratio * m_controller.player()->duration());
+            invalidate();
+            return 0;
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        if (m_draggingVolume || m_draggingScrollbar) {
+            m_draggingVolume = false;
+            m_draggingScrollbar = false;
+            ReleaseCapture();
+            invalidate();
+            return 0;
+        }
+        if (m_pressedButton != ButtonId::None) {
+            const Button *button = buttonAt(x, y);
+            const ButtonId pressed = m_pressedButton;
+            m_pressedButton = ButtonId::None;
+            ReleaseCapture();
+            if (button && button->id == pressed && button->enabled)
+                activateButton(pressed);
+            invalidate();
+            return 0;
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        const int row = listRowAt(x, y);
+        if (row >= 0) {
+            selectRow(row, false, false);
+            m_controller.playAtRow(row);
+            invalidate();
+        }
+        return 0;
+    }
+    case WM_RBUTTONDOWN: {
+        const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        const int row = listRowAt(x, y);
+        if (row >= 0 && m_selectedRows.count(row) == 0) {
+            selectRow(row, false, false);
+            invalidate();
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        POINT pt = {static_cast<short>(LOWORD(lp)),
+                    static_cast<short>(HIWORD(lp))};
+        ScreenToClient(hwnd, &pt);
+        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (contains(m_layout.list, static_cast<float>(pt.x),
+                     static_cast<float>(pt.y))) {
+            m_listScrollY -= delta / 120.0 * dip(m_theme.metrics.rowHeight) * 3.0;
+            clampListScroll();
+            invalidate();
+            return 0;
+        }
+        if (contains(m_layout.bottomBar, static_cast<float>(pt.x),
+                     static_cast<float>(pt.y))) {
+            m_controller.player()->setVolume(
+                m_controller.player()->volume() + (delta > 0 ? 0.05 : -0.05));
+            invalidate();
+            return 0;
+        }
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        if (GetFocus() == m_searchEdit)
+            break;
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const int count = m_controller.playlist()->count();
+        switch (wp) {
+        case VK_SPACE:
+            m_controller.togglePlayPause();
+            break;
+        case VK_DELETE:
+            deleteSelectedRows();
+            break;
+        case VK_RETURN:
+            if (m_focusRow >= 0)
+                m_controller.playAtRow(m_focusRow);
+            break;
+        case VK_LEFT:
+            m_controller.player()->seek(
+                std::max(0.0, m_controller.player()->positionNow() - 5.0));
+            break;
+        case VK_RIGHT:
+            m_controller.player()->seek(
+                std::min(m_controller.player()->duration(),
+                         m_controller.player()->positionNow() + 5.0));
+            break;
+        case VK_UP:
+            if (count > 0)
+                selectRow(m_focusRow < 0 ? 0 : m_focusRow - 1, ctrl, shift);
+            break;
+        case VK_DOWN:
+            if (count > 0)
+                selectRow(m_focusRow < 0 ? 0 : m_focusRow + 1, ctrl, shift);
+            break;
+        case VK_HOME:
+            if (count > 0)
+                selectRow(0, ctrl, shift);
+            break;
+        case VK_END:
+            if (count > 0)
+                selectRow(count - 1, ctrl, shift);
+            break;
+        case VK_PRIOR:
+        case VK_NEXT: {
+            if (count > 0) {
+                const int page = std::max(
+                    1, static_cast<int>(rectHeight(m_layout.list) /
+                                        dip(m_theme.metrics.rowHeight)));
+                selectRow((m_focusRow < 0 ? 0 : m_focusRow) +
+                              (wp == VK_NEXT ? page : -page),
+                          ctrl, shift);
+            }
+            break;
+        }
+        case 'A':
+            if (ctrl && count > 0) {
+                m_selectedRows.clear();
+                for (int i = 0; i < count; ++i)
+                    m_selectedRows.insert(i);
+                if (m_focusRow < 0)
+                    m_focusRow = 0;
+                m_anchorRow = m_focusRow;
+            }
+            break;
+        case 'F':
+            if (ctrl && m_searchEdit) {
+                SetFocus(m_searchEdit);
+                SendMessageW(m_searchEdit, EM_SETSEL, 0, -1);
+            }
+            break;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        invalidate();
+        return 0;
+    }
+    case WM_DESTROY:
+        KillTimer(hwnd, kTickTimerId);
+        DragAcceptFiles(hwnd, FALSE);
+        m_controller.saveState();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }

@@ -5,11 +5,15 @@ Qt Widgets 版在 `qt-rewrite` 分支保留可用，验证通过后再切换默�
 
 ## 阶段
 
-- **W0 逻辑剥离（当前）**：引擎/解码/列表/歌词/在线歌词/控制器去 Qt
+- **W0 逻辑剥离**：引擎/解码/列表/歌词/在线歌词/控制器去 Qt
   （信号槽→回调、QString→std::wstring、QNetwork→WinHTTP、QJson→自写轻量 JSON，
-  兼容 Qt 版 playlist.json / state.json），无界面，控制台测试程序验证。
-- W1 窗口骨架 → W2 列表+歌词 → W3 仪表 → W4 EQ/设置面板 →
-  W5 托盘/媒体键/单实例/DPI → W6 打包发布。
+  兼容 Qt 版 playlist.json / state.json），控制台测试程序验证。
+- **W1 窗口骨架**：Win32 主窗口 + Direct2D/DirectWrite + Theme 皮肤加载。
+- **W2 列表+歌词（当前）**：三栏布局（左封面卡+虚拟滚动列表、中央歌词大屏
+  WIC 封面压暗背景、右栏属性区）、顶栏、底栏播放键居中+齿轮占位；
+  双击播放、拖拽入窗、空格/Delete/方向键、系统 EDIT 搜索框、Per-Monitor DPI。
+  仪表/EQ/设置面板留位，W3/W4 接入。
+- W3 仪表 → W4 EQ/设置面板 → W5 托盘/媒体键/单实例 → W6 打包发布。
 
 ## 构建（Windows x64，MSVC 2022）
 
