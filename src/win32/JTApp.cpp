@@ -493,13 +493,13 @@ bool JTApp::ensureTextFormats(bool force)
     };
 
     const auto &fonts = m_theme.fonts;
-    const double small = std::max(10.0, fonts.baseSize - 1.0);
+    const double smallSize = std::max(10.0, fonts.baseSize - 1.0);
     const double lyrics = std::clamp(
         static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
     bool ok = true;
-    ok = make(m_formats.smallLeft, fonts.family, small, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
-    ok = make(m_formats.smallCenter, fonts.family, small, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
-    ok = make(m_formats.smallRight, fonts.family, small, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
+    ok = make(m_formats.smallLeft, fonts.family, smallSize, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
+    ok = make(m_formats.smallCenter, fonts.family, smallSize, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
+    ok = make(m_formats.smallRight, fonts.family, smallSize, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
     ok = make(m_formats.baseLeft, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
     ok = make(m_formats.baseCenter, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
     ok = make(m_formats.baseRight, fonts.family, fonts.baseSize, DWRITE_TEXT_ALIGNMENT_TRAILING) && ok;
