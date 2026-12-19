@@ -74,6 +74,7 @@ avutil-60.dll
 swresample-6.dll
 skins\                default.json + deepblue.json
 README.md             本文件
+LICENSE               MIT 许可证（本程序）
 LICENSE-FFmpeg.txt    FFmpeg LGPL 许可证文本
 ```
 
