@@ -20,6 +20,13 @@ class PlayerEngine : public QObject
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
     Q_PROPERTY(bool flacPluginLoaded READ flacPluginLoaded NOTIFY fileChanged)
+    // 遥测读数（阶段2中央舱体）：采样率/声道/码率/格式/无损/封面路径
+    Q_PROPERTY(int sampleRate READ sampleRate NOTIFY fileChanged)
+    Q_PROPERTY(int channels READ channels NOTIFY fileChanged)
+    Q_PROPERTY(int bitrateKbps READ bitrateKbps NOTIFY fileChanged)
+    Q_PROPERTY(QString formatName READ formatName NOTIFY fileChanged)
+    Q_PROPERTY(bool lossless READ lossless NOTIFY fileChanged)
+    Q_PROPERTY(QString coverPath READ coverPath NOTIFY fileChanged)
 
 public:
     enum class State { Stopped, Playing, Paused, Error };
@@ -38,6 +45,12 @@ public:
     QString errorString() const { return m_error; }
     bool flacPluginLoaded() const { return m_flacPlugin != 0; }
     bool bassReady() const { return m_bassReady; }
+    int sampleRate() const { return m_sampleRate; }
+    int channels() const { return m_channels; }
+    int bitrateKbps() const { return m_bitrateKbps; }
+    QString formatName() const { return m_formatName; }
+    bool lossless() const { return m_lossless; }
+    QString coverPath() const { return m_coverPath; }
 
     // 支持的扩展名判断（不依赖音频设备，供列表扫描与 UI 过滤用）
     static bool isSupportedFile(const QString &path);
@@ -58,6 +71,10 @@ public slots:
     QVariantList getLevels() const;
     // FFT 幅度数组（1024 点 FFT 的前 512 个 bin，0.0-1.0 左右），无声道时全 0
     QVariantList getFft() const;
+    // 32 段对数频谱（0..1），阶段2 SpectrumItem 用
+    QVariantList getSpectrum(int bands = 32) const;
+    // 实时进度（秒，不等 250ms 定时器），波形播放头 60fps 用
+    double positionNow() const;
 
 signals:
     void stateChanged();
@@ -85,5 +102,11 @@ private:
     double m_position = 0.0;
     double m_duration = 0.0;
     double m_volume = 0.8;
+    int m_sampleRate = 0;
+    int m_channels = 0;
+    int m_bitrateKbps = 0;
+    QString m_formatName;
+    bool m_lossless = false;
+    QString m_coverPath;
     QTimer m_timer;
 };

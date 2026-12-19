@@ -106,7 +106,10 @@ add_library(player_engine STATIC
     src/playlist/PlaylistModel.h
     src/playlist/Track.h
     src/app/AppController.cpp
-    src/app/AppController.h)
+    src/app/AppController.h
+    src/audio/WaveformScanner.cpp
+    src/audio/WaveformScanner.h
+    src/visual/VisualMath.h)
 target_include_directories(player_engine PUBLIC src)
 target_link_libraries(player_engine PUBLIC Qt6::Core bass)
 
@@ -115,6 +118,8 @@ target_link_libraries(player_engine PUBLIC Qt6::Core bass)
 # ---------------------------------------------------------------------------
 qt_add_executable(jt-player-qt
     src/app/main.cpp
+    src/visual/VisualItems.cpp
+    src/visual/VisualItems.h
     qml/qml.qrc)
 target_link_libraries(jt-player-qt PRIVATE
     player_engine Qt6::Gui Qt6::Qml Qt6::Quick)

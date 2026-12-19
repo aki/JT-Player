@@ -2,7 +2,11 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QDir>
 #include <QMetaObject>
+#include <vector>
+
+#include "visual/VisualMath.h"
 
 #include "bass.h"
 
@@ -83,6 +87,38 @@ bool PlayerEngine::openPath(const QString &path, bool autoplay)
         ? 0.0
         : BASS_ChannelBytes2Seconds(m_stream, len);
     m_position = 0.0;
+    // 遥测：采样率/声道走 BASS_CHANNELINFO，码率用文件大小估算
+    BASS_CHANNELINFO info = {};
+    if (BASS_ChannelGetInfo(m_stream, &info)) {
+        m_sampleRate = static_cast<int>(info.freq);
+        m_channels = static_cast<int>(info.chans);
+    } else {
+        m_sampleRate = 0;
+        m_channels = 0;
+    }
+    const QString ext = QFileInfo(path).suffix().toLower();
+    m_formatName = ext.toUpper();
+    m_lossless = ext == "flac" || ext == "wav" || ext == "aiff" || ext == "aif";
+    const qint64 fileSize = QFileInfo(path).size();
+    m_bitrateKbps = m_duration > 0
+        ? static_cast<int>(fileSize * 8.0 / m_duration / 1000.0)
+        : 0;
+    // 封面：同名图片优先，其次同目录 cover/folder/front（标签内嵌封面阶段3）
+    m_coverPath.clear();
+    const QFileInfo fi(path);
+    const QStringList coverCandidates = {
+        fi.dir().filePath(fi.completeBaseName() + ".jpg"),
+        fi.dir().filePath(fi.completeBaseName() + ".png"),
+        fi.dir().filePath("cover.jpg"), fi.dir().filePath("cover.png"),
+        fi.dir().filePath("folder.jpg"), fi.dir().filePath("folder.png"),
+        fi.dir().filePath("front.jpg"), fi.dir().filePath("front.png"),
+    };
+    for (const QString &cand : coverCandidates) {
+        if (QFileInfo::exists(cand)) {
+            m_coverPath = cand;
+            break;
+        }
+    }
     BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, static_cast<float>(m_volume));
     BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0, &PlayerEngine::endSyncProc, this);
     setError(QString());
@@ -228,4 +264,29 @@ void __stdcall PlayerEngine::endSyncProc(unsigned long, unsigned long,
         self->setState(State::Stopped);
         emit self->playbackFinished();
     }, Qt::QueuedConnection);
+}
+
+QVariantList PlayerEngine::getSpectrum(int bands) const
+{
+    float fft[512] = {};
+    if (m_stream)
+        BASS_ChannelGetData(m_stream, fft, BASS_DATA_FFT1024);
+    const std::vector<float> bins(fft, fft + 512);
+    const double rate = m_sampleRate > 0 ? m_sampleRate : 44100;
+    const std::vector<double> vals = visual::spectrumBands(bins, rate, bands);
+    QVariantList out;
+    out.reserve(static_cast<int>(vals.size()));
+    for (double v : vals)
+        out.append(v);
+    return out;
+}
+
+double PlayerEngine::positionNow() const
+{
+    if (!m_stream)
+        return m_position;
+    const QWORD pos = BASS_ChannelGetPosition(m_stream, BASS_POS_BYTE);
+    if (pos == static_cast<QWORD>(-1))
+        return m_position;
+    return BASS_ChannelBytes2Seconds(m_stream, pos);
 }

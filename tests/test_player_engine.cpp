@@ -7,6 +7,9 @@
 #include "app/AppController.h"
 #include "audio/PlayerEngine.h"
 #include "playlist/PlaylistModel.h"
+#include "visual/VisualMath.h"
+
+#include <cmath>
 
 // 测试不依赖音频设备（CI runner 可能无声卡）：
 // 验格式判断、引擎纯逻辑、列表增删/搜索/排序/持久化、循环模式下一首逻辑。
@@ -177,6 +180,69 @@ private slots:
             const int idx = app.nextIndex(false);
             QVERIFY(idx >= 0 && idx < 3 && idx != 2); // 随机不等于当前
         }
+    }
+
+    void visualDbMapping()
+    {
+        QCOMPARE(visual::levelToDb(1.0), 0.0);
+        QVERIFY(std::abs(visual::levelToDb(0.1) - (-20.0)) < 0.001);
+        QCOMPARE(visual::levelToDb(0.0), -60.0);
+        QCOMPARE(visual::dbToNormalized(0.0), 1.0);
+        QCOMPARE(visual::dbToNormalized(-40.0), 0.0);
+        QCOMPARE(visual::dbToNormalized(-20.0), 0.5);
+        QCOMPARE(visual::levelToNormalized(0.0), 0.0);
+    }
+
+    void visualSpectrumBands()
+    {
+        // 512 bin / 44.1kHz：bin 23 约 990Hz 满幅，其余静音
+        std::vector<float> fft(512, 0.0f);
+        fft[23] = 1.0f;
+        const auto bands = visual::spectrumBands(fft, 44100.0, 32);
+        QCOMPARE(int(bands.size()), 32);
+        int peakBand = 0;
+        for (int i = 1; i < 32; ++i)
+            if (bands[i] > bands[peakBand]) peakBand = i;
+        QVERIFY(bands[peakBand] > 0.99);
+        QCOMPARE(bands[0], 0.0);
+        QCOMPARE(bands[31], 0.0);
+        // 空输入不崩溃
+        QCOMPARE(int(visual::spectrumBands({}, 44100.0, 32).size()), 32);
+    }
+
+    void visualWaveformPeaks()
+    {
+        // 立体声 4 帧 -> 2 桶
+        const std::vector<float> samples = {0.5f, -0.25f, -1.0f, 0.1f,
+                                            0.2f, 0.8f, 0.0f, -0.4f};
+        const auto peaks = visual::waveformPeaks(samples, 2, 2);
+        QCOMPARE(int(peaks.size()), 4);
+        QCOMPARE(peaks[0], 1.0);   // L 桶0
+        QCOMPARE(peaks[1], 0.25);  // R 桶0
+        QCOMPARE(peaks[2], 0.2);
+        QCOMPARE(peaks[3], 0.8);
+        // 单声道 L=R，空输入全零
+        const auto mono = visual::waveformPeaks({0.3f, -0.6f}, 1, 1);
+        QCOMPARE(mono[0], mono[1]);
+        QCOMPARE(int(visual::waveformPeaks({}, 2, 4).size()), 8);
+    }
+
+    void visualPeakHoldAndNeedle()
+    {
+        visual::PeakHold hold;
+        hold.update(0.8, 2, 0.1);
+        QCOMPARE(hold.peak, 0.8);
+        hold.update(0.2, 2, 0.1); // 保持期
+        hold.update(0.2, 2, 0.1);
+        QCOMPARE(hold.peak, 0.8);
+        hold.update(0.2, 2, 0.1); // 开始回落
+        QVERIFY(hold.peak < 0.8 && hold.peak > 0.2);
+        for (int i = 0; i < 100; ++i) hold.update(0.2, 2, 0.1);
+        QCOMPARE(hold.peak, 0.2); // 回落不低于当前值
+
+        visual::Needle needle;
+        for (int i = 0; i < 300; ++i) needle.step(0.7, 1.0 / 60.0);
+        QVERIFY(std::abs(needle.angle - 0.7) < 0.01); // 阻尼收敛
     }
 
     void statePersistenceRoundtrip()

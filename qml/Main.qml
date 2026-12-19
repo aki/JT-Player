@@ -2,10 +2,11 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtQuick.Window
 import JTPlayer 1.0
 
-// 阶段1静态布局：状态条 + 三栏（左列表 / 中碟舱占位 / 右歌词占位）+ 底栏控制。
-// VU/频谱/波形/碟舱旋转在阶段2做；色板字体走 Theme token。
+// 阶段2界面还原：状态条 + 三栏（左列表 / 中碟舱+波形+VU条 / 右表盘+频谱+歌词）+ 底栏。
+// 仪表为 C++ 自绘组件（JTPlayer.LevelMeter/AnalogVu/Spectrum/Waveform/DiscBay）。
 ApplicationWindow {
     id: window
     width: 1280
@@ -18,6 +19,75 @@ ApplicationWindow {
 
     property var selectedRows: []
     property int anchorRow: -1
+    property double discAngle: 0
+
+    // 机架按钮：凹槽底 + 细边框 + 按下高亮
+    component RackButton: Button {
+        id: rb
+        font.family: Theme.uiFont
+        font.pixelSize: 12
+        contentItem: Text {
+            text: rb.text
+            color: rb.enabled ? (rb.down ? Theme.signal : Theme.ink) : Theme.muted
+            font: rb.font
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            color: rb.down ? Theme.bg : Theme.panel2
+            border.color: rb.down ? Theme.signal : Theme.line
+            border.width: 1
+            implicitHeight: 30
+            implicitWidth: 76
+        }
+    }
+    component PanelLabel: Text {
+        color: Theme.muted
+        font.family: Theme.uiFont
+        font.pixelSize: 10
+        font.letterSpacing: 2
+    }
+    component Telemetry: ColumnLayout {
+        property string label: ""
+        property string value: "-"
+        spacing: 2
+        Text {
+            text: label
+            color: Theme.muted
+            font.family: Theme.uiFont
+            font.pixelSize: 9
+            font.letterSpacing: 2
+        }
+        Text {
+            text: value
+            color: Theme.signal
+            font.family: Theme.monoFont
+            font.pixelSize: 14
+        }
+    }
+
+    // 60fps 仪表刷新：窗口隐藏/最小化时停（降 CPU，沿用 Electron 版行为）
+    Timer {
+        interval: 16
+        repeat: true
+        running: window.visible && window.visibility !== Window.Minimized
+        onTriggered: {
+            var lv = player.getLevels()
+            vuStrip.levelL = lv[0]
+            vuStrip.levelR = lv[1]
+            analogVu.level = Math.max(lv[0], lv[1])
+            spectrum.values = player.getSpectrum(32)
+            wave.progress = player.duration > 0
+                ? player.positionNow() / player.duration : 0
+            if (player.playing)
+                window.discAngle = (window.discAngle + 0.75) % 360
+        }
+    }
+    Connections {
+        target: player
+        function onFileChanged() { waveform.scan(player.currentPath) }
+    }
+    Component.onCompleted: waveform.scan(player.currentPath)
 
     function fmt(sec) {
         if (!isFinite(sec) || sec < 0) sec = 0
@@ -137,12 +207,12 @@ ApplicationWindow {
                     anchors.margins: 12
                     spacing: 8
 
-                    Text {
-                        text: "播放列表 PLAYLIST"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        font.letterSpacing: 2
+                    RowLayout {
+                        Rectangle {
+                            width: 6; height: 6; radius: 3
+                            color: player.playing ? Theme.ok : Theme.muted
+                        }
+                        PanelLabel { text: "播放列表 PLAYLIST" }
                     }
                     TextField {
                         id: searchField
@@ -235,71 +305,119 @@ ApplicationWindow {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 6
-                        Button { text: "添加文件"; onClicked: fileDialog.open() }
-                        Button { text: "添加文件夹"; onClicked: folderDialog.open() }
-                        Button {
+                        RackButton { text: "添加文件"; onClicked: fileDialog.open() }
+                        RackButton { text: "添加文件夹"; onClicked: folderDialog.open() }
+                        RackButton {
                             text: "删除选中"
                             enabled: window.selectedRows.length > 0
                             onClicked: window.deleteSelected()
                         }
-                        Button { text: "清空"; onClicked: playlist.clear() }
+                        RackButton { text: "清空"; onClicked: playlist.clear() }
                     }
                 }
                 Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
             }
 
-            // 中：碟舱占位 + 曲名
+            // 中：碟舱 + 曲名 + 遥测 + 波形 + VU 条
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 color: Theme.bg
                 ColumnLayout {
-                    anchors.centerIn: parent
-                    spacing: 20
-                    Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 20
+                    spacing: 14
+
+                    DiscBay {
                         Layout.alignment: Qt.AlignHCenter
-                        width: 280; height: 280; radius: 140
-                        color: Theme.panel2
-                        border.color: Theme.line
-                        border.width: 1
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 90; height: 90; radius: 45
-                            color: Theme.panel
-                            border.color: Theme.gold
-                            border.width: 1
-                        }
-                        Text {
-                            anchors.centerIn: parent
-                            text: "JT"
-                            color: Theme.gold
-                            font.family: Theme.uiFont
-                            font.pixelSize: 22
-                            font.letterSpacing: 4
-                            font.bold: true
-                        }
+                        Layout.preferredWidth: 300
+                        Layout.preferredHeight: 300
+                        coverPath: player.coverPath
+                        angle: window.discAngle
+                        spinning: player.playing
                     }
                     Text {
                         Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: 560
                         text: app.currentTitle !== "" ? app.currentTitle : "未选择曲目"
                         color: Theme.ink
                         font.family: Theme.uiFont
                         font.pixelSize: 20
                         font.weight: Font.DemiBold
                         elide: Text.ElideMiddle
-                        Layout.maximumWidth: 480
+                        horizontalAlignment: Text.AlignHCenter
                     }
-                    Text {
+                    RowLayout {
                         Layout.alignment: Qt.AlignHCenter
-                        text: "拖拽音频文件到窗口即可添加播放"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: 12
+                        spacing: 28
+                        Telemetry {
+                            label: "FORMAT"
+                            value: player.formatName !== "" ? player.formatName : "-"
+                        }
+                        Telemetry {
+                            label: "SAMPLE RATE"
+                            value: player.sampleRate > 0
+                                ? (player.sampleRate / 1000).toFixed(1) + " kHz" : "-"
+                        }
+                        Telemetry {
+                            label: "CHANNELS"
+                            value: player.channels > 0
+                                ? (player.channels === 2 ? "STEREO"
+                                   : player.channels === 1 ? "MONO"
+                                   : player.channels + " CH") : "-"
+                        }
+                        Telemetry {
+                            label: "BITRATE"
+                            value: player.bitrateKbps > 0
+                                ? player.bitrateKbps + " kbps" : "-"
+                        }
+                        ColumnLayout {
+                            spacing: 2
+                            visible: player.lossless
+                            Text {
+                                text: "LOSSLESS"
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: 9
+                                font.letterSpacing: 2
+                            }
+                            RowLayout {
+                                spacing: 5
+                                Rectangle {
+                                    width: 7; height: 7; radius: 3.5
+                                    color: Theme.ok
+                                }
+                                Text {
+                                    text: "HiFi"
+                                    color: Theme.gold
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 14
+                                    font.bold: true
+                                }
+                            }
+                        }
                     }
+                    Waveform {
+                        id: wave
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 84
+                        peaks: waveform.peaks
+                        scanning: waveform.scanning
+                        onSeekRequested: function(ratio) {
+                            if (player.duration > 0)
+                                player.seek(ratio * player.duration)
+                        }
+                    }
+                    LevelMeter {
+                        id: vuStrip
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 56
+                    }
+                    Item { Layout.fillHeight: true }
                 }
             }
 
-            // 右：歌词占位
+            // 右：模拟表盘 + 频谱 + 歌词占位
             Rectangle {
                 Layout.preferredWidth: Theme.sideWidth
                 Layout.fillHeight: true
@@ -307,14 +425,20 @@ ApplicationWindow {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 12
-                    spacing: 8
-                    Text {
-                        text: "歌词 LYRICS"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        font.letterSpacing: 2
+                    spacing: 10
+                    PanelLabel { text: "电平 METER" }
+                    AnalogVu {
+                        id: analogVu
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 170
                     }
+                    PanelLabel { text: "频谱 SPECTRUM" }
+                    Spectrum {
+                        id: spectrum
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 120
+                    }
+                    PanelLabel { text: "歌词 LYRICS" }
                     Item { Layout.fillHeight: true }
                     Text {
                         Layout.alignment: Qt.AlignHCenter
@@ -341,13 +465,14 @@ ApplicationWindow {
                 anchors.rightMargin: 16
                 spacing: 12
 
-                Button { text: "上一首"; onClicked: app.playPrevious() }
-                Button {
-                    text: player.playing ? "暂停" : "播放"
+                RackButton { text: "⏮ 上一首"; onClicked: app.playPrevious() }
+                RackButton {
+                    text: player.playing ? "❚❚ 暂停" : "▶ 播放"
+                    Layout.preferredWidth: 96
                     onClicked: app.togglePlayPause()
                 }
-                Button { text: "下一首"; onClicked: app.playNext() }
-                Button {
+                RackButton { text: "下一首 ⏭"; onClicked: app.playNext() }
+                RackButton {
                     text: window.repeatLabel()
                     onClicked: app.cycleRepeatMode()
                 }
@@ -358,14 +483,7 @@ ApplicationWindow {
                     font.family: Theme.monoFont
                     font.pixelSize: 13
                 }
-                Slider {
-                    id: progress
-                    Layout.fillWidth: true
-                    from: 0
-                    to: Math.max(player.duration, 0.01)
-                    value: pressed ? value : player.position
-                    onMoved: player.seek(value)
-                }
+                Item { Layout.fillWidth: true }
                 Text {
                     text: window.fmt(player.duration)
                     color: Theme.muted
