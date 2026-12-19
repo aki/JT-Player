@@ -92,9 +92,13 @@ bool PlayerEngine::openPath(const QString &path, bool autoplay)
     if (BASS_ChannelGetInfo(m_stream, &info)) {
         m_sampleRate = static_cast<int>(info.freq);
         m_channels = static_cast<int>(info.chans);
+        // origres 为原始位深（如 16/24）；浮点源带 BASS_ORIGRES_FLOAT 标志位
+        const DWORD res = info.origres & ~static_cast<DWORD>(BASS_ORIGRES_FLOAT);
+        m_bitDepth = (res > 0 && res <= 64) ? static_cast<int>(res) : 0;
     } else {
         m_sampleRate = 0;
         m_channels = 0;
+        m_bitDepth = 0;
     }
     const QString ext = QFileInfo(path).suffix().toLower();
     m_formatName = ext.toUpper();

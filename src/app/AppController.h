@@ -5,6 +5,7 @@
 #include <QTimer>
 
 #include "audio/PlayerEngine.h"
+#include "lyrics/LyricsModel.h"
 #include "playlist/PlaylistModel.h"
 
 // 总调度：把 PlayerEngine 与 PlaylistModel 接起来，管循环模式、上下首、
@@ -15,6 +16,7 @@ class AppController : public QObject
     Q_OBJECT
     Q_PROPERTY(RepeatMode repeatMode READ repeatMode WRITE setRepeatMode NOTIFY repeatModeChanged)
     Q_PROPERTY(QString currentTitle READ currentTitle NOTIFY currentChanged)
+    Q_PROPERTY(QString currentArtist READ currentArtist NOTIFY currentChanged)
 
 public:
     enum class RepeatMode { ListLoop, RepeatOne, Shuffle };
@@ -25,8 +27,10 @@ public:
 
     PlayerEngine *player() { return &m_player; }
     PlaylistModel *playlist() { return &m_playlist; }
+    LyricsModel *lyrics() { return &m_lyrics; }
     RepeatMode repeatMode() const { return m_repeat; }
     QString currentTitle() const;
+    QString currentArtist() const;
 
     // 状态文件路径（默认 AppDataLocation/state.json，测试可改）
     void setStatePath(const QString &path) { m_statePath = path; }
@@ -56,6 +60,7 @@ private slots:
 private:
     PlayerEngine m_player;
     PlaylistModel m_playlist;
+    LyricsModel m_lyrics;
     RepeatMode m_repeat = RepeatMode::ListLoop;
     QString m_statePath;
     QTimer m_saveTimer;

@@ -27,6 +27,8 @@ class PlayerEngine : public QObject
     Q_PROPERTY(QString formatName READ formatName NOTIFY fileChanged)
     Q_PROPERTY(bool lossless READ lossless NOTIFY fileChanged)
     Q_PROPERTY(QString coverPath READ coverPath NOTIFY fileChanged)
+    Q_PROPERTY(QUrl coverUrl READ coverUrl NOTIFY fileChanged)
+    Q_PROPERTY(int bitDepth READ bitDepth NOTIFY fileChanged)
 
 public:
     enum class State { Stopped, Playing, Paused, Error };
@@ -51,6 +53,11 @@ public:
     QString formatName() const { return m_formatName; }
     bool lossless() const { return m_lossless; }
     QString coverPath() const { return m_coverPath; }
+    QUrl coverUrl() const
+    {
+        return m_coverPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_coverPath);
+    }
+    int bitDepth() const { return m_bitDepth; }
 
     // 支持的扩展名判断（不依赖音频设备，供列表扫描与 UI 过滤用）
     static bool isSupportedFile(const QString &path);
@@ -73,7 +80,7 @@ public slots:
     QVariantList getFft() const;
     // 32 段对数频谱（0..1），阶段2 SpectrumItem 用
     QVariantList getSpectrum(int bands = 32) const;
-    // 实时进度（秒，不等 250ms 定时器），波形播放头 60fps 用
+    // 实时进度（秒，不等 250ms 定时器），波形播放头刷新用
     double positionNow() const;
 
 signals:
@@ -108,5 +115,6 @@ private:
     QString m_formatName;
     bool m_lossless = false;
     QString m_coverPath;
+    int m_bitDepth = 0;
     QTimer m_timer;
 };

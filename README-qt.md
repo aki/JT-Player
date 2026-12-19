@@ -1,8 +1,22 @@
-# JT Player — Qt C++ 重写（阶段1）
+# JT Player — Qt C++ 重写（阶段2 + JS 版界面重构）
 
 旧 Electron 版（0.2.5）在 `main` 分支保留；本分支 `qt-rewrite` 按方案清单
 （PLAN.md）分阶段重写：Qt 6 + QML 界面，BASS 主引擎，BASS_FX 做 EQ，
 FFmpeg 补格式。只做 Windows x64。
+
+## 阶段2 + 界面重构（按 JS 版截图）
+
+- 界面布局对齐 Electron 版：顶栏正在播放居中、左列表（封面卡+序号/歌名/
+  歌手/时长）、中央歌词大屏（封面预缩放压暗背景）、右 CD 舱（红色旋转碟+
+  封面）/AUDIO METADATA 属性表/双模拟表盘/频谱、中央下方双条电平+波形、
+  底栏播放控制键真居中（左 VOCAL/EQ/TRACK/大时间，右音量）
+- `src/lyrics/LyricsModel`：同名 `.lrc` 解析（多时间标签、offset、UTF-8/GBK），
+  中央滚动高亮、点击歌词行跳转；在线歌词阶段5接
+- 性能：仪表刷新 60→30fps 且仅播放+窗口可见时跑（暂停/最小化停并归零）；
+  自绘组件 FramebufferObject 渲染；波形 900 桶与表盘刻度静态层缓存，
+  每帧只合成缓存+动态元素；封面图 sourceSize 上限（背景 640、缩略图 116/300）；
+  波形扫描缓存上限 8 首淘汰最旧
+- `PlayerEngine` 新增 `bitDepth`（BASS origres）与 `coverUrl`
 
 ## 阶段1内容（引擎+列表+静态布局）
 

@@ -113,6 +113,8 @@ add_library(player_engine STATIC
     src/app/AppController.h
     src/audio/WaveformScanner.cpp
     src/audio/WaveformScanner.h
+    src/lyrics/LyricsModel.cpp
+    src/lyrics/LyricsModel.h
     src/visual/VisualMath.h)
 target_include_directories(player_engine PUBLIC src)
 target_link_libraries(player_engine PUBLIC Qt6::Core bass)

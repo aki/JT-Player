@@ -21,6 +21,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("player"), controller.player());
     engine.rootContext()->setContextProperty(QStringLiteral("playlist"), controller.playlist());
     engine.rootContext()->setContextProperty(QStringLiteral("waveform"), &waveform);
+    engine.rootContext()->setContextProperty(QStringLiteral("lyrics"), controller.lyrics());
     qmlRegisterType<LevelMeterItem>("JTPlayer", 1, 0, "LevelMeter");
     qmlRegisterType<AnalogVuItem>("JTPlayer", 1, 0, "AnalogVu");
     qmlRegisterType<SpectrumItem>("JTPlayer", 1, 0, "Spectrum");

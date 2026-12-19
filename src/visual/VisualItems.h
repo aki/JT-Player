@@ -1,7 +1,9 @@
 #pragma once
 
-// 阶段2自绘仪表（QQuickPaintedItem）：双 VU 条、模拟表盘、32 段频谱、波形、碟舱。
-// 数据由 QML 60fps 定时器喂入（level/values/progress 属性），隐藏时定时器停，绘制自然停。
+// 自绘仪表（QQuickPaintedItem）：双 VU 条、模拟表盘、32 段频谱、波形、碟舱。
+// 数据由 QML 30fps 定时器喂入（仅播放且窗口可见时跑，暂停/隐藏即停）。
+// 性能：全部 FramebufferObject 渲染；波形/表盘静态层缓存成 QImage，
+// 每帧只合成缓存 + 动态元素，不再逐帧重画 900 桶波形与刻度。
 #include <QImage>
 #include <QQuickPaintedItem>
 #include <QVariantList>
@@ -20,6 +22,7 @@ public:
     double levelR() const { return m_r; }
     void setLevelL(double v);
     void setLevelR(double v);
+    Q_INVOKABLE void reset(); // 暂停时归零（含峰值保持），之后定时器停、无重绘
     void paint(QPainter *p) override;
 signals:
     void levelChanged();
@@ -36,12 +39,14 @@ public:
     explicit AnalogVuItem(QQuickItem *parent = nullptr);
     double level() const { return m_level; }
     void setLevel(double v);
+    Q_INVOKABLE void reset();
     void paint(QPainter *p) override;
 signals:
     void levelChanged();
 private:
     double m_level = 0.0;
     visual::Needle m_needle;
+    QImage m_faceCache; // 表盘静态层（面板/刻度弧/数字），尺寸变化才重建
 };
 
 class SpectrumItem : public QQuickPaintedItem
@@ -52,6 +57,7 @@ public:
     explicit SpectrumItem(QQuickItem *parent = nullptr);
     QVariantList values() const { return m_values; }
     void setValues(const QVariantList &v);
+    Q_INVOKABLE void reset();
     void paint(QPainter *p) override;
 signals:
     void valuesChanged();
@@ -86,11 +92,16 @@ protected:
     void mouseReleaseEvent(QMouseEvent *e) override;
 private:
     void emitSeek(const QPointF &pos);
+    void rebuildCache(const QSize &size);
     QVariantList m_peaks;
     double m_progress = 0.0;
     bool m_scanning = false;
     bool m_dragging = false;
     double m_dragRatio = -1.0;
+    // 静态层缓存：未播（暗）/已播（青）两张，peaks 或尺寸变化才重建
+    QImage m_dimCache;
+    QImage m_brightCache;
+    bool m_cacheDirty = true;
 };
 
 class DiscBayItem : public QQuickPaintedItem
@@ -113,8 +124,7 @@ signals:
     void angleChanged();
     void spinningChanged();
 private:
-    QString m_coverPath;
-    QImage m_cover;
+    QString m_coverPath; // 仅保留属性兼容；封面在 QML 里碟旁方形显示，不再入碟解码
     double m_angle = 0.0;
     bool m_spinning = false;
 };

@@ -3,11 +3,13 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <atomic>
 
 // 波形预扫描：后台线程用 BASS decode channel 整曲解码，算峰值桶给 WaveformItem。
-// 结果按 路径+大小+修改时间 缓存（内存），切歌回来不用重扫。
+// 结果按 路径+大小+修改时间 缓存（内存，上限 kMaxCacheEntries 首，超出淘汰最旧），
+// 切歌回来不用重扫，也不会随听歌数量无限涨内存。
 // 暴露给 QML 为 `waveform`。
 class WaveformScanner : public QObject
 {
@@ -18,6 +20,7 @@ class WaveformScanner : public QObject
 
 public:
     static constexpr int kBuckets = 900;
+    static constexpr int kMaxCacheEntries = 8;
 
     explicit WaveformScanner(QObject *parent = nullptr);
 
@@ -38,5 +41,6 @@ private:
     QString m_currentPath;
     bool m_scanning = false;
     QHash<QString, QVariantList> m_cache;
+    QStringList m_cacheOrder; // 插入顺序，淘汰最旧用
     std::atomic<unsigned> m_generation{0};
 };

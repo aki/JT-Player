@@ -18,6 +18,6 @@ QtObject {
     readonly property string monoFont: "Consolas"
 
     readonly property int sideWidth: 320 // 左右栏基准宽，Main.qml 按窗口宽在 300-340 间缩放
-    readonly property int bottomHeight: 84
-    readonly property int statusHeight: 34
+    readonly property int bottomHeight: 64
+    readonly property int statusHeight: 30
 }

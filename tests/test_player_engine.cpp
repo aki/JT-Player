@@ -6,6 +6,7 @@
 
 #include "app/AppController.h"
 #include "audio/PlayerEngine.h"
+#include "lyrics/LyricsModel.h"
 #include "playlist/PlaylistModel.h"
 #include "visual/VisualMath.h"
 
@@ -244,6 +245,55 @@ private slots:
         visual::Needle needle;
         for (int i = 0; i < 300; ++i) needle.step(0.7, 1.0 / 60.0);
         QVERIFY(std::abs(needle.angle - 0.7) < 0.01); // 阻尼收敛
+    }
+
+    void lyricsParseAndScroll()
+    {
+        LyricsModel lyrics;
+        const QString lrc = QStringLiteral(
+            "[ti:渡口]\n[ar:蔡琴]\n[al:机遇]\n[offset:+500]\n"
+            "[00:01.00]第一行\n"
+            "[00:05.50][00:20.00]副歌重复\n"
+            "[00:10:25]冒号毫秒\n"
+            "[00:30]最后一行\n"
+            "没有时间标签的行\n");
+        QVERIFY(lyrics.loadFromText(lrc, QStringLiteral("本地歌词 · .lrc")));
+        QCOMPARE(lyrics.title(), QStringLiteral("渡口"));
+        QCOMPARE(lyrics.artist(), QStringLiteral("蔡琴"));
+        QCOMPARE(lyrics.album(), QStringLiteral("机遇"));
+        QCOMPARE(lyrics.lineCount(), 5); // 多标签展开，排序后 0.5/5/9.75/19.5/29.5
+        QVERIFY(std::abs(lyrics.lines().at(0).time - 0.5) < 1e-9); // offset 提前
+        QCOMPARE(lyrics.indexAt(0.0), -1);
+        QCOMPARE(lyrics.indexAt(0.5), 0);
+        QCOMPARE(lyrics.indexAt(9.0), 1);
+        QCOMPARE(lyrics.indexAt(100.0), 4);
+        lyrics.setPosition(10.0);
+        QCOMPARE(lyrics.currentIndex(), 2);
+        QCOMPARE(lyrics.data(lyrics.index(2), LyricsModel::CurrentRole).toBool(), true);
+        // 空文本/无时间标签 -> 无歌词
+        QVERIFY(!lyrics.loadFromText(QStringLiteral("[ti:只有标题]\n")));
+        QVERIFY(!lyrics.hasLyrics());
+        QCOMPARE(lyrics.currentIndex(), -1);
+    }
+
+    void lyricsLoadForTrack()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile song(dir.filePath("song.flac"));
+        QVERIFY(song.open(QIODevice::WriteOnly));
+        song.write("x");
+        song.close();
+        QFile lrc(dir.filePath("song.lrc"));
+        QVERIFY(lrc.open(QIODevice::WriteOnly));
+        lrc.write("[00:02.00]同名歌词\n");
+        lrc.close();
+
+        LyricsModel lyrics;
+        QVERIFY(lyrics.loadForTrack(dir.filePath("song.flac")));
+        QCOMPARE(lyrics.lineCount(), 1);
+        QVERIFY(!lyrics.loadForTrack(dir.filePath("other.flac")));
+        QVERIFY(!lyrics.hasLyrics());
     }
 
     void statePersistenceRoundtrip()

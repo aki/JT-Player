@@ -102,8 +102,13 @@ void WaveformScanner::scan(const QString &path)
         QMetaObject::invokeMethod(this, [this, path, key, gen, result] {
             if (gen != m_generation.load())
                 return; // 已切歌，丢弃旧结果
-            if (!result.isEmpty())
+            if (!result.isEmpty()) {
+                if (!m_cache.contains(key))
+                    m_cacheOrder.append(key);
                 m_cache.insert(key, result);
+                while (m_cacheOrder.size() > kMaxCacheEntries)
+                    m_cache.remove(m_cacheOrder.takeFirst());
+            }
             m_peaks = result;
             m_scanning = false;
             emit peaksChanged();

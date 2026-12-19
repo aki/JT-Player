@@ -22,6 +22,15 @@ AppController::AppController(QObject *parent)
         saveState();
     });
     connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
+    // 歌词跟随曲目：切歌加载同名 .lrc，进度（250ms 定时器/seek）驱动滚动高亮
+    connect(&m_player, &PlayerEngine::fileChanged, this, [this] {
+        m_lyrics.loadForTrack(m_player.currentPath());
+        m_lyrics.setPosition(m_player.position());
+        emit currentChanged();
+    });
+    connect(&m_player, &PlayerEngine::positionChanged, this, [this] {
+        m_lyrics.setPosition(m_player.position());
+    });
 
     // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多
     m_saveTimer.setInterval(5000);
@@ -40,7 +49,16 @@ AppController::~AppController()
 QString AppController::currentTitle() const
 {
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    return t.title;
+    // 列表标题为空时退回引擎文件名；歌词标签 ti 不覆盖（文件名更可控）
+    return t.title.isEmpty() && !m_player.fileName().isEmpty()
+        ? m_player.fileName() : t.title;
+}
+
+QString AppController::currentArtist() const
+{
+    const Track t = m_playlist.trackAt(m_playlist.currentIndex());
+    // 标签歌手阶段3由 FFmpeg 填充；先用歌词 ar 标签兜底
+    return t.artist.isEmpty() ? m_lyrics.artist() : t.artist;
 }
 
 void AppController::setRepeatMode(RepeatMode mode)
