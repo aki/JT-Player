@@ -17,7 +17,7 @@ EqPanel::EqPanel(PlayerEngine *player, QWidget *parent)
 {
     setWindowTitle(QStringLiteral("EQ / DSP"));
     setModal(false);
-    setFixedSize(460, 380);
+    setFixedSize(640, 380);
     setStyleSheet(QStringLiteral(
         "QDialog{background:#12141A;}"
         "QLabel{color:#ECEAE6;background:transparent;}"
@@ -33,7 +33,7 @@ EqPanel::EqPanel(PlayerEngine *player, QWidget *parent)
     root->setSpacing(10);
 
     auto *head = new QHBoxLayout;
-    auto *title = new QLabel(QStringLiteral("● PARAMETRIC EQ  5-BAND"));
+    auto *title = new QLabel(QStringLiteral("● PARAMETRIC EQ  9-BAND"));
     title->setFont(theme::monoFont(12, true));
     title->setStyleSheet(QStringLiteral("color:#D4A84B;"));
     head->addWidget(title);
@@ -69,7 +69,7 @@ EqPanel::EqPanel(PlayerEngine *player, QWidget *parent)
     }
     root->addLayout(grid);
 
-    // 5 段竖滑杆：+12..-12 dB，0.5 步进（滑杆整数 x2）
+    // 9 段竖滑杆：+12..-12 dB，0.5 步进（滑杆整数 x2）
     auto *bands = new QHBoxLayout;
     bands->setSpacing(8);
     for (int i = 0; i < eq::kBandCount; ++i) {

@@ -78,8 +78,9 @@ public:
     QString album() const { return m_tags.album; }
     QString codecName() const { return m_tags.codecName; }
     const QByteArray &coverData() const { return m_tags.coverData; }
+    QString embeddedLyrics() const { return m_tags.lyrics; }
     bool usingFfmpeg() const { return m_usingFfmpeg; }
-    // EQ（阶段4）：5 段参数 EQ，BASS_FX PEAKEQ，切歌自动重挂
+    // EQ：9 段参数 EQ，BASS_FX PEAKEQ，切歌自动重挂
     bool eqEnabled() const { return m_eqEnabled; }
     int eqPreset() const { return m_eqPreset; }
     double eqGain(int band) const
@@ -130,7 +131,7 @@ private:
     bool openFfmpeg(const QString &path, QString &error);
     bool startFfmpegStream(double startPos);
     void applyTagsAndTelemetry(const QString &path);
-    void applyEq();        // 给当前 stream 挂/更新 5 段 PEAKEQ（无流/DLL 时只记状态）
+    void applyEq();        // 给当前 stream 挂/更新 9 段 PEAKEQ（无流/DLL 时只记状态）
     void detachEq();       // 释放流前清句柄（FX 随 stream 释放）
     static void __stdcall endSyncProc(unsigned long handle, unsigned long channel,
                                       unsigned long data, void *user);
@@ -161,7 +162,7 @@ private:
     QTimer m_timer;
     bool m_eqEnabled = false;
     int m_eqPreset = 0;
-    std::array<double, eq::kBandCount> m_eqGains = {0, 0, 0, 0, 0};
-    std::array<unsigned long, eq::kBandCount> m_eqFx = {0, 0, 0, 0, 0};
+    std::array<double, eq::kBandCount> m_eqGains = {};
+    std::array<unsigned long, eq::kBandCount> m_eqFx = {};
     unsigned long m_eqStream = 0; // FX 挂的 stream，防重复挂/挂错流
 };

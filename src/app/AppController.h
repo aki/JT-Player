@@ -6,6 +6,7 @@
 
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
+#include "lyrics/OnlineLyrics.h"
 #include "playlist/PlaylistModel.h"
 
 // 总调度：把 PlayerEngine 与 PlaylistModel 接起来，管循环模式、上下首、
@@ -63,6 +64,7 @@ private:
     PlayerEngine m_player;
     PlaylistModel m_playlist;
     LyricsModel m_lyrics;
+    OnlineLyrics m_onlineLyrics;
     RepeatMode m_repeat = RepeatMode::ListLoop;
     QString m_statePath;
     QTimer m_saveTimer;

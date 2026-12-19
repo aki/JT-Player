@@ -61,7 +61,7 @@ void LyricsWidget::paintEvent(QPaintEvent *)
     p.drawPixmap(0, 0, m_bg);
     // 左上来源标签
     p.setFont(theme::uiFont(11));
-    const QString src = (m_model && m_model->hasLyrics())
+    const QString src = (m_model && !m_model->sourceLabel().isEmpty())
         ? m_model->sourceLabel() : QStringLiteral("歌词");
     const QRect tag(10, 8, p.fontMetrics().horizontalAdvance(src) + 16, 20);
     p.fillRect(tag, QColor(0, 0, 0, 120));

@@ -10,6 +10,7 @@
 #include "audio/FormatRoute.h"
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
+#include "lyrics/OnlineLyrics.h"
 #include "playlist/PlaylistModel.h"
 #include "visual/VisualMath.h"
 
@@ -407,9 +408,10 @@ private slots:
     }
     void eqPresetsAndClamp()
     {
-        // 5 段频点 60Hz-14kHz
-        QCOMPARE(eq::bandFreqs().front(), 60.0);
-        QCOMPARE(eq::bandFreqs().back(), 14000.0);
+        // 9 段频点 62Hz-16kHz（旧 JS 版 10 段去 31Hz）
+        QCOMPARE(eq::kBandCount, 9);
+        QCOMPARE(eq::bandFreqs().front(), 62.0);
+        QCOMPARE(eq::bandFreqs().back(), 16000.0);
         // 9 档预设，增益都在 ±12 内
         QCOMPARE(int(eq::presets().size()), 9);
         for (const auto &p : eq::presets())
@@ -418,7 +420,7 @@ private slots:
         // VOCAL 人声：中频抬升、低频压低（旧版映射）
         const auto &vocal = eq::presets()[eq::vocalPresetIndex()];
         QVERIFY(vocal.gains[0] < 0);
-        QVERIFY(vocal.gains[1] > 0 && vocal.gains[2] > 0);
+        QVERIFY(vocal.gains[2] > 0 && vocal.gains[3] > 0); // 250/500Hz 人声抬升
         // 增益钳制
         QCOMPARE(eq::clampGain(99.0), 12.0);
         QCOMPARE(eq::clampGain(-99.0), -12.0);
@@ -435,7 +437,7 @@ private slots:
         engine.setEqPreset(eq::vocalPresetIndex());
         QVERIFY(engine.eqEnabled());
         QCOMPARE(engine.eqPreset(), eq::vocalPresetIndex());
-        QCOMPARE(engine.eqGain(2), 3.0);
+        QCOMPARE(engine.eqGain(2), 3.0); // VOCAL 250Hz = +3
         engine.toggleVocal(); // 再按 VOCAL 关闭
         QVERIFY(!engine.eqEnabled());
         engine.setEqGain(0, 99.0); // 钳制 + 落自定义档 + 自动启用
@@ -443,11 +445,78 @@ private slots:
         QCOMPARE(engine.eqPreset(), eq::customPresetIndex());
         QVERIFY(engine.eqEnabled());
         engine.setEqGain(99, 5.0); // 越界段忽略不崩
-        engine.setEqState(false, 0, {0, 0, 0, 0, 0});
+        engine.setEqState(false, 0, {});
         QVERIFY(!engine.eqEnabled());
         QCOMPARE(engine.eqGain(0), 0.0);
     }
 
+    void eqMigrateOldFiveBand()
+    {
+        // 旧 5 段（60/250/1k/4k/14k）迁移：端点取端点值，频点重合处原样
+        const double old5[5] = {-2, 4, 6, 2, -4};
+        const auto gains = eq::migrateGains(old5, 5);
+        QVERIFY(std::abs(gains[0] + 2.0) < 0.2); // 62Hz 紧邻 60Hz 端点
+        QCOMPARE(gains[2], 4.0);             // 250Hz 重合
+        QCOMPARE(gains[4], 6.0);             // 1kHz 重合
+        QCOMPARE(gains[6], 2.0);             // 4kHz 重合
+        QCOMPARE(gains[8], -4.0);            // 16kHz 超 14kHz 取端点
+        QVERIFY(gains[1] > -2.0 && gains[1] < 4.0);  // 125Hz 插值在两端之间
+        QVERIFY(gains[7] > -4.0 && gains[7] < 2.0);  // 8kHz 插值
+        // 9 段原样 + 钳制；空输入全 0
+        const double nine[9] = {1, 2, 3, 4, 5, 6, 7, 8, 99};
+        QCOMPARE(eq::migrateGains(nine, 9)[8], 12.0);
+        QCOMPARE(eq::migrateGains(nullptr, 0)[0], 0.0);
+    }
+    void onlineLyricsParse()
+    {
+        using namespace onlinelyrics;
+        // 网易云搜索：歌名/歌手匹配优先于名次
+        const QByteArray netSearch = R"({"result":{"songs":[
+            {"id":111,"name":"渡口","artists":[{"name":"别人"}]},
+            {"id":222,"name":"渡口","artists":[{"name":"蔡琴"}]}]}})";
+        QCOMPARE(parseNeteaseSearch(netSearch,
+                                     QStringLiteral("渡口"),
+                                     QStringLiteral("蔡琴")),
+                 QStringLiteral("222"));
+        QVERIFY(parseNeteaseSearch("{}", QStringLiteral("x"), QString()).isEmpty());
+        const QByteArray netLyric =
+            R"({"lrc":{"lyric":"[00:01.00]让我与你握别\n\n\n[00:05.00]再轻轻抽出我的手"}})";
+        QVERIFY(parseNeteaseLyric(netLyric).contains(QStringLiteral("握别")));
+        QVERIFY(parseNeteaseLyric(R"({"lrc":{"lyric":""}})").isEmpty());
+        // QQ 搜索 + callback 包裹歌词
+        const QByteArray qqSearch = R"({"data":{"song":{"list":[
+            {"songmid":"midA","songname":"渡口","singer":[{"name":"蔡琴"}]}]}}})";
+        QCOMPARE(parseQqSearch(qqSearch, QStringLiteral("渡口"),
+                               QStringLiteral("蔡琴")),
+                 QStringLiteral("midA"));
+        const QByteArray qqLyric =
+            "callback({\"lyric\":\"[00:01.00]让我与你握别\\n[00:05.00]再轻轻抽出我的手\"});";
+        QVERIFY(parseQqLyric(qqLyric).contains(QStringLiteral("握别")));
+        // 缓存 key 与来源标签
+        QCOMPARE(cacheKey(QStringLiteral("蔡琴"), QStringLiteral("渡/口")),
+                 QStringLiteral("蔡琴___渡_口"));
+        QCOMPARE(sourceLabel(QStringLiteral("qq"), true),
+                 QStringLiteral("QQ音乐歌词 · 缓存"));
+    }
+    void onlineLyricsCacheHit()
+    {
+        // 缓存命中同步返回，不发网络请求（CI 无网也能测）
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile f(dir.filePath(QStringLiteral("蔡琴___渡口.lrc")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("[by:jt-online:qq]\n[00:01.00]让我与你握别\n"
+                "[00:05.00]再轻轻抽出我的手\n");
+        f.close();
+        OnlineLyrics online;
+        online.setCacheDir(dir.path());
+        QSignalSpy spy(&online, &OnlineLyrics::lyricsReady);
+        online.fetch(QStringLiteral("渡口"), QStringLiteral("蔡琴"));
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(1).toString(),
+                 QStringLiteral("QQ音乐歌词 · 缓存"));
+        QVERIFY(spy.at(0).at(0).toString().contains(QStringLiteral("握别")));
+    }
 };
 
 // 自定义 main：QCoreApplication 避免 QGuiApplication 在无显示 CI 上

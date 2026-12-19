@@ -115,6 +115,8 @@ void fillTags(AVFormatContext *fmt, int audioIdx, const QString &path,
     out.lossless = formatroute::isLosslessCodec(out.codecName)
         || formatroute::isLosslessExtension(ext);
 
+    if (wantCover)
+        out.lyrics = formatroute::pickLyrics(tags); // 列表批量扫描不取，省内存
     if (wantCover) {
         for (unsigned i = 0; i < fmt->nb_streams; ++i) {
             AVStream *s = fmt->streams[i];

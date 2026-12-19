@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRandomGenerator>
+#include <QVector>
 #include <QStandardPaths>
 
 AppController::AppController(QObject *parent)
@@ -30,13 +31,37 @@ AppController::AppController(QObject *parent)
     connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
     connect(&m_player, &PlayerEngine::eqChanged, this,
             [this] { m_saveDebounce.start(); }); // 拖滑杆频繁，防抖落盘
-    // 歌词跟随曲目：切歌加载同名 .lrc，进度（250ms 定时器/seek）驱动滚动高亮
+    // 在线歌词结果：填入模型并按当前进度定位；失败降级占位
+    connect(&m_onlineLyrics, &OnlineLyrics::lyricsReady, this,
+            [this](const QString &lrc, const QString &label) {
+                if (m_lyrics.loadFromText(lrc, label))
+                    m_lyrics.setPosition(m_player.position());
+                else
+                    m_lyrics.setStatusLabel(QStringLiteral("未找到歌词"));
+            });
+    connect(&m_onlineLyrics, &OnlineLyrics::lyricsFailed, this, [this] {
+        if (!m_lyrics.hasLyrics())
+            m_lyrics.setStatusLabel(QStringLiteral("未找到歌词"));
+    });
+    // 歌词跟随曲目：本地 .lrc > 内嵌歌词 > 在线搜索（网易云/QQ，带缓存）
     connect(&m_player, &PlayerEngine::fileChanged, this, [this] {
         // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长）
         m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
                                    m_player.artist(), m_player.album(),
                                    m_player.duration());
-        m_lyrics.loadForTrack(m_player.currentPath());
+        m_onlineLyrics.cancel(); // 丢弃上一首的在途搜索
+        const bool local = m_lyrics.loadForTrack(m_player.currentPath());
+        if (!local) {
+            const QString embedded = m_player.embeddedLyrics();
+            const bool hasEmbedded = !embedded.trimmed().isEmpty()
+                && m_lyrics.loadFromText(embedded,
+                                         QStringLiteral("内嵌歌词"));
+            if (!hasEmbedded) {
+                m_lyrics.clear();
+                m_lyrics.setStatusLabel(QStringLiteral("搜索歌词…"));
+                m_onlineLyrics.fetch(currentTitle(), currentArtist());
+            }
+        }
         m_lyrics.setPosition(m_player.position());
         emit currentChanged();
     });
@@ -241,10 +266,13 @@ void AppController::restoreState()
     }
     m_player.setVolume(root.value(QStringLiteral("volume")).toDouble(0.8));
     {
-        std::array<double, eq::kBandCount> gains = {0, 0, 0, 0, 0};
+        // 旧 5 段增益自动迁移到 9 段（对数频率插值）
         const QJsonArray arr = root.value(QStringLiteral("eqGains")).toArray();
-        for (int i = 0; i < eq::kBandCount && i < arr.size(); ++i)
-            gains[i] = arr[i].toDouble(0.0);
+        QVector<double> saved;
+        for (const QJsonValue &v : arr)
+            saved.append(v.toDouble(0.0));
+        const std::array<double, eq::kBandCount> gains =
+            eq::migrateGains(saved.constData(), int(saved.size()));
         m_player.setEqState(
             root.value(QStringLiteral("eqEnabled")).toBool(false),
             eq::presetIndexByName(

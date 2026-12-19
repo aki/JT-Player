@@ -113,5 +113,14 @@ inline QString pickAlbum(const QMap<QString, QString> &tags)
 {
     return pickTag(tags, {QStringLiteral("album")});
 }
+inline QString pickLyrics(const QMap<QString, QString> &tags)
+{
+    // ID3 USLT 经 FFmpeg 映射为 lyrics；FLAC 常见 LYRICS/UNSYNCEDLYRICS；
+    // MP4 ©lyr 的 key 小写化后为 ©lyr。注意 pickTag 会 trim 首尾空白。
+    return pickTag(tags, {QStringLiteral("lyrics"),
+                          QStringLiteral("unsyncedlyrics"),
+                          QStringLiteral("uslt"),
+                          QString::fromUtf8("\xC2\xA9lyr")});
+}
 
 } // namespace formatroute

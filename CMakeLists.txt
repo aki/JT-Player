@@ -17,7 +17,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "请使用 x64 工具链配置（cmake -A x64），当前不是 64 位。")
 endif()
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Test)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Test)
 
 # ---------------------------------------------------------------------------
 # BASS 2.4（Un4seen）：头文件在 third_party/bass/bass.h 入仓；
@@ -230,9 +230,11 @@ add_library(player_engine STATIC
     src/audio/WaveformScanner.h
     src/lyrics/LyricsModel.cpp
     src/lyrics/LyricsModel.h
+    src/lyrics/OnlineLyrics.cpp
+    src/lyrics/OnlineLyrics.h
     src/visual/VisualMath.h)
 target_include_directories(player_engine PUBLIC src)
-target_link_libraries(player_engine PUBLIC Qt6::Core bass bass_fx
+target_link_libraries(player_engine PUBLIC Qt6::Core Qt6::Network bass bass_fx
     ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample)
 
 # ---------------------------------------------------------------------------

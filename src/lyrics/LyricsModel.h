@@ -56,6 +56,8 @@ public slots:
     // 直接解析 LRC 文本（测试与后续在线歌词共用）
     bool loadFromText(const QString &text, const QString &sourceLabel = QString());
     void clear();
+    // 无歌词时的状态标签（如「搜索歌词…」「未找到歌词」），界面左上显示
+    void setStatusLabel(const QString &label);
     // 播放位置更新（秒）：只在当前行变化时发信号，30fps 调用也便宜
     void setPosition(double seconds);
 

@@ -463,7 +463,7 @@ void PlayerEngine::applyEq()
             continue;
         BASS_BFX_PEAKEQ params = {};
         params.lBand = i;
-        params.fBandwidth = 1.5f; // 约 1.5 倍频程，覆盖相邻频点
+        params.fBandwidth = 1.0f; // 9 段间隔 1 倍频程，带宽取 1 倍频程
         params.fQ = 0.0f;
         params.fCenter = float(eq::bandFreqs()[i]);
         params.fGain = float(m_eqGains[i]);

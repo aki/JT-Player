@@ -82,6 +82,14 @@ void LyricsModel::clear()
     emit currentIndexChanged();
 }
 
+void LyricsModel::setStatusLabel(const QString &label)
+{
+    if (m_sourceLabel == label)
+        return;
+    m_sourceLabel = label;
+    emit lyricsChanged();
+}
+
 bool LyricsModel::loadForTrack(const QString &trackPath)
 {
     if (trackPath.isEmpty()) {

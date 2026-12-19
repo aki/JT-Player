@@ -23,6 +23,7 @@ struct TrackTags {
     int bitDepth = 0;      // 原始位深，未知 0
     bool lossless = false;
     QByteArray coverData;  // 内嵌封面原始字节（jpg/png），无则空
+    QString lyrics;        // 内嵌歌词原文（USLT/©lyr/LYRICS 标签），无则空
 };
 
 namespace ffmpeg {
