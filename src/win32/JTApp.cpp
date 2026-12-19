@@ -11,8 +11,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <commctrl.h>
 #include <commdlg.h>
+
+// EM_SETCUEBANNER 原定义在 commctrl 头文件；本地定义以彻底去掉
+// commctrl 子类化 API 依赖，搜索框子类化改用
+// SetWindowLongPtrW(GWLP_WNDPROC) + CallWindowProcW 实现。
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
 #include <shellapi.h>
 #include <shlobj.h>
 #include <string>
@@ -235,6 +241,15 @@ LRESULT CALLBACK JTApp::searchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
 LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_NCDESTROY && m_searchEditOldProc) {
+        // 恢复原窗口过程，避免 EDIT 销毁后残留子类化指针。
+        WNDPROC oldProc = m_searchEditOldProc;
+        m_searchEditOldProc = nullptr;
+        ::SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                            reinterpret_cast<LONG_PTR>(oldProc));
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return ::CallWindowProcW(oldProc, hwnd, msg, wp, lp);
+    }
     if (msg == WM_KEYDOWN) {
         if (wp == VK_ESCAPE) {
             ::SetWindowTextW(hwnd, L"");
