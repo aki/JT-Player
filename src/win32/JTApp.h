@@ -4,7 +4,8 @@
 // + 双 VU 条 + 真实波形 seek 条，右栏属性区 + 双模拟表盘 + 32 段频谱，
 // 底栏播放键居中。原生标题栏已去掉（WM_NCCALCSIZE 无边框方案，保留
 // DWM 阴影/圆角/贴边吸附），最小化/最大化/关闭与顶栏机架风格融合自绘。
-// EQ/设置面板在 W4 接入。绘制颜色、字体与主要尺寸全部读取 Theme token，
+// W4：EQ 面板（9 段滑杆/预设）+ 设置面板（齿轮入口，含换肤选择）
+// 为主窗内浮层。绘制颜色、字体与主要尺寸全部读取 Theme token，
 // 不硬编码颜色。
 #include <windows.h>
 #include <d2d1.h>
@@ -153,6 +154,50 @@ private:
                   const theme::Color &color, float width = 1.0f,
                   float alpha = 1.0f);
 
+    // ---- W4 浮层面板（EQ / 设置） ----
+    enum class Panel { None, Eq, Settings };
+    // 面板内可点区域：绘制与命中共用同一份几何（buildPanelHits 生成）
+    struct PanelHit {
+        D2D1_RECT_F rect{};
+        int action = 0; // PanelAction
+        int arg = 0;    // 预设序号/频段/色块序号/皮肤序号等
+    };
+    enum PanelAction {
+        kPanelClose = 1,
+        kPanelEqPreset,
+        kPanelEqBand,     // 竖滑杆（拖动）
+        kPanelEqToggle,
+        kPanelVocalToggle,
+        kPanelFontSlider, // 横滑杆（拖动）
+        kPanelColorSwatch,
+        kPanelColorCustom,
+        kPanelOffsetSlider,
+        kPanelOnlineToggle,
+        kPanelVolumeSlider,
+        kPanelRepeatMode,
+        kPanelSkinChoice,
+        kPanelOpenEq,
+    };
+    void openPanel(Panel panel);
+    void closePanel();
+    D2D1_RECT_F panelRect() const;
+    std::vector<PanelHit> buildPanelHits() const;
+    const PanelHit *panelHitAt(float x, float y) const;
+    void drawPanel();
+    void drawEqPanel(const D2D1_RECT_F &panel);
+    void drawSettingsPanel(const D2D1_RECT_F &panel);
+    void drawPanelButton(const D2D1_RECT_F &rect, const std::wstring &label,
+                         bool active, bool hover);
+    void drawHSlider(const D2D1_RECT_F &track, double ratio);
+    bool panelMouseDown(float x, float y);
+    void panelDragTo(float x, float y);
+    void activatePanelHit(const PanelHit &hit);
+    void chooseCustomLyricsColor();
+    // 换肤：扫描 exe 旁 skins/*.json，切换即时重载 Theme 全窗重绘
+    std::wstring exeDir() const;
+    void refreshSkinList();
+    void applySkin(const std::wstring &skinStem, bool persist);
+
     const Button *buttonAt(float x, float y) const;
     int listRowAt(float x, float y);
     void activateButton(ButtonId id);
@@ -220,6 +265,15 @@ private:
     bool m_draggingWaveform = false;
     double m_waveHoverRatio = -1.0;               // -1 = 无悬停预览
     ULONGLONG m_lastWaveSeekMs = 0;
+
+    // W4 面板状态
+    Panel m_panel = Panel::None;
+    std::vector<PanelHit> m_panelHits;
+    int m_panelHoverAction = 0;
+    int m_panelHoverArg = -1;
+    int m_panelDragAction = 0; // 正在拖的滑杆动作，0=无
+    int m_panelDragArg = -1;
+    std::vector<std::wstring> m_skinStems; // skins/*.json 文件名主干
 
     std::set<int> m_selectedRows;
     int m_anchorRow = -1;

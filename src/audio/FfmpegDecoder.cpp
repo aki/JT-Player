@@ -1,5 +1,17 @@
 #include "audio/FfmpegDecoder.h"
 
+// FFmpeg 四 DLL 必须 delay-load：只播 MP3/FLAC 时不加载 93MB 的
+// avcodec，启动与内存基线才压得住。CMake 里也有 /DELAYLOAD 选项，
+// 但 W3 产物实测导入表里 FFmpeg 仍是普通导入（只有 bass_fx 生效），
+// 故在引用 FFmpeg 符号的本文件再用 pragma 钉死一遍（MSVC 专有，
+// 链接 delayimp.lib 已在 CMake 里）。
+#if defined(_MSC_VER)
+#pragma comment(linker, "/DELAYLOAD:avcodec-62.dll")
+#pragma comment(linker, "/DELAYLOAD:avformat-62.dll")
+#pragma comment(linker, "/DELAYLOAD:avutil-60.dll")
+#pragma comment(linker, "/DELAYLOAD:swresample-6.dll")
+#endif
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif

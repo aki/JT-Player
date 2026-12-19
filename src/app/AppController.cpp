@@ -304,6 +304,14 @@ void AppController::setOnlineLyricsEnabled(bool enabled)
         loadLyricsForCurrent();
 }
 
+void AppController::setSkinName(const std::wstring &name)
+{
+    if (name.empty() || m_skinName == name)
+        return;
+    m_skinName = name;
+    saveState();
+}
+
 int AppController::nextIndex(bool manual) const
 {
     const int n = m_playlist.totalCount();
@@ -421,6 +429,7 @@ void AppController::saveState() const
     root.set(L"lyricsColor", json::Value(m_lyricsColor));
     root.set(L"lyricsOffsetMs", json::Value(m_lyricsOffsetMs));
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
+    root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
 
     // writeFileBytes 自动建父目录
     text::writeFileBytes(m_statePath, json::stringify(root));
@@ -477,6 +486,11 @@ void AppController::restoreState()
     m_lyricsOffsetMs =
         std::clamp(intField(root, L"lyricsOffsetMs", 0), -5000, 5000);
     m_onlineLyricsEnabled = boolField(root, L"onlineLyricsEnabled", true);
+    {
+        const std::wstring skin = stringField(root, L"skin");
+        if (!skin.empty())
+            m_skinName = skin;
+    }
     if (m_events.onSettingsChanged)
         m_events.onSettingsChanged();
 

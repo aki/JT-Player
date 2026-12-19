@@ -53,6 +53,9 @@ public:
     std::wstring lyricsColor() const { return m_lyricsColor; }
     int lyricsOffsetMs() const { return m_lyricsOffsetMs; }
     bool onlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
+    // 当前皮肤名（skins/<name>.json 的文件名主干，W4 换肤持久化；
+    // Qt 版 state.json 无此字段，多出的字段互读无影响）
+    std::wstring skinName() const { return m_skinName; }
     std::wstring currentTitle() const;
     std::wstring currentArtist() const;
     std::wstring currentAlbum() const;
@@ -70,6 +73,7 @@ public:
     void setLyricsColor(const std::wstring &color);    // L"#RRGGBB"
     void setLyricsOffsetMs(int ms);                    // 钳制 -5000..5000
     void setOnlineLyricsEnabled(bool enabled);
+    void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
     void playNext();
@@ -115,4 +119,5 @@ private:
     std::wstring m_lyricsColor = L"#3DDBD9"; // theme::signal
     int m_lyricsOffsetMs = 0;
     bool m_onlineLyricsEnabled = true;
+    std::wstring m_skinName = L"default";
 };

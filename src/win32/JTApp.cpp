@@ -219,6 +219,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     ::DragAcceptFiles(m_hwnd, TRUE);
 
     m_controller.restoreState();
+    refreshSkinList();
+    if (m_controller.skinName() != L"default")
+        applySkin(m_controller.skinName(), false);
     const int currentRow = m_controller.playlist()->currentRow();
     if (currentRow >= 0) {
         m_focusRow = currentRow;
@@ -518,7 +521,8 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
     };
 
     float x = pad;
-    bottomButton(ButtonId::Gear, x, dip(42.0), L"⚙");
+    bottomButton(ButtonId::Gear, x, dip(42.0), L"⚙",
+                 m_panel == Panel::Settings);
     x += dip(42.0) + spacing;
     const bool vocalActive = m_controller.player()->eqEnabled() &&
         eq::presets()[std::clamp(m_controller.player()->eqPreset(), 0,
@@ -528,7 +532,8 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
     x += dip(62.0) + spacing;
     bottomButton(ButtonId::Eq, x, dip(62.0),
                  m_controller.player()->eqEnabled() ? L"EQ ON" : L"EQ",
-                 m_controller.player()->eqEnabled());
+                 m_controller.player()->eqEnabled() ||
+                     m_panel == Panel::Eq);
 
     const float transportWidths[] = {dip(46.0), dip(58.0), dip(46.0), dip(72.0)};
     const float transportTotal = transportWidths[0] + transportWidths[1] +
@@ -1981,6 +1986,7 @@ void JTApp::onPaint()
                 button.id == ButtonId::ClearPlaylist)
                 drawButton(button);
         }
+        drawPanel(); // W4 浮层（EQ/设置）压在最上层
         if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
             discardDeviceResources();
     }
@@ -2103,14 +2109,13 @@ void JTApp::activateButton(ButtonId id)
         m_listScrollY = 0.0;
         break;
     case ButtonId::Gear:
-        showNotice(L"设置面板将在 W4 接入");
+        openPanel(Panel::Settings);
         break;
     case ButtonId::Vocal:
         m_controller.player()->toggleVocal();
         break;
     case ButtonId::Eq:
-        m_controller.player()->setEqEnabled(!m_controller.player()->eqEnabled());
-        showNotice(L"EQ 面板将在 W4 接入");
+        openPanel(Panel::Eq);
         break;
     case ButtonId::Previous:
         m_controller.playPrevious();
@@ -2229,6 +2234,678 @@ void JTApp::handleDroppedFiles(HDROP drop)
     if (firstAdded >= 0)
         m_controller.playAtIndex(firstAdded);
     invalidate();
+}
+
+// ---------------------------------------------------------------------------
+// W4 浮层面板：EQ（9 段滑杆/预设/开关/VOCAL）与设置（歌词字号/颜色/
+// 偏移、在线歌词、音量、循环模式、换肤、EQ 入口、关于）。
+// 主窗内居中浮层，绘制与命中共用 buildPanelHits 的几何；
+// 颜色/字体全部读 Theme token。点击面板外或 Esc 关闭。
+// ---------------------------------------------------------------------------
+namespace {
+
+// 歌词当前行预设色（用户可选值，非界面绘制色）
+const wchar_t *const kLyricsColorPresets[] = {
+    L"#3DDBD9", L"#D4A84B", L"#FF5A5A",
+    L"#3ECF8E", L"#ECEAE6", L"#B48CF2",
+};
+constexpr int kLyricsColorPresetCount = 6;
+
+std::wstring widenLabel(const char *s)
+{
+    std::wstring out;
+    if (s) {
+        for (const char *p = s; *p; ++p)
+            out.push_back(wchar_t(static_cast<unsigned char>(*p)));
+    }
+    return out;
+}
+
+} // namespace
+
+std::wstring JTApp::exeDir() const
+{
+    wchar_t exePath[MAX_PATH] = {};
+    if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0)
+        return std::wstring();
+    std::wstring dir(exePath);
+    const size_t slash = dir.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring()
+                                       : dir.substr(0, slash);
+}
+
+void JTApp::refreshSkinList()
+{
+    m_skinStems.clear();
+    const std::wstring pattern = exeDir() + L"\\skins\\*.json";
+    WIN32_FIND_DATAW findData = {};
+    HANDLE findHandle = ::FindFirstFileW(pattern.c_str(), &findData);
+    if (findHandle != INVALID_HANDLE_VALUE) {
+        do {
+            if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            std::wstring name(findData.cFileName);
+            if (name.size() > 5)
+                m_skinStems.push_back(name.substr(0, name.size() - 5));
+        } while (::FindNextFileW(findHandle, &findData));
+        ::FindClose(findHandle);
+    }
+    std::sort(m_skinStems.begin(), m_skinStems.end(),
+              [](const std::wstring &a, const std::wstring &b) {
+                  if (a == L"default")
+                      return true;
+                  if (b == L"default")
+                      return false;
+                  return a < b;
+              });
+    if (m_skinStems.empty())
+        m_skinStems.push_back(L"default");
+}
+
+void JTApp::applySkin(const std::wstring &skinStem, bool persist)
+{
+    // 先回内置默认再逐字段覆盖：缺字段/坏值自动回退，坏皮肤不影响使用
+    theme::Theme next = theme::defaultTheme();
+    const std::wstring path =
+        exeDir() + L"\\skins\\" + skinStem + L".json";
+    const bool loaded = theme::loadFromFile(next, path);
+    if (!loaded && skinStem != L"default") {
+        showNotice(L"皮肤加载失败，已回退默认");
+        m_theme = theme::defaultTheme();
+        theme::loadFromFile(m_theme, exeDir() + L"\\skins\\default.json");
+        if (persist)
+            m_controller.setSkinName(L"default");
+    } else {
+        m_theme = next;
+        if (persist)
+            m_controller.setSkinName(skinStem);
+    }
+    m_formatsDirty = true;  // 字体可能变
+    m_coverKey.clear();     // 背景贴图可能变
+    layoutSearchEdit();     // 搜索框字体/底色随 Theme
+    invalidate();
+}
+
+void JTApp::openPanel(Panel panel)
+{
+    m_panel = panel;
+    m_panelDragAction = 0;
+    if (panel == Panel::Settings)
+        refreshSkinList();
+    if (m_searchEdit)
+        ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
+    invalidate();
+}
+
+void JTApp::closePanel()
+{
+    m_panel = Panel::None;
+    m_panelDragAction = 0;
+    m_panelHoverAction = 0;
+    if (m_searchEdit) {
+        ::ShowWindow(m_searchEdit, SW_SHOW);
+        layoutSearchEdit();
+    }
+    invalidate();
+}
+
+D2D1_RECT_F JTApp::panelRect() const
+{
+    const D2D1_RECT_F client = m_layout.client;
+    const float wantW = dip(m_panel == Panel::Eq ? 680.0 : 700.0);
+    const float wantH = dip(m_panel == Panel::Eq ? 440.0 : 540.0);
+    const float width = std::min(wantW, std::max(dip(320.0),
+                                                 rectWidth(client) - dip(32.0)));
+    const float height = std::min(wantH, std::max(dip(320.0),
+                                                  rectHeight(client) - dip(32.0)));
+    const float left = client.left + (rectWidth(client) - width) * 0.5f;
+    const float top = client.top + (rectHeight(client) - height) * 0.5f;
+    return D2D1::RectF(left, top, left + width, top + height);
+}
+
+std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
+{
+    std::vector<PanelHit> hits;
+    if (m_panel == Panel::None)
+        return hits;
+    const D2D1_RECT_F panel = panelRect();
+    const float padX = dip(24.0);
+    auto add = [&](D2D1_RECT_F rect, int action, int arg = 0) {
+        PanelHit hit;
+        hit.rect = rect;
+        hit.action = action;
+        hit.arg = arg;
+        hits.push_back(hit);
+    };
+    // 关闭按钮（右上角）
+    add(D2D1::RectF(panel.right - dip(48.0), panel.top + dip(6.0),
+                    panel.right - dip(12.0), panel.top + dip(42.0)),
+        kPanelClose);
+
+    if (m_panel == Panel::Eq) {
+        // 预设行：9 档
+        const float presetY = panel.top + dip(56.0);
+        const float presetW =
+            (rectWidth(panel) - padX * 2 - dip(6.0) * 8) / 9.0f;
+        for (int i = 0; i < 9; ++i) {
+            const float left = panel.left + padX + i * (presetW + dip(6.0));
+            add(D2D1::RectF(left, presetY, left + presetW,
+                            presetY + dip(34.0)),
+                kPanelEqPreset, i);
+        }
+        // 9 段竖滑杆（左侧留 dB 刻度区）
+        const float sliderTop = panel.top + dip(122.0);
+        const float sliderBottom = panel.top + dip(352.0);
+        const float colW = (rectWidth(panel) - dip(88.0)) / 9.0f;
+        for (int i = 0; i < eq::kBandCount; ++i) {
+            const float left = panel.left + dip(64.0) + i * colW;
+            add(D2D1::RectF(left, sliderTop, left + colW, sliderBottom),
+                kPanelEqBand, i);
+        }
+        // 底行：EQ 开关 / VOCAL / 关闭
+        const float rowY = panel.bottom - dip(48.0);
+        add(D2D1::RectF(panel.left + padX, rowY,
+                        panel.left + padX + dip(118.0), rowY + dip(34.0)),
+            kPanelEqToggle);
+        add(D2D1::RectF(panel.left + padX + dip(130.0), rowY,
+                        panel.left + padX + dip(248.0), rowY + dip(34.0)),
+            kPanelVocalToggle);
+        add(D2D1::RectF(panel.right - padX - dip(90.0), rowY,
+                        panel.right - padX, rowY + dip(34.0)),
+            kPanelClose);
+        return hits;
+    }
+
+    // 设置面板：每行 42dip，标签列 24..140，控件从 150 起
+    auto rowY = [&](int row) { return panel.top + dip(58.0 + row * 42.0); };
+    const float ctrlX = panel.left + dip(150.0);
+    const float sliderRight = panel.left + dip(500.0);
+    auto sliderHit = [&](int row, int action) {
+        add(D2D1::RectF(ctrlX, rowY(row), sliderRight, rowY(row) + dip(34.0)),
+            action);
+    };
+    sliderHit(0, kPanelFontSlider);
+    for (int i = 0; i < kLyricsColorPresetCount; ++i) {
+        const float left = ctrlX + i * dip(44.0);
+        add(D2D1::RectF(left, rowY(1) + dip(2.0), left + dip(36.0),
+                        rowY(1) + dip(32.0)),
+            kPanelColorSwatch, i);
+    }
+    add(D2D1::RectF(ctrlX + dip(272.0), rowY(1), ctrlX + dip(356.0),
+                    rowY(1) + dip(34.0)),
+        kPanelColorCustom);
+    sliderHit(2, kPanelOffsetSlider);
+    add(D2D1::RectF(ctrlX, rowY(3), ctrlX + dip(118.0),
+                    rowY(3) + dip(34.0)),
+        kPanelOnlineToggle);
+    sliderHit(4, kPanelVolumeSlider);
+    for (int i = 0; i < 3; ++i) {
+        const float left = ctrlX + i * dip(122.0);
+        add(D2D1::RectF(left, rowY(5), left + dip(114.0),
+                        rowY(5) + dip(34.0)),
+            kPanelRepeatMode, i);
+    }
+    // 皮肤：一行最多 4 个（随包 default + deepblue，用户可再加）
+    const int skinCount =
+        std::min<int>(static_cast<int>(m_skinStems.size()), 4);
+    for (int i = 0; i < skinCount; ++i) {
+        const float left = ctrlX + i * dip(122.0);
+        add(D2D1::RectF(left, rowY(6), left + dip(114.0),
+                        rowY(6) + dip(34.0)),
+            kPanelSkinChoice, i);
+    }
+    add(D2D1::RectF(ctrlX, rowY(7), ctrlX + dip(160.0),
+                    rowY(7) + dip(34.0)),
+        kPanelOpenEq);
+    return hits;
+}
+
+const JTApp::PanelHit *JTApp::panelHitAt(float x, float y) const
+{
+    for (const PanelHit &hit : m_panelHits) {
+        if (contains(hit.rect, x, y))
+            return &hit;
+    }
+    return nullptr;
+}
+
+void JTApp::drawPanelButton(const D2D1_RECT_F &rect,
+                            const std::wstring &label, bool active,
+                            bool hover)
+{
+    fillRoundRect(rect,
+                  active ? m_theme.colors.accent : m_theme.colors.panelAlt);
+    strokeRoundRect(rect,
+                    hover ? m_theme.colors.buttonHover : m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+    drawText(label, insetRect(rect, dip(4.0), 0.0f),
+             m_formats.smallCenter.Get(), m_theme.colors.ink);
+}
+
+void JTApp::drawHSlider(const D2D1_RECT_F &track, double ratio)
+{
+    ratio = std::clamp(ratio, 0.0, 1.0);
+    const float cy = (track.top + track.bottom) * 0.5f;
+    D2D1_RECT_F bar = D2D1::RectF(track.left, cy - dip(3.0), track.right,
+                                  cy + dip(3.0));
+    fillRoundRect(bar, m_theme.colors.waveformUnplayed);
+    D2D1_RECT_F filled = bar;
+    filled.right = bar.left + rectWidth(bar) * static_cast<float>(ratio);
+    fillRoundRect(filled, m_theme.colors.signal);
+    m_brush->SetColor(toD2D(m_theme.colors.ink));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(filled.right, cy), dip(8.0), dip(8.0)),
+        m_brush.Get());
+}
+
+void JTApp::drawPanel()
+{
+    if (m_panel == Panel::None)
+        return;
+    m_panelHits = buildPanelHits();
+    // 遮罩压暗主界面
+    fillRect(m_layout.client, m_theme.colors.bg, 0.62f);
+    const D2D1_RECT_F panel = panelRect();
+    fillRoundRect(panel, m_theme.colors.panel);
+    strokeRoundRect(panel, m_theme.colors.line,
+                    std::max(1.0f, dip(m_theme.metrics.borderWidth)));
+    drawText(m_panel == Panel::Eq ? L"均衡器 EQ" : L"设置",
+             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(6.0),
+                         panel.right - dip(60.0), panel.top + dip(42.0)),
+             m_formats.titleLeft.Get(), m_theme.colors.ink);
+    // 关闭 ×
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action == kPanelClose &&
+            hit.rect.top < panel.top + dip(48.0)) {
+            const bool hover = m_panelHoverAction == kPanelClose;
+            if (hover)
+                fillRoundRect(hit.rect, m_theme.colors.accent);
+            const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+            const float cy = (hit.rect.top + hit.rect.bottom) * 0.5f;
+            const float g = dip(6.0);
+            const float stroke = std::max(1.0f, dip(1.4));
+            drawLine(cx - g, cy - g, cx + g, cy + g, m_theme.colors.ink,
+                     stroke);
+            drawLine(cx - g, cy + g, cx + g, cy - g, m_theme.colors.ink,
+                     stroke);
+        }
+    }
+    if (m_panel == Panel::Eq)
+        drawEqPanel(panel);
+    else
+        drawSettingsPanel(panel);
+}
+
+void JTApp::drawEqPanel(const D2D1_RECT_F &panel)
+{
+    PlayerEngine *player = m_controller.player();
+    const bool enabled = player->eqEnabled();
+    auto hovered = [&](int action, int arg) {
+        return m_panelHoverAction == action && m_panelHoverArg == arg;
+    };
+    for (const PanelHit &hit : m_panelHits) {
+        switch (hit.action) {
+        case kPanelEqPreset: {
+            const auto &preset = eq::presets()[hit.arg];
+            drawPanelButton(hit.rect,
+                            widenLabel(preset.label) + L" " +
+                                widenLabel(preset.name),
+                            enabled && player->eqPreset() == hit.arg,
+                            hovered(hit.action, hit.arg));
+            break;
+        }
+        case kPanelEqToggle:
+            drawPanelButton(hit.rect, enabled ? L"EQ 开" : L"EQ 关", enabled,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelVocalToggle: {
+            const bool vocal = enabled &&
+                player->eqPreset() == eq::vocalPresetIndex();
+            drawPanelButton(hit.rect, L"VOCAL 人声", vocal,
+                            hovered(hit.action, hit.arg));
+            break;
+        }
+        case kPanelClose:
+            if (hit.rect.top > panel.top + dip(48.0))
+                drawPanelButton(hit.rect, L"关闭", false,
+                                hovered(hit.action, hit.arg));
+            break;
+        default:
+            break;
+        }
+    }
+    if (!player->eqAvailable()) {
+        drawText(L"bass_fx.dll 缺失，EQ 不可用",
+                 D2D1::RectF(panel.left + dip(24.0), panel.top + dip(94.0),
+                             panel.right - dip(24.0), panel.top + dip(118.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.accent);
+    }
+    // dB 刻度线 + 标签
+    const float sliderTop = panel.top + dip(122.0);
+    const float sliderBottom = panel.top + dip(352.0);
+    const int dbMarks[] = {12, 6, 0, -6, -12};
+    for (int db : dbMarks) {
+        const float y = sliderBottom -
+            static_cast<float>((db + 12) / 24.0) *
+                (sliderBottom - sliderTop);
+        drawLine(panel.left + dip(64.0), y, panel.right - dip(24.0), y,
+                 db == 0 ? m_theme.colors.muted : m_theme.colors.line,
+                 dip(m_theme.metrics.borderWidth), db == 0 ? 0.7f : 0.4f);
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%+d", db);
+        drawText(buf,
+                 D2D1::RectF(panel.left + dip(16.0), y - dip(11.0),
+                             panel.left + dip(58.0), y + dip(11.0)),
+                 m_formats.monoRight.Get(), m_theme.colors.muted);
+    }
+    // 9 段竖滑杆：增益值在上、频点在下
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action != kPanelEqBand)
+            continue;
+        const int band = hit.arg;
+        const double gain = player->eqGain(band);
+        const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+        const float top = hit.rect.top;
+        const float bottom = hit.rect.bottom;
+        const float midY = (top + bottom) * 0.5f;
+        const float knobY = bottom -
+            static_cast<float>((gain + 12.0) / 24.0) * (bottom - top);
+        // 轨道 + 从 0dB 到当前值的填充
+        fillRoundRect(D2D1::RectF(cx - dip(3.0), top, cx + dip(3.0), bottom),
+                      m_theme.colors.waveformUnplayed);
+        fillRoundRect(D2D1::RectF(cx - dip(3.0), std::min(midY, knobY),
+                                  cx + dip(3.0), std::max(midY, knobY)),
+                      enabled ? m_theme.colors.signal
+                              : m_theme.colors.disabled);
+        m_brush->SetColor(toD2D(enabled ? m_theme.colors.ink
+                                        : m_theme.colors.disabled));
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, knobY), dip(9.0), dip(9.0)),
+            m_brush.Get());
+        wchar_t gainBuf[16] = {};
+        swprintf_s(gainBuf, L"%+.1f", gain);
+        drawText(gainBuf,
+                 D2D1::RectF(hit.rect.left, top - dip(28.0), hit.rect.right,
+                             top - dip(4.0)),
+                 m_formats.monoCenter.Get(),
+                 enabled ? m_theme.colors.signal : m_theme.colors.muted);
+        drawText(widenLabel(eq::bandLabels()[band]),
+                 D2D1::RectF(hit.rect.left, bottom + dip(4.0), hit.rect.right,
+                             bottom + dip(28.0)),
+                 m_formats.monoCenter.Get(), m_theme.colors.muted);
+    }
+    drawText(L"拖动滑杆实时生效，改动自动存为自定义预设",
+             D2D1::RectF(panel.left + dip(270.0), panel.bottom - dip(48.0),
+                         panel.right - dip(130.0), panel.bottom - dip(14.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+}
+
+void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
+{
+    PlayerEngine *player = m_controller.player();
+    auto hovered = [&](int action, int arg) {
+        return m_panelHoverAction == action && m_panelHoverArg == arg;
+    };
+    const wchar_t *const rowLabels[] = {
+        L"歌词字号", L"当前行颜色", L"歌词偏移", L"在线歌词",
+        L"音量",     L"循环模式",   L"皮肤",     L"均衡器",
+    };
+    for (int row = 0; row < 8; ++row) {
+        const float y = panel.top + dip(58.0 + row * 42.0);
+        drawText(rowLabels[row],
+                 D2D1::RectF(panel.left + dip(24.0), y,
+                             panel.left + dip(140.0), y + dip(34.0)),
+                 m_formats.baseLeft.Get(), m_theme.colors.ink);
+    }
+    const float valueX = panel.left + dip(514.0);
+    for (const PanelHit &hit : m_panelHits) {
+        switch (hit.action) {
+        case kPanelFontSlider: {
+            drawHSlider(hit.rect,
+                        (m_controller.lyricsFontSize() - 14) / 26.0);
+            drawText(std::to_wstring(m_controller.lyricsFontSize()) + L" px",
+                     D2D1::RectF(valueX, hit.rect.top, panel.right - dip(24.0),
+                                 hit.rect.bottom),
+                     m_formats.monoLeft.Get(), m_theme.colors.signal);
+            break;
+        }
+        case kPanelColorSwatch: {
+            theme::Color swatch = m_theme.colors.signal;
+            theme::parseColor(kLyricsColorPresets[hit.arg], swatch);
+            fillRoundRect(hit.rect, swatch);
+            const bool current =
+                m_controller.lyricsColor() == kLyricsColorPresets[hit.arg];
+            strokeRoundRect(hit.rect,
+                            current ? m_theme.colors.ink
+                                    : m_theme.colors.line,
+                            current ? dip(2.0)
+                                    : dip(m_theme.metrics.borderWidth));
+            break;
+        }
+        case kPanelColorCustom: {
+            theme::Color current = m_theme.colors.signal;
+            theme::parseColor(m_controller.lyricsColor(), current);
+            fillRoundRect(D2D1::RectF(hit.rect.left, hit.rect.top + dip(2.0),
+                                      hit.rect.left + dip(30.0),
+                                      hit.rect.bottom - dip(2.0)),
+                          current);
+            strokeRoundRect(hit.rect,
+                            hovered(hit.action, hit.arg)
+                                ? m_theme.colors.buttonHover
+                                : m_theme.colors.line,
+                            dip(m_theme.metrics.borderWidth));
+            drawText(L"自定义",
+                     D2D1::RectF(hit.rect.left + dip(34.0), hit.rect.top,
+                                 hit.rect.right, hit.rect.bottom),
+                     m_formats.smallCenter.Get(), m_theme.colors.ink);
+            break;
+        }
+        case kPanelOffsetSlider: {
+            drawHSlider(hit.rect,
+                        (m_controller.lyricsOffsetMs() + 3000) / 6000.0);
+            wchar_t buf[24] = {};
+            swprintf_s(buf, L"%+d ms", m_controller.lyricsOffsetMs());
+            drawText(buf,
+                     D2D1::RectF(valueX, hit.rect.top, panel.right - dip(24.0),
+                                 hit.rect.bottom),
+                     m_formats.monoLeft.Get(), m_theme.colors.signal);
+            break;
+        }
+        case kPanelOnlineToggle:
+            drawPanelButton(
+                hit.rect,
+                m_controller.onlineLyricsEnabled() ? L"开" : L"关",
+                m_controller.onlineLyricsEnabled(),
+                hovered(hit.action, hit.arg));
+            drawText(L"本地/内嵌无歌词时搜网易云→QQ",
+                     D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
+        case kPanelVolumeSlider: {
+            drawHSlider(hit.rect, player->volume());
+            wchar_t buf[16] = {};
+            swprintf_s(buf, L"%d%%",
+                       static_cast<int>(std::llround(player->volume() * 100)));
+            drawText(buf,
+                     D2D1::RectF(valueX, hit.rect.top, panel.right - dip(24.0),
+                                 hit.rect.bottom),
+                     m_formats.monoLeft.Get(), m_theme.colors.signal);
+            break;
+        }
+        case kPanelRepeatMode: {
+            const wchar_t *const labels[] = {L"列表循环", L"单曲循环",
+                                             L"随机播放"};
+            drawPanelButton(
+                hit.rect, labels[hit.arg],
+                static_cast<int>(m_controller.repeatMode()) == hit.arg,
+                hovered(hit.action, hit.arg));
+            break;
+        }
+        case kPanelSkinChoice: {
+            const std::wstring stem = m_skinStems[hit.arg];
+            drawPanelButton(hit.rect, stem,
+                            m_controller.skinName() == stem,
+                            hovered(hit.action, hit.arg));
+            break;
+        }
+        case kPanelOpenEq:
+            drawPanelButton(hit.rect, L"打开 EQ 面板", false,
+                            hovered(hit.action, hit.arg));
+            drawText(L"9 段均衡 · 9 预设",
+                     D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
+        default:
+            break;
+        }
+    }
+    // 关于
+    const float aboutY = panel.top + dip(58.0 + 8 * 42.0 + 6.0);
+    drawLine(panel.left + dip(24.0), aboutY - dip(8.0),
+             panel.right - dip(24.0), aboutY - dip(8.0),
+             m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    drawText(L"关于",
+             D2D1::RectF(panel.left + dip(24.0), aboutY,
+                         panel.left + dip(140.0), aboutY + dip(30.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    drawText(L"JT Player 0.4.0（Win32 + Direct2D）· 免费分发",
+             D2D1::RectF(panel.left + dip(150.0), aboutY,
+                         panel.right - dip(24.0), aboutY + dip(28.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    drawText(L"音频引擎 BASS / BASS_FX（Un4seen，非商业免费，商用需授权）",
+             D2D1::RectF(panel.left + dip(150.0), aboutY + dip(28.0),
+                         panel.right - dip(24.0), aboutY + dip(56.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    drawText(L"额外格式解码 FFmpeg（LGPL shared 构建，动态链接）",
+             D2D1::RectF(panel.left + dip(150.0), aboutY + dip(56.0),
+                         panel.right - dip(24.0), aboutY + dip(84.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+}
+
+bool JTApp::panelMouseDown(float x, float y)
+{
+    m_layout = computeLayout();
+    m_panelHits = buildPanelHits();
+    const PanelHit *hit = panelHitAt(x, y);
+    if (!hit) {
+        if (!contains(panelRect(), x, y))
+            closePanel(); // 点面板外关闭
+        return true;      // 面板打开时吞掉所有点击
+    }
+    const PanelHit hitCopy = *hit;
+    switch (hitCopy.action) {
+    case kPanelEqBand:
+    case kPanelFontSlider:
+    case kPanelOffsetSlider:
+    case kPanelVolumeSlider:
+        m_panelDragAction = hitCopy.action;
+        m_panelDragArg = hitCopy.arg;
+        ::SetCapture(m_hwnd);
+        panelDragTo(x, y);
+        break;
+    default:
+        activatePanelHit(hitCopy);
+        break;
+    }
+    invalidate();
+    return true;
+}
+
+void JTApp::panelDragTo(float x, float y)
+{
+    m_panelHits = buildPanelHits();
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action != m_panelDragAction || hit.arg != m_panelDragArg)
+            continue;
+        if (hit.action == kPanelEqBand) {
+            const double ratio = std::clamp(
+                static_cast<double>((hit.rect.bottom - y) /
+                                    std::max(1.0f, rectHeight(hit.rect))),
+                0.0, 1.0);
+            const double gain = std::round((-12.0 + ratio * 24.0) * 2.0) / 2.0;
+            m_controller.player()->setEqGain(hit.arg, gain); // 实时生效
+        } else {
+            const double ratio = std::clamp(
+                static_cast<double>((x - hit.rect.left) /
+                                    std::max(1.0f, rectWidth(hit.rect))),
+                0.0, 1.0);
+            if (hit.action == kPanelFontSlider)
+                m_controller.setLyricsFontSize(
+                    static_cast<int>(std::llround(14.0 + ratio * 26.0)));
+            else if (hit.action == kPanelOffsetSlider)
+                m_controller.setLyricsOffsetMs(static_cast<int>(
+                    std::llround((-3000.0 + ratio * 6000.0) / 50.0) * 50));
+            else if (hit.action == kPanelVolumeSlider)
+                m_controller.player()->setVolume(ratio);
+        }
+        break;
+    }
+    invalidate();
+}
+
+void JTApp::activatePanelHit(const PanelHit &hit)
+{
+    PlayerEngine *player = m_controller.player();
+    switch (hit.action) {
+    case kPanelClose:
+        closePanel();
+        break;
+    case kPanelEqPreset:
+        player->setEqPreset(hit.arg);
+        break;
+    case kPanelEqToggle:
+        player->setEqEnabled(!player->eqEnabled());
+        break;
+    case kPanelVocalToggle:
+        player->toggleVocal();
+        break;
+    case kPanelColorSwatch:
+        m_controller.setLyricsColor(kLyricsColorPresets[hit.arg]);
+        break;
+    case kPanelColorCustom:
+        chooseCustomLyricsColor();
+        break;
+    case kPanelOnlineToggle:
+        m_controller.setOnlineLyricsEnabled(
+            !m_controller.onlineLyricsEnabled());
+        break;
+    case kPanelRepeatMode:
+        m_controller.setRepeatMode(
+            static_cast<AppController::RepeatMode>(hit.arg));
+        break;
+    case kPanelSkinChoice:
+        if (hit.arg >= 0 &&
+            hit.arg < static_cast<int>(m_skinStems.size()))
+            applySkin(m_skinStems[hit.arg], true); // 即时重载全窗重绘
+        break;
+    case kPanelOpenEq:
+        openPanel(Panel::Eq);
+        break;
+    default:
+        break;
+    }
+    invalidate();
+}
+
+void JTApp::chooseCustomLyricsColor()
+{
+    theme::Color current = m_theme.colors.signal;
+    theme::parseColor(m_controller.lyricsColor(), current);
+    static COLORREF customColors[16] = {};
+    CHOOSECOLORW choose = {};
+    choose.lStructSize = sizeof(choose);
+    choose.hwndOwner = m_hwnd;
+    choose.rgbResult = RGB(current.r, current.g, current.b);
+    choose.lpCustColors = customColors;
+    choose.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (::ChooseColorW(&choose)) {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"#%02X%02X%02X", GetRValue(choose.rgbResult),
+                   GetGValue(choose.rgbResult), GetBValue(choose.rgbResult));
+        m_controller.setLyricsColor(buf);
+    }
 }
 
 LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -2376,6 +3053,23 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ::TrackMouseEvent(&tme);
             m_mouseTracking = true;
         }
+        if (m_panelDragAction != 0) {
+            panelDragTo(x, y);
+            return 0;
+        }
+        if (m_panel != Panel::None) {
+            m_panelHits = buildPanelHits();
+            const PanelHit *hit = panelHitAt(x, y);
+            const int hoverAction = hit ? hit->action : 0;
+            const int hoverArg = hit ? hit->arg : -1;
+            if (hoverAction != m_panelHoverAction ||
+                hoverArg != m_panelHoverArg) {
+                m_panelHoverAction = hoverAction;
+                m_panelHoverArg = hoverArg;
+                invalidateRect(panelRect());
+            }
+            return 0;
+        }
         if (m_draggingVolume) {
             setVolumeFromX(x);
             return 0;
@@ -2429,6 +3123,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         m_mouseTracking = false;
         m_hoverButton = ButtonId::None;
+        m_panelHoverAction = 0;
+        m_panelHoverArg = -1;
         if (m_waveHoverRatio >= 0.0) {
             m_waveHoverRatio = -1.0;
             invalidateRect(m_layout.waveform);
@@ -2437,6 +3133,12 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_LBUTTONDOWN: {
         ::SetFocus(hwnd);
+        if (m_panel != Panel::None) {
+            const float px = static_cast<float>(static_cast<short>(LOWORD(lp)));
+            const float py = static_cast<float>(static_cast<short>(HIWORD(lp)));
+            panelMouseDown(px, py);
+            return 0;
+        }
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         m_layout = computeLayout();
@@ -2511,6 +3213,12 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (m_panelDragAction != 0) {
+            m_panelDragAction = 0;
+            ::ReleaseCapture();
+            invalidate();
+            return 0;
+        }
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         if (m_draggingWaveform) {
@@ -2540,6 +3248,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
+        if (m_panel != Panel::None)
+            return 0;
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         const int row = listRowAt(x, y);
@@ -2551,6 +3261,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_RBUTTONDOWN: {
+        if (m_panel != Panel::None)
+            return 0;
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         const int row = listRowAt(x, y);
@@ -2561,6 +3273,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        if (m_panel != Panel::None)
+            return 0;
         POINT pt = {static_cast<short>(LOWORD(lp)),
                     static_cast<short>(HIWORD(lp))};
         ::ScreenToClient(hwnd, &pt);
@@ -2582,6 +3296,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_KEYDOWN: {
+        if (m_panel != Panel::None) {
+            if (wp == VK_ESCAPE)
+                closePanel();
+            return 0;
+        }
         if (::GetFocus() == m_searchEdit)
             break;
         const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;

@@ -205,11 +205,15 @@ foreach(_pair "avformat:avformat-62" "avcodec:avcodec-62"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_ROOT}/include")
 endforeach()
 
-# delay-load 选项（exe 目标用）：DLL 名与 FfmpegDecoder.cpp 中一致
-set(FFMPEG_DELAYLOAD_OPTIONS "")
-foreach(_dll ${FFMPEG_DLLS})
-    list(APPEND FFMPEG_DELAYLOAD_OPTIONS "/DELAYLOAD:${_dll}")
-endforeach()
+# delay-load 选项（exe 目标用）：DLL 名与 FfmpegDecoder.cpp 中一致。
+# 字面量写死：W3 产物实测列表变量展开的写法没进链接行（FFmpeg 成了
+# 普通导入、启动即加载 93MB avcodec），FfmpegDecoder.cpp 里另有
+# #pragma comment(linker) 双保险，改 DLL 版本时两处一起改。
+set(FFMPEG_DELAYLOAD_OPTIONS
+    "/DELAYLOAD:avcodec-62.dll"
+    "/DELAYLOAD:avformat-62.dll"
+    "/DELAYLOAD:avutil-60.dll"
+    "/DELAYLOAD:swresample-6.dll")
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +275,8 @@ endforeach()
 add_test(NAME jt_tests COMMAND jt_tests)
 
 # ---------------------------------------------------------------------------
-# W3 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏界面 + 仪表 + 自绘标题栏
+# W4 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏界面 + 仪表 +
+# 自绘标题栏 + EQ/设置浮层面板（含换肤）
 # windowscodecs=WIC 封面解码，comdlg32=添加文件对话框，
 # dwmapi=无边框窗口阴影/圆角（系统库，零第三方界面依赖）
 # ---------------------------------------------------------------------------
