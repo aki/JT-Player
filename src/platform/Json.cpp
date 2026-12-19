@@ -317,9 +317,9 @@ std::string formatNumber(double v)
         if (std::strtod(buf, nullptr) == v)
             return buf;
     }
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.17g", v);
-    return buf;
+    char buf2[64];
+    std::snprintf(buf2, sizeof(buf2), "%.17g", v);
+    return buf2;
 }
 
 void writeString(const std::wstring &s, std::string &out)
