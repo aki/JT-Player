@@ -1,0 +1,84 @@
+#pragma once
+// FFmpeg 层（阶段3）：标签/封面读取 + 解码线程喂 BASS push stream + 波形峰值扫描。
+// FFmpeg DLL 动态链接且 /DELAYLOAD：只有真正调用本层时才加载，
+// 纯 BASS 播放且不读标签时不占内存。调用前必须先查 available()，
+// DLL 缺失时直接跳过，避免 delay-load 异常把进程带崩。
+#include <QByteArray>
+#include <QString>
+#include <QVariantList>
+#include <atomic>
+#include <functional>
+#include <thread>
+
+struct TrackTags {
+    QString title;
+    QString artist;
+    QString album;
+    QString codecName;    // FFmpeg codec 名，如 aac/alac/opus
+    QString formatName;   // 展示用，如 M4A/OPUS（扩展名大写兜底）
+    double duration = 0.0; // 秒
+    int sampleRate = 0;
+    int channels = 0;
+    int bitrateKbps = 0;
+    int bitDepth = 0;      // 原始位深，未知 0
+    bool lossless = false;
+    QByteArray coverData;  // 内嵌封面原始字节（jpg/png），无则空
+};
+
+namespace ffmpeg {
+
+// FFmpeg 四个 DLL 是否都在 exe 目录（delay-load 前置检查）
+bool available();
+
+// 读标签（标题/歌手/专辑/内嵌封面/时长/采样率/码率等）。
+// wantCover=false 时不取封面字节（列表批量扫描省内存）。
+// 成功打开容器返回 true（标签可全空）；打不开返回 false。
+bool readTags(const QString &path, TrackTags &out, bool wantCover = true);
+
+// 整曲解码算波形峰值桶（交织 [L,R,...] 0..1），失败返回空。
+// 给 WaveformScanner 在 BASS 扫不了（FFmpeg 格式）时回退用。
+QVariantList scanPeaks(const QString &path, int buckets);
+
+} // namespace ffmpeg
+
+// 解码线程：打开文件、seek 到 startPos、解码成 float 交织 PCM，
+// 通过回调把 PCM 交给调用方（PlayerEngine 写入 BASS push stream 并做缓冲节流）。
+// 回调在解码线程执行，返回 false 表示停止解码（切歌/seek/缓冲策略）。
+// 解码自然结束时回调 onFinished（同样在解码线程）。
+class FfmpegDecoder {
+public:
+    // pcm: float 交织采样；frames: 帧数；channels/sampleRate 为输出规格
+    using PcmCallback = std::function<bool(const float *pcm, int frames)>;
+    using FinishedCallback = std::function<void()>;
+
+    FfmpegDecoder() = default;
+    ~FfmpegDecoder();
+    FfmpegDecoder(const FfmpegDecoder &) = delete;
+    FfmpegDecoder &operator=(const FfmpegDecoder &) = delete;
+
+    // 同步打开并探明输出规格（采样率/声道<=2/时长/标签），不启动线程。
+    // 失败返回 false 并填 error。成功后 start() 开始喂数据。
+    bool open(const QString &path, QString &error);
+    int sampleRate() const { return m_sampleRate; }
+    int channels() const { return m_channels; }
+    double duration() const { return m_duration; }
+    const TrackTags &tags() const { return m_tags; }
+
+    // 从 startPos 秒开始解码（后台线程）。onPcm 返回 false 或 stop() 后线程退出。
+    void start(double startPos, PcmCallback onPcm, FinishedCallback onFinished);
+    void stop(); // 置停止标志并 join，幂等
+    bool running() const { return m_running.load(); }
+
+private:
+    void threadMain(double startPos, PcmCallback onPcm, FinishedCallback onFinished);
+
+    QString m_path;
+    TrackTags m_tags;
+    int m_sampleRate = 0;
+    int m_channels = 0; // 输出声道（1 或 2，多声道下混立体声）
+    int m_srcChannels = 0;
+    double m_duration = 0.0;
+    std::thread m_thread;
+    std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_running{false};
+};

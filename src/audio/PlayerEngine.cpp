@@ -1,11 +1,14 @@
 #include "audio/PlayerEngine.h"
 
 #include <QCoreApplication>
-#include <QFileInfo>
 #include <QDir>
+#include <QFileInfo>
 #include <QMetaObject>
+#include <chrono>
+#include <thread>
 #include <vector>
 
+#include "audio/FormatRoute.h"
 #include "visual/VisualMath.h"
 
 #include "bass.h"
@@ -13,12 +16,8 @@
 PlayerEngine::PlayerEngine(QObject *parent)
     : QObject(parent)
 {
-    // 无音频设备（如 CI runner）时初始化失败不崩溃，状态置 Error 并给出原因；
-    // 格式判断、音量、列表等纯逻辑仍可用。
     if (BASS_Init(-1, 44100, 0, nullptr, nullptr)) {
         m_bassReady = true;
-        // bassflac 插件：与 exe 同目录，加载后 BASS_StreamCreateFile 即可播 FLAC。
-        // 加载失败不致命（FLAC 播不了，其余格式正常），只记录状态。
         const QString pluginPath = QCoreApplication::applicationDirPath()
             + QStringLiteral("/bassflac.dll");
         m_flacPlugin = BASS_PluginLoad(
@@ -43,17 +42,12 @@ PlayerEngine::~PlayerEngine()
 
 QStringList PlayerEngine::supportedExtensions()
 {
-    return {
-        QStringLiteral("mp3"), QStringLiteral("wav"), QStringLiteral("ogg"),
-        QStringLiteral("oga"), QStringLiteral("flac"), QStringLiteral("aiff"),
-        QStringLiteral("aif"), QStringLiteral("m4a"), QStringLiteral("aac"),
-        QStringLiteral("opus"), QStringLiteral("wma"),
-    };
+    return formatroute::supportedExtensions();
 }
 
 bool PlayerEngine::isSupportedFile(const QString &path)
 {
-    return supportedExtensions().contains(QFileInfo(path).suffix().toLower());
+    return formatroute::isSupportedFile(path);
 }
 
 bool PlayerEngine::openFile(const QUrl &url)
@@ -62,52 +56,22 @@ bool PlayerEngine::openFile(const QUrl &url)
     return openPath(path, true);
 }
 
-bool PlayerEngine::openPath(const QString &path, bool autoplay)
+void PlayerEngine::applyTagsAndTelemetry(const QString &path)
 {
-    if (!m_bassReady) {
-        setError(QStringLiteral("音频引擎未就绪：%1").arg(m_error));
-        setState(State::Error);
-        return false;
-    }
-    releaseStream();
-    const HSTREAM stream = BASS_StreamCreateFile(
-        FALSE, path.utf16(), 0, 0, BASS_UNICODE | BASS_SAMPLE_FLOAT);
-    if (!stream) {
-        setError(QStringLiteral("无法打开文件（BASS 错误码 %1）：%2")
-                     .arg(BASS_ErrorGetCode())
-                     .arg(QFileInfo(path).fileName()));
-        setState(State::Error);
-        return false;
-    }
-    m_stream = stream;
-    m_currentPath = path;
-    m_fileName = QFileInfo(path).fileName();
-    const QWORD len = BASS_ChannelGetLength(m_stream, BASS_POS_BYTE);
-    m_duration = len == static_cast<QWORD>(-1)
-        ? 0.0
-        : BASS_ChannelBytes2Seconds(m_stream, len);
-    m_position = 0.0;
-    // 遥测：采样率/声道走 BASS_CHANNELINFO，码率用文件大小估算
-    BASS_CHANNELINFO info = {};
-    if (BASS_ChannelGetInfo(m_stream, &info)) {
-        m_sampleRate = static_cast<int>(info.freq);
-        m_channels = static_cast<int>(info.chans);
-        // origres 为原始位深（如 16/24）；浮点源带 BASS_ORIGRES_FLOAT 标志位
-        const DWORD res = info.origres & ~static_cast<DWORD>(BASS_ORIGRES_FLOAT);
-        m_bitDepth = (res > 0 && res <= 64) ? static_cast<int>(res) : 0;
-    } else {
-        m_sampleRate = 0;
-        m_channels = 0;
-        m_bitDepth = 0;
-    }
+    // 标签先行：标题/歌手/专辑/内嵌封面/时长/码率（FFmpeg 缺失时全空走兜底）
+    m_tags = TrackTags{};
+    ffmpeg::readTags(path, m_tags, true);
     const QString ext = QFileInfo(path).suffix().toLower();
     m_formatName = ext.toUpper();
-    m_lossless = ext == "flac" || ext == "wav" || ext == "aiff" || ext == "aif";
-    const qint64 fileSize = QFileInfo(path).size();
-    m_bitrateKbps = m_duration > 0
-        ? static_cast<int>(fileSize * 8.0 / m_duration / 1000.0)
-        : 0;
-    // 封面：同名图片优先，其次同目录 cover/folder/front（标签内嵌封面阶段3）
+    m_lossless = m_tags.lossless || formatroute::isLosslessExtension(ext);
+    m_sampleRate = m_tags.sampleRate;
+    m_channels = m_tags.channels;
+    m_bitDepth = m_tags.bitDepth;
+    m_duration = m_tags.duration;
+    m_bitrateKbps = m_tags.bitrateKbps;
+    if (m_bitrateKbps <= 0 && m_duration > 0)
+        m_bitrateKbps = int(QFileInfo(path).size() * 8.0 / m_duration / 1000.0);
+    // 封面文件兜底：同名图片，其次同目录 cover/folder/front
     m_coverPath.clear();
     const QFileInfo fi(path);
     const QStringList coverCandidates = {
@@ -123,8 +87,136 @@ bool PlayerEngine::openPath(const QString &path, bool autoplay)
             break;
         }
     }
-    BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, static_cast<float>(m_volume));
-    BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0, &PlayerEngine::endSyncProc, this);
+}
+
+bool PlayerEngine::openBass(const QString &path)
+{
+    const HSTREAM stream = BASS_StreamCreateFile(
+        FALSE, path.utf16(), 0, 0, BASS_UNICODE | BASS_SAMPLE_FLOAT);
+    if (!stream)
+        return false;
+    m_stream = stream;
+    m_usingFfmpeg = false;
+    const QWORD len = BASS_ChannelGetLength(m_stream, BASS_POS_BYTE);
+    if (len != static_cast<QWORD>(-1)) {
+        const double dur = BASS_ChannelBytes2Seconds(m_stream, len);
+        if (dur > 0)
+            m_duration = dur;
+    }
+    BASS_CHANNELINFO info = {};
+    if (BASS_ChannelGetInfo(m_stream, &info)) {
+        if (info.freq > 0)
+            m_sampleRate = int(info.freq);
+        if (info.chans > 0)
+            m_channels = int(info.chans);
+        const DWORD res = info.origres & ~static_cast<DWORD>(BASS_ORIGRES_FLOAT);
+        if (res > 0 && res <= 64)
+            m_bitDepth = int(res);
+    }
+    if (m_bitrateKbps <= 0 && m_duration > 0)
+        m_bitrateKbps = int(QFileInfo(path).size() * 8.0 / m_duration / 1000.0);
+    return true;
+}
+
+bool PlayerEngine::startFfmpegStream(double startPos)
+{
+    if (!m_decoder)
+        return false;
+    const unsigned gen = ++m_ffGeneration;
+    const HSTREAM stream = BASS_StreamCreate(
+        DWORD(m_decoder->sampleRate()), DWORD(m_decoder->channels()),
+        BASS_SAMPLE_FLOAT, STREAMPROC_PUSH, nullptr);
+    if (!stream)
+        return false;
+    m_stream = stream;
+    m_ffBasePos = startPos;
+    m_ffNeedsRestart = false;
+    BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, float(m_volume));
+    BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0,
+                        &PlayerEngine::endSyncProc, this);
+    const int rate = m_decoder->sampleRate();
+    const int chans = m_decoder->channels();
+    // 解码线程回调：PCM 写入 push stream；缓冲超过约 2 秒时节流等待消费，
+    // 暂停时缓冲不排空，线程在此阻塞（stop/seek 通过 generation 中止）。
+    m_decoder->start(
+        startPos,
+        [this, stream, gen, rate, chans](const float *pcm, int frames) {
+            const DWORD bytes = DWORD(frames * chans * sizeof(float));
+            while (gen == m_ffGeneration.load()) {
+                const DWORD avail = BASS_ChannelGetData(
+                    stream, nullptr, BASS_DATA_AVAILABLE);
+                if (avail == DWORD(-1)
+                    || avail < DWORD(rate * chans * sizeof(float) * 2))
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (gen != m_ffGeneration.load())
+                return false;
+            return BASS_StreamPutData(stream, pcm, bytes) != DWORD(-1);
+        },
+        [this, stream, gen] {
+            if (gen == m_ffGeneration.load())
+                BASS_StreamPutData(stream, nullptr, BASS_STREAMPROC_END);
+        });
+    return true;
+}
+
+bool PlayerEngine::openFfmpeg(const QString &path, QString &error)
+{
+    auto decoder = std::make_unique<FfmpegDecoder>();
+    if (!decoder->open(path, error))
+        return false;
+    m_decoder = std::move(decoder);
+    m_usingFfmpeg = true;
+    if (m_decoder->duration() > 0)
+        m_duration = m_decoder->duration();
+    if (m_sampleRate <= 0)
+        m_sampleRate = m_decoder->sampleRate();
+    if (m_channels <= 0)
+        m_channels = m_decoder->channels();
+    // 标签已在 applyTagsAndTelemetry 读过；此处补 decoder 探到的封面（同源）
+    if (m_tags.coverData.isEmpty())
+        m_tags.coverData = m_decoder->tags().coverData;
+    return startFfmpegStream(0.0);
+}
+
+bool PlayerEngine::openPath(const QString &path, bool autoplay)
+{
+    if (!m_bassReady) {
+        setError(QStringLiteral("音频引擎未就绪：%1").arg(m_error));
+        setState(State::Error);
+        return false;
+    }
+    releaseStream();
+    m_currentPath = path;
+    m_fileName = QFileInfo(path).fileName();
+    m_position = 0.0;
+    applyTagsAndTelemetry(path);
+
+    const auto route = formatroute::routeForPath(path);
+    bool ok = false;
+    QString ffError;
+    if (route == formatroute::Route::FfmpegOnly) {
+        ok = openFfmpeg(path, ffError);
+    } else {
+        ok = openBass(path);
+        if (!ok) // BASS 播不了（损坏/伪装扩展名等）回退 FFmpeg
+            ok = openFfmpeg(path, ffError);
+    }
+    if (!ok) {
+        setError(ffError.isEmpty()
+                     ? QStringLiteral("无法打开文件（BASS 错误码 %1）：%2")
+                           .arg(BASS_ErrorGetCode()).arg(m_fileName)
+                     : ffError);
+        setState(State::Error);
+        emit fileChanged();
+        return false;
+    }
+    if (!m_usingFfmpeg) {
+        BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, float(m_volume));
+        BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0,
+                            &PlayerEngine::endSyncProc, this);
+    }
     setError(QString());
     emit fileChanged();
     emit positionChanged();
@@ -140,6 +232,23 @@ void PlayerEngine::play()
 {
     if (!m_stream)
         return;
+    if (m_usingFfmpeg && m_ffNeedsRestart) {
+        // stop/播完后重播：重建 push stream 从头解码（保留 m_usingFfmpeg 标志）
+        ++m_ffGeneration;
+        if (m_decoder)
+            m_decoder->stop();
+        if (m_stream) {
+            BASS_StreamFree(m_stream);
+            m_stream = 0;
+        }
+        if (!startFfmpegStream(0.0)) {
+            setError(QStringLiteral("FFmpeg 流重建失败"));
+            setState(State::Error);
+            return;
+        }
+        m_position = 0.0;
+        emit positionChanged();
+    }
     if (BASS_ChannelPlay(m_stream, FALSE)) {
         setState(State::Playing);
         m_timer.start();
@@ -170,8 +279,15 @@ void PlayerEngine::stop()
 {
     if (!m_stream)
         return;
+    if (m_usingFfmpeg) {
+        ++m_ffGeneration; // 中止解码回调
+        if (m_decoder)
+            m_decoder->stop();
+        m_ffNeedsRestart = true;
+    }
     BASS_ChannelStop(m_stream);
-    BASS_ChannelSetPosition(m_stream, 0, BASS_POS_BYTE);
+    if (!m_usingFfmpeg)
+        BASS_ChannelSetPosition(m_stream, 0, BASS_POS_BYTE);
     m_timer.stop();
     m_position = 0.0;
     emit positionChanged();
@@ -183,6 +299,29 @@ void PlayerEngine::seek(double seconds)
     if (!m_stream || m_duration <= 0)
         return;
     const double target = qBound(0.0, seconds, m_duration);
+    if (m_usingFfmpeg) {
+        // push stream 不能原地 seek：停解码、换新流、从目标点重新解码
+        const bool wasPlaying = playing();
+        ++m_ffGeneration;
+        if (m_decoder)
+            m_decoder->stop();
+        if (m_stream) {
+            BASS_StreamFree(m_stream);
+            m_stream = 0;
+        }
+        if (!startFfmpegStream(target)) {
+            setError(QStringLiteral("FFmpeg seek 失败"));
+            setState(State::Error);
+            return;
+        }
+        m_position = target;
+        emit positionChanged();
+        if (wasPlaying)
+            play();
+        else
+            setState(State::Paused);
+        return;
+    }
     BASS_ChannelSetPosition(m_stream,
                             BASS_ChannelSeconds2Bytes(m_stream, target),
                             BASS_POS_BYTE);
@@ -197,7 +336,7 @@ void PlayerEngine::setVolume(double volume)
         return;
     m_volume = v;
     if (m_stream)
-        BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, static_cast<float>(v));
+        BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, float(v));
     emit volumeChanged();
 }
 
@@ -240,20 +379,23 @@ void PlayerEngine::setError(const QString &msg)
 void PlayerEngine::releaseStream()
 {
     m_timer.stop();
+    ++m_ffGeneration;
+    if (m_decoder)
+        m_decoder->stop(); // 先停解码线程再释放流，避免回调写已释放的 stream
     if (m_stream) {
         BASS_StreamFree(m_stream);
         m_stream = 0;
     }
+    m_usingFfmpeg = false;
+    m_ffNeedsRestart = false;
+    m_ffBasePos = 0.0;
 }
 
 void PlayerEngine::updatePosition()
 {
     if (!m_stream)
         return;
-    const QWORD pos = BASS_ChannelGetPosition(m_stream, BASS_POS_BYTE);
-    if (pos == static_cast<QWORD>(-1))
-        return;
-    m_position = BASS_ChannelBytes2Seconds(m_stream, pos);
+    m_position = positionNow();
     emit positionChanged();
 }
 
@@ -264,6 +406,8 @@ void __stdcall PlayerEngine::endSyncProc(unsigned long, unsigned long,
     QMetaObject::invokeMethod(self, [self] {
         self->m_timer.stop();
         self->m_position = self->m_duration;
+        if (self->m_usingFfmpeg)
+            self->m_ffNeedsRestart = true;
         emit self->positionChanged();
         self->setState(State::Stopped);
         emit self->playbackFinished();
@@ -279,7 +423,7 @@ QVariantList PlayerEngine::getSpectrum(int bands) const
     const double rate = m_sampleRate > 0 ? m_sampleRate : 44100;
     const std::vector<double> vals = visual::spectrumBands(bins, rate, bands);
     QVariantList out;
-    out.reserve(static_cast<int>(vals.size()));
+    out.reserve(int(vals.size()));
     for (double v : vals)
         out.append(v);
     return out;
@@ -292,5 +436,9 @@ double PlayerEngine::positionNow() const
     const QWORD pos = BASS_ChannelGetPosition(m_stream, BASS_POS_BYTE);
     if (pos == static_cast<QWORD>(-1))
         return m_position;
-    return BASS_ChannelBytes2Seconds(m_stream, pos);
+    const double played = BASS_ChannelBytes2Seconds(m_stream, pos);
+    // push stream 的 position 是已消费字节换算的秒数，加上流起点偏移
+    return m_usingFfmpeg ? qMin(m_ffBasePos + played,
+                                 m_duration > 0 ? m_duration : m_ffBasePos + played)
+                         : played;
 }

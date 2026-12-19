@@ -5,6 +5,8 @@
 #include <QString>
 #include <QUrl>
 #include <QVariantList>
+#include <atomic>
+#include <thread>
 
 #include "playlist/Track.h"
 
@@ -32,6 +34,7 @@ public:
     Q_ENUM(Roles)
 
     explicit PlaylistModel(QObject *parent = nullptr);
+    ~PlaylistModel() override;
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
@@ -73,6 +76,11 @@ public slots:
     bool save() const;
     bool load();
 
+    // 后台标签扫描结果回填（按路径匹配，标题/歌手/专辑/时长）
+    void updateTrackTags(const QString &path, const QString &title,
+                         const QString &artist, const QString &album,
+                         double duration);
+
 signals:
     void countChanged();
     void currentIndexChanged();
@@ -81,6 +89,7 @@ signals:
 
 private:
     void rebuildVisible();
+    void queueTagScan(const QStringList &paths);
     bool matches(const Track &t) const;
     static Track makeTrack(const QString &path);
 
@@ -89,4 +98,7 @@ private:
     int m_current = -1;
     QString m_filter;
     QString m_storagePath;
+    std::thread m_tagThread;
+    std::atomic<bool> m_tagStop{false};
+    std::atomic<unsigned> m_tagGeneration{0};
 };

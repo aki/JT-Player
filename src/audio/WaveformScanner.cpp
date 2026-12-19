@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio/FfmpegDecoder.h"
 #include "bass.h"
 #include "visual/VisualMath.h"
 
@@ -30,7 +31,8 @@ static QVariantList scanFile(const QString &path)
         FALSE, path.utf16(), 0, 0,
         BASS_UNICODE | BASS_SAMPLE_FLOAT | BASS_STREAM_DECODE);
     if (!stream)
-        return out;
+        // FFmpeg 格式（M4A/Opus/WMA/APE/DSD 等）BASS 扫不了，走 FFmpeg 解码
+        return ffmpeg::scanPeaks(path, WaveformScanner::kBuckets);
     BASS_CHANNELINFO info = {};
     BASS_ChannelGetInfo(stream, &info);
     const int channels = info.chans > 0 ? static_cast<int>(info.chans) : 2;

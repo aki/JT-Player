@@ -100,12 +100,78 @@ if(NOT EXISTS "${BASSFLAC_DLL}")
     endif()
 endif()
 
+
+# ---------------------------------------------------------------------------
+# FFmpeg（阶段3）：LGPL shared 构建，动态链接。固定 BtbN autobuild 版本，
+# 构建时下载校验哈希，DLL/头文件/lib 不入仓。只用 avformat/avcodec/
+# avutil/swresample 四个 DLL（不带 avfilter/avdevice/swscale 与 exe 工具）。
+# /DELAYLOAD：真正调用 FFmpeg 前不加载 DLL，保持 Widgets 版低占用；
+# 调用前代码里先查 ffmpeg::available()，DLL 缺失时跳过而非崩溃。
+# 授权：LGPL v3（BtbN lgpl 包），动态链接分发需附 LICENSE 并可替换 DLL。
+# ---------------------------------------------------------------------------
+set(FFMPEG_VERSION_DIR "ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-shared-8.1")
+set(FFMPEG_URL "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-19-13-21/${FFMPEG_VERSION_DIR}.zip")
+set(FFMPEG_SHA256 "39079964544096420d8584e7fe4e2f793b41b161adf771b3de2b38ae926c18bb")
+set(FFMPEG_DL_DIR "${CMAKE_BINARY_DIR}/_deps/ffmpeg")
+set(FFMPEG_ZIP "${FFMPEG_DL_DIR}/ffmpeg-lgpl-shared.zip")
+set(FFMPEG_ROOT "${FFMPEG_DL_DIR}/${FFMPEG_VERSION_DIR}")
+set(FFMPEG_DLLS avcodec-62.dll avformat-62.dll avutil-60.dll swresample-6.dll)
+
+if(NOT EXISTS "${FFMPEG_ROOT}/include/libavformat/avformat.h")
+    file(MAKE_DIRECTORY "${FFMPEG_DL_DIR}")
+    message(STATUS "下载 FFmpeg (LGPL shared): ${FFMPEG_URL}")
+    file(DOWNLOAD "${FFMPEG_URL}" "${FFMPEG_ZIP}"
+        EXPECTED_HASH "SHA256=${FFMPEG_SHA256}"
+        STATUS _ffmpeg_status
+        SHOW_PROGRESS)
+    list(GET _ffmpeg_status 0 _ffmpeg_code)
+    list(GET _ffmpeg_status 1 _ffmpeg_msg)
+    if(NOT _ffmpeg_code EQUAL 0)
+        message(FATAL_ERROR
+            "FFmpeg 下载/校验失败（${_ffmpeg_msg}）。\n"
+            "请手动下载 ${FFMPEG_URL} 核对哈希后更新 CMakeLists.txt 中的 "
+            "FFMPEG_SHA256，或把解压后的 ${FFMPEG_VERSION_DIR} 放到 "
+            "${FFMPEG_DL_DIR}/ 后重新配置。")
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xf "${FFMPEG_ZIP}"
+        WORKING_DIRECTORY "${FFMPEG_DL_DIR}"
+        RESULT_VARIABLE _ffmpeg_extract)
+    if(NOT _ffmpeg_extract EQUAL 0
+       OR NOT EXISTS "${FFMPEG_ROOT}/include/libavformat/avformat.h")
+        message(FATAL_ERROR
+            "FFmpeg 解压后未找到 include/libavformat/avformat.h，包结构可能已变化，"
+            "请检查 ${FFMPEG_ZIP} 内容并调整 CMakeLists.txt。")
+    endif()
+endif()
+
+foreach(_pair "avformat:avformat-62" "avcodec:avcodec-62"
+              "avutil:avutil-60" "swresample:swresample-6")
+    string(REPLACE ":" ";" _parts "${_pair}")
+    list(GET _parts 0 _ff)
+    list(GET _parts 1 _dll)
+    add_library(ffmpeg_${_ff} SHARED IMPORTED)
+    set_target_properties(ffmpeg_${_ff} PROPERTIES
+        IMPORTED_LOCATION "${FFMPEG_ROOT}/bin/${_dll}.dll"
+        IMPORTED_IMPLIB "${FFMPEG_ROOT}/lib/${_ff}.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_ROOT}/include")
+endforeach()
+
+# delay-load 选项（exe 目标用）：DLL 名与 FfmpegDecoder.cpp 中一致
+set(FFMPEG_DELAYLOAD_OPTIONS "")
+foreach(_dll ${FFMPEG_DLLS})
+    list(APPEND FFMPEG_DELAYLOAD_OPTIONS "/DELAYLOAD:${_dll}")
+endforeach()
+
 # ---------------------------------------------------------------------------
 # 播放引擎（静态库，app 与 tests 共用）
 # ---------------------------------------------------------------------------
 add_library(player_engine STATIC
     src/audio/PlayerEngine.cpp
     src/audio/PlayerEngine.h
+    src/audio/FfmpegDecoder.cpp
+    src/audio/FfmpegDecoder.h
+    src/audio/FormatRoute.h
     src/playlist/PlaylistModel.cpp
     src/playlist/PlaylistModel.h
     src/playlist/Track.h
@@ -117,7 +183,8 @@ add_library(player_engine STATIC
     src/lyrics/LyricsModel.h
     src/visual/VisualMath.h)
 target_include_directories(player_engine PUBLIC src)
-target_link_libraries(player_engine PUBLIC Qt6::Core bass)
+target_link_libraries(player_engine PUBLIC Qt6::Core bass
+    ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample)
 
 # ---------------------------------------------------------------------------
 # 主程序
@@ -138,12 +205,21 @@ set_target_properties(jt-player-qt PROPERTIES
     WIN32_EXECUTABLE TRUE
     OUTPUT_NAME "JT Player")
 
+target_link_options(jt-player-qt PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS})
+target_link_libraries(jt-player-qt PRIVATE delayimp)
+
 add_custom_command(TARGET jt-player-qt POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASS_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bassflac.dll"
     COMMENT "拷贝 bass.dll / bassflac.dll 到输出目录")
+foreach(_dll ${FFMPEG_DLLS})
+    add_custom_command(TARGET jt-player-qt POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FFMPEG_ROOT}/bin/${_dll}"
+                "$<TARGET_FILE_DIR:jt-player-qt>/${_dll}")
+endforeach()
 
 # ---------------------------------------------------------------------------
 # 测试
@@ -151,11 +227,19 @@ add_custom_command(TARGET jt-player-qt POST_BUILD
 enable_testing()
 qt_add_executable(test_player_engine tests/test_player_engine.cpp)
 target_link_libraries(test_player_engine PRIVATE player_engine Qt6::Test)
+target_link_options(test_player_engine PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS})
+target_link_libraries(test_player_engine PRIVATE delayimp)
 add_custom_command(TARGET test_player_engine POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll")
+foreach(_dll ${FFMPEG_DLLS})
+    add_custom_command(TARGET test_player_engine POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FFMPEG_ROOT}/bin/${_dll}"
+                "$<TARGET_FILE_DIR:test_player_engine>/${_dll}")
+endforeach()
 add_test(NAME test_player_engine COMMAND test_player_engine -o -,txt)
 set_tests_properties(test_player_engine PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

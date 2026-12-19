@@ -17,6 +17,7 @@ class AppController : public QObject
     Q_PROPERTY(RepeatMode repeatMode READ repeatMode WRITE setRepeatMode NOTIFY repeatModeChanged)
     Q_PROPERTY(QString currentTitle READ currentTitle NOTIFY currentChanged)
     Q_PROPERTY(QString currentArtist READ currentArtist NOTIFY currentChanged)
+    Q_PROPERTY(QString currentAlbum READ currentAlbum NOTIFY currentChanged)
 
 public:
     enum class RepeatMode { ListLoop, RepeatOne, Shuffle };
@@ -31,6 +32,7 @@ public:
     RepeatMode repeatMode() const { return m_repeat; }
     QString currentTitle() const;
     QString currentArtist() const;
+    QString currentAlbum() const;
 
     // 状态文件路径（默认 AppDataLocation/state.json，测试可改）
     void setStatePath(const QString &path) { m_statePath = path; }
@@ -64,5 +66,6 @@ private:
     RepeatMode m_repeat = RepeatMode::ListLoop;
     QString m_statePath;
     QTimer m_saveTimer;
+    QTimer m_saveDebounce;
     bool m_restoring = false;
 };

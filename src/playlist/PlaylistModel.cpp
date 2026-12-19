@@ -12,13 +12,77 @@
 
 #include <algorithm>
 
+#include "audio/FfmpegDecoder.h"
 #include "audio/PlayerEngine.h"
+
+#include <QMetaObject>
 
 PlaylistModel::PlaylistModel(QObject *parent)
     : QAbstractListModel(parent)
 {
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     m_storagePath = dir + QStringLiteral("/playlist.json");
+}
+
+PlaylistModel::~PlaylistModel()
+{
+    m_tagStop.store(true);
+    ++m_tagGeneration;
+    if (m_tagThread.joinable())
+        m_tagThread.join();
+}
+
+// 后台逐首读 FFmpeg 标签（不取封面省内存），结果按路径回填。
+// 串行单线程：加一整个文件夹也不抢 CPU；新一批扫描会取代旧批次。
+void PlaylistModel::queueTagScan(const QStringList &paths)
+{
+    if (paths.isEmpty() || !ffmpeg::available())
+        return;
+    const unsigned gen = ++m_tagGeneration;
+    if (m_tagThread.joinable())
+        m_tagThread.join(); // 上一批靠 generation 检查快速退出
+    m_tagThread = std::thread([this, paths, gen] {
+        for (const QString &path : paths) {
+            if (m_tagStop.load() || gen != m_tagGeneration.load())
+                return;
+            TrackTags tags;
+            if (!ffmpeg::readTags(path, tags, false))
+                continue;
+            if (tags.title.isEmpty() && tags.artist.isEmpty()
+                && tags.album.isEmpty() && tags.duration <= 0)
+                continue;
+            QMetaObject::invokeMethod(this, [this, path, tags] {
+                updateTrackTags(path, tags.title, tags.artist, tags.album,
+                                tags.duration);
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void PlaylistModel::updateTrackTags(const QString &path, const QString &title,
+                                    const QString &artist, const QString &album,
+                                    double duration)
+{
+    for (int i = 0; i < m_tracks.size(); ++i) {
+        Track &t = m_tracks[i];
+        if (t.path.compare(path, Qt::CaseInsensitive) != 0)
+            continue;
+        bool changed = false;
+        if (!title.isEmpty() && t.title != title) { t.title = title; changed = true; }
+        if (!artist.isEmpty() && t.artist != artist) { t.artist = artist; changed = true; }
+        if (!album.isEmpty() && t.album != album) { t.album = album; changed = true; }
+        if (duration > 0 && qAbs(t.duration - duration) > 0.5) {
+            t.duration = duration; changed = true;
+        }
+        if (!changed)
+            return;
+        const int row = int(m_visible.indexOf(i));
+        if (row >= 0)
+            emit dataChanged(index(row), index(row),
+                             {TitleRole, ArtistRole, DurationRole});
+        emit tracksChanged(); // 持久化标签，下次启动列表直接有歌手/时长
+        return;
+    }
 }
 
 int PlaylistModel::rowCount(const QModelIndex &parent) const
@@ -149,12 +213,16 @@ int PlaylistModel::addPaths(const QStringList &paths)
     if (fresh.isEmpty())
         return 0;
 
+    QStringList freshPaths;
+    for (const Track &t : fresh)
+        freshPaths.append(t.path);
     m_tracks.append(fresh);
     beginResetModel();
     rebuildVisible();
     endResetModel();
     emit countChanged();
     emit tracksChanged();
+    queueTagScan(freshPaths);
     return int(fresh.size());
 }
 
@@ -285,6 +353,7 @@ bool PlaylistModel::save() const
         o[QStringLiteral("path")] = t.path;
         o[QStringLiteral("title")] = t.title;
         o[QStringLiteral("artist")] = t.artist;
+        o[QStringLiteral("album")] = t.album;
         o[QStringLiteral("duration")] = t.duration;
         arr.append(o);
     }
@@ -323,6 +392,7 @@ bool PlaylistModel::load()
         if (t.title.isEmpty())
             t.title = QFileInfo(t.path).completeBaseName();
         t.artist = o.value(QStringLiteral("artist")).toString();
+        t.album = o.value(QStringLiteral("album")).toString();
         t.duration = o.value(QStringLiteral("duration")).toDouble();
         tracks.append(t);
     }
@@ -337,5 +407,10 @@ bool PlaylistModel::load()
     emit countChanged();
     emit currentIndexChanged();
     emit tracksChanged();
+    QStringList needTags;
+    for (const Track &t : m_tracks)
+        if (t.artist.isEmpty() && t.duration <= 0)
+            needTags.append(t.path);
+    queueTagScan(needTags);
     return true;
 }

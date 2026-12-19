@@ -1,6 +1,7 @@
 #pragma once
 // Widgets 主窗口：布局对齐 JS 版截图（顶栏/左列表/中央歌词大屏/右属性仪表/
 // 双 VU 条+波形/底栏播放键居中）。仪表 20fps 局部刷新，仅播放且可见时跑。
+#include <QByteArray>
 #include <QMainWindow>
 #include <QPixmap>
 #include <QTimer>
@@ -40,7 +41,7 @@ private:
     void connectSignals();
     void refreshTrackInfo();   // 切歌/状态变化：标题、属性表、封面
     void refreshTransport();   // 播放键、状态、循环模式文字
-    void loadCover(const QString &path);
+    void loadCover(const QString &path, const QByteArray &data);
     void updateMeterTimer();   // 仅播放+可见才跑 20fps
     void onMeterTick();
 
@@ -75,6 +76,6 @@ private:
     QPushButton *m_playBtn = nullptr;
     QPushButton *m_repeatBtn = nullptr;
     QSlider *m_volume = nullptr;
-    QString m_coverPathLoaded;
+    QString m_coverKeyLoaded;
     QPixmap m_coverPixmap; // 缩放后封面（<=640），背景/缩略图共用
 };

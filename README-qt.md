@@ -4,6 +4,24 @@
 （PLAN.md）分阶段重写：BASS 主引擎，BASS_FX 做 EQ，FFmpeg 补格式。
 只做 Windows x64。
 
+## 阶段3：FFmpeg 补格式 + 标签封面
+
+- 格式路由（`src/audio/FormatRoute.h`）：MP3/WAV/OGG/FLAC/AIFF 走 BASS
+  原生优先；M4A/AAC/Opus/WebM/MP4 音轨/WMA/APE/DSD（dsf/dff）走 FFmpeg
+  解码成 float PCM 喂 BASS push stream，VU/频谱/后续 EQ 同一条链；
+  BASS 打开失败自动回退 FFmpeg。seek 重建 push stream 从目标点解码，
+  缓冲约 2 秒节流，结束回调触发自动下一首/单曲循环
+- 标签（`src/audio/FfmpegDecoder`）：标题/歌手/专辑/内嵌封面/时长/采样率/
+  码率/位深/编码名；列表加文件后后台串行扫描回填并持久化，右栏属性表与
+  左栏封面卡、中央歌词背景用真实标签+内嵌封面（无标签文件名兜底，
+  封面同目录图片兜底）；波形扫描对 FFmpeg 格式走 FFmpeg 解码回退
+- FFmpeg 动态链接 LGPL shared（BtbN 固定 autobuild n8.1.4，CMake 构建时
+  下载校验 SHA256，DLL 不入仓），只用 avformat/avcodec/avutil/swresample
+  四个 DLL 且 `/DELAYLOAD`：不播 FFmpeg 格式、不读标签时不加载；
+  DLL 缺失时代码跳过 FFmpeg 路径不崩溃（BASS 格式照常）
+- 打包分发需带上四个 FFmpeg DLL 并附 LGPL LICENSE（包内 LICENSE.txt）；
+  产物 zip 体积会明显变大（avcodec DLL 本身约 93MB，压缩后约 35MB 量级）
+
 ## 界面层换 Qt Widgets 自绘（对标 AIMP 低占用）
 
 QML/Quick 版实测内存约 100MB、CPU 约 5%，与 AIMP（Delphi + BASS，
@@ -75,14 +93,14 @@ build\Release\test_player_engine.exe
 build\Release\JT Player.exe
 ```
 
-`bass.dll` 会自动拷贝到 exe 同目录；分发时用 `windeployqt` 收集 Qt 依赖，
-并带上 `bass.dll`。
+`bass.dll`/`bassflac.dll` 与四个 FFmpeg DLL 会自动拷贝到 exe 同目录；
+分发时用 `windeployqt` 收集 Qt 依赖，并带上这些 DLL。
 
 ## 授权
 
 - BASS：个人非商业免费；商用需向 Un4seen Developments 购买授权
 - Qt：LGPLv3，动态链接
-- 后续 FFmpeg 选 LGPL 共享构建、动态链接
+- FFmpeg：LGPLv3 共享构建（BtbN lgpl 包）、动态链接，分发附 LICENSE
 
 ## 后续阶段
 

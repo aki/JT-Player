@@ -5,6 +5,8 @@
 #include <QTemporaryDir>
 
 #include "app/AppController.h"
+#include "audio/FfmpegDecoder.h"
+#include "audio/FormatRoute.h"
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "playlist/PlaylistModel.h"
@@ -26,9 +28,92 @@ private slots:
         QVERIFY(PlayerEngine::isSupportedFile("a.ogg"));
         QVERIFY(PlayerEngine::isSupportedFile("a.wav"));
         QVERIFY(PlayerEngine::isSupportedFile("a.m4a"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.aac"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.opus"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.webm"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.mp4"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.wma"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.ape"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.dsf"));
+        QVERIFY(PlayerEngine::isSupportedFile("a.dff"));
         QVERIFY(!PlayerEngine::isSupportedFile("cover.jpg"));
         QVERIFY(!PlayerEngine::isSupportedFile("notes.txt"));
         QVERIFY(!PlayerEngine::isSupportedFile("noext"));
+    }
+
+    void formatRouting()
+    {
+        using formatroute::Route;
+        // BASS 原生优先
+        QVERIFY(formatroute::routeForPath("a.mp3") == Route::BassFirst);
+        QVERIFY(formatroute::routeForPath("a.FLAC") == Route::BassFirst);
+        QVERIFY(formatroute::routeForPath("a.ogg") == Route::BassFirst);
+        QVERIFY(formatroute::routeForPath("a.wav") == Route::BassFirst);
+        // FFmpeg 专属
+        QVERIFY(formatroute::routeForPath("a.m4a") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.aac") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.opus") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.webm") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.mp4") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.wma") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.ape") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.dsf") == Route::FfmpegOnly);
+        QVERIFY(formatroute::routeForPath("a.txt") == Route::Unsupported);
+        QVERIFY(formatroute::routeForPath("noext") == Route::Unsupported);
+        // 无损判断
+        QVERIFY(formatroute::isLosslessCodec("flac"));
+        QVERIFY(formatroute::isLosslessCodec("alac"));
+        QVERIFY(formatroute::isLosslessCodec("ape"));
+        QVERIFY(formatroute::isLosslessCodec("dsd_lsbf_planar"));
+        QVERIFY(formatroute::isLosslessCodec("pcm_s24le"));
+        QVERIFY(!formatroute::isLosslessCodec("aac"));
+        QVERIFY(!formatroute::isLosslessCodec("opus"));
+        QVERIFY(!formatroute::isLosslessCodec("mp3float"));
+        QVERIFY(formatroute::isLosslessExtension("dsf"));
+        QVERIFY(!formatroute::isLosslessExtension("m4a")); // 容器不定，靠 codec
+    }
+
+    void tagPicking()
+    {
+        QMap<QString, QString> tags;
+        tags["title"] = "  渡口  ";
+        tags["album_artist"] = "蔡琴";
+        tags["album"] = "机遇";
+        QCOMPARE(formatroute::pickTitle(tags), QStringLiteral("渡口")); // trim
+        QCOMPARE(formatroute::pickArtist(tags), QStringLiteral("蔡琴")); // album_artist 兜底
+        QCOMPARE(formatroute::pickAlbum(tags), QStringLiteral("机遇"));
+        tags["artist"] = "蔡琴本人";
+        QCOMPARE(formatroute::pickArtist(tags), QStringLiteral("蔡琴本人")); // artist 优先
+        QVERIFY(formatroute::pickTitle({}).isEmpty());
+        QVERIFY(formatroute::pickArtist({{"artist", "   "}}).isEmpty()); // 纯空白算空
+    }
+
+    void playlistTagUpdate()
+    {
+        PlaylistModel list;
+        list.addPaths({"D:/m/song.m4a"});
+        list.updateTrackTags("D:/m/song.m4a", "渡口", "蔡琴", "机遇", 227.0);
+        QCOMPARE(list.trackAt(0).title, QStringLiteral("渡口"));
+        QCOMPARE(list.trackAt(0).artist, QStringLiteral("蔡琴"));
+        QCOMPARE(list.trackAt(0).album, QStringLiteral("机遇"));
+        QCOMPARE(list.trackAt(0).duration, 227.0);
+        // 空标签不覆盖已有值；未知路径无操作
+        list.updateTrackTags("D:/m/song.m4a", "", "", "", 0);
+        QCOMPARE(list.trackAt(0).title, QStringLiteral("渡口"));
+        list.updateTrackTags("D:/m/none.mp3", "x", "y", "z", 1);
+        QCOMPARE(list.totalCount(), 1);
+    }
+
+    void ffmpegMissingFileIsSafe()
+    {
+        // DLL 在 CI 产物旁存在、本地可能缺失；两种情况都不能崩溃
+        TrackTags tags;
+        QVERIFY(!ffmpeg::readTags("D:/no/such/file.m4a", tags, true));
+        QVERIFY(ffmpeg::scanPeaks("D:/no/such/file.m4a", 16).isEmpty());
+        FfmpegDecoder decoder;
+        QString error;
+        QVERIFY(!decoder.open("D:/no/such/file.m4a", error));
+        QVERIFY(!error.isEmpty());
     }
 
     void initialState()

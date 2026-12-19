@@ -205,7 +205,7 @@ void MainWindow::buildUi()
     connect(addBtn, &QPushButton::clicked, this, [this] {
         const QStringList files = QFileDialog::getOpenFileNames(
             this, QStringLiteral("添加音频文件"), QString(),
-            QStringLiteral("音频 (*.mp3 *.flac *.ogg *.wav *.m4a *.aac *.opus);;所有文件 (*)"));
+            QStringLiteral("音频 (*.mp3 *.flac *.ogg *.wav *.m4a *.aac *.opus *.webm *.mp4 *.wma *.ape *.dsf *.dff);;所有文件 (*)"));
         QList<QUrl> urls;
         for (const QString &f : files)
             urls.append(QUrl::fromLocalFile(f));
@@ -406,18 +406,22 @@ void MainWindow::connectSignals()
     m_waveform->scan(player->currentPath());
 }
 
-void MainWindow::loadCover(const QString &path)
+void MainWindow::loadCover(const QString &path, const QByteArray &data)
 {
-    if (path == m_coverPathLoaded)
+    // 内嵌封面优先于同目录图片；key 含数据大小防同路径切歌不刷新
+    const QString key = path + QLatin1Char('|') + QString::number(data.size());
+    if (key == m_coverKeyLoaded)
         return;
-    m_coverPathLoaded = path;
+    m_coverKeyLoaded = key;
     m_coverPixmap = QPixmap();
-    if (!path.isEmpty()) {
-        QPixmap pm(path);
-        if (!pm.isNull())
-            m_coverPixmap = pm.scaled(640, 640, Qt::KeepAspectRatio,
-                                      Qt::SmoothTransformation);
-    }
+    QPixmap pm;
+    if (!data.isEmpty())
+        pm.loadFromData(data);
+    if (pm.isNull() && !path.isEmpty())
+        pm.load(path);
+    if (!pm.isNull())
+        m_coverPixmap = pm.scaled(640, 640, Qt::KeepAspectRatio,
+                                  Qt::SmoothTransformation);
     auto thumb = [this](int side) {
         if (m_coverPixmap.isNull())
             return QPixmap();
@@ -440,7 +444,7 @@ void MainWindow::refreshTrackInfo()
     PlayerEngine *p = m_app->player();
     const QString title = m_app->currentTitle();
     const QString artist = m_app->currentArtist();
-    const QString album = m_app->lyrics()->album();
+    const QString album = m_app->currentAlbum();
     m_titleLabel->setText(title.isEmpty() ? QStringLiteral("—") : title);
     m_artistLabel->setText(artist);
     m_nowPlaying->setText(title.isEmpty() ? QString()
@@ -469,7 +473,10 @@ void MainWindow::refreshTrackInfo()
         .arg(row(QStringLiteral("曲目名称"), title),
              row(QStringLiteral("主唱歌手"), artist),
              row(QStringLiteral("所属专辑"), album),
-             row(QStringLiteral("音频编码"), p->formatName()),
+             row(QStringLiteral("音频编码"),
+                 p->codecName().isEmpty() ? p->formatName()
+                     : QStringLiteral("%1 (%2)").arg(p->formatName(),
+                                                     p->codecName())),
              row(QStringLiteral("采样频率"),
                  p->sampleRate() ? QStringLiteral("%1 Hz").arg(p->sampleRate()) : QString()),
              row(QStringLiteral("码率 / 位深"),
@@ -484,7 +491,7 @@ void MainWindow::refreshTrackInfo()
         : QString());
     m_durLabel->setText(theme::fmtTime(p->duration()));
     m_lyrics->setPlaceholder(title, artist);
-    loadCover(p->coverPath());
+    loadCover(p->coverPath(), p->coverData());
     refreshTransport();
 }
 

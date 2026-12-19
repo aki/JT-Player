@@ -1,13 +1,20 @@
 #pragma once
 
+#include <QByteArray>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
+#include <atomic>
+#include <memory>
+
+#include "audio/FfmpegDecoder.h"
 
 // 播放引擎：BASS 初始化 + bassflac 插件、打开/播放/暂停/停止、进度/音量、
-// 电平与 FFT 数据（阶段2 VU/频谱用）。格式路由（FFmpeg）与 EQ（BASS_FX）后续阶段接入。
+// 电平与 FFT 数据。阶段3格式路由：BASS 原生优先，M4A/AAC/Opus/WebM/MP4/
+// WMA/APE/DSD 等走 FFmpeg 解码喂 BASS push stream（VU/频谱/EQ 同一条链）；
+// BASS 打开失败自动回退 FFmpeg。标签/内嵌封面由 FFmpeg 读取。
 class PlayerEngine : public QObject
 {
     Q_OBJECT
@@ -20,7 +27,6 @@ class PlayerEngine : public QObject
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
     Q_PROPERTY(bool flacPluginLoaded READ flacPluginLoaded NOTIFY fileChanged)
-    // 遥测读数（阶段2中央舱体）：采样率/声道/码率/格式/无损/封面路径
     Q_PROPERTY(int sampleRate READ sampleRate NOTIFY fileChanged)
     Q_PROPERTY(int channels READ channels NOTIFY fileChanged)
     Q_PROPERTY(int bitrateKbps READ bitrateKbps NOTIFY fileChanged)
@@ -29,6 +35,11 @@ class PlayerEngine : public QObject
     Q_PROPERTY(QString coverPath READ coverPath NOTIFY fileChanged)
     Q_PROPERTY(QUrl coverUrl READ coverUrl NOTIFY fileChanged)
     Q_PROPERTY(int bitDepth READ bitDepth NOTIFY fileChanged)
+    Q_PROPERTY(QString title READ title NOTIFY fileChanged)
+    Q_PROPERTY(QString artist READ artist NOTIFY fileChanged)
+    Q_PROPERTY(QString album READ album NOTIFY fileChanged)
+    Q_PROPERTY(QString codecName READ codecName NOTIFY fileChanged)
+    Q_PROPERTY(bool usingFfmpeg READ usingFfmpeg NOTIFY fileChanged)
 
 public:
     enum class State { Stopped, Playing, Paused, Error };
@@ -41,9 +52,9 @@ public:
     bool playing() const { return m_state == State::Playing; }
     QString fileName() const { return m_fileName; }
     QString currentPath() const { return m_currentPath; }
-    double position() const { return m_position; }   // 秒
-    double duration() const { return m_duration; }   // 秒
-    double volume() const { return m_volume; }       // 0.0 - 1.0
+    double position() const { return m_position; }
+    double duration() const { return m_duration; }
+    double volume() const { return m_volume; }
     QString errorString() const { return m_error; }
     bool flacPluginLoaded() const { return m_flacPlugin != 0; }
     bool bassReady() const { return m_bassReady; }
@@ -58,14 +69,18 @@ public:
         return m_coverPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_coverPath);
     }
     int bitDepth() const { return m_bitDepth; }
+    QString title() const { return m_tags.title; }
+    QString artist() const { return m_tags.artist; }
+    QString album() const { return m_tags.album; }
+    QString codecName() const { return m_tags.codecName; }
+    const QByteArray &coverData() const { return m_tags.coverData; }
+    bool usingFfmpeg() const { return m_usingFfmpeg; }
 
-    // 支持的扩展名判断（不依赖音频设备，供列表扫描与 UI 过滤用）
     static bool isSupportedFile(const QString &path);
     static QStringList supportedExtensions();
 
 public slots:
     bool openFile(const QUrl &url);
-    // 打开本地路径；autoplay=false 时只加载不播放（断点续播恢复用）
     bool openPath(const QString &path, bool autoplay = true);
     void play();
     void pause();
@@ -74,13 +89,9 @@ public slots:
     void seek(double seconds);
     void setVolume(double volume);
 
-    // 阶段2可视化数据接口：左右电平 [L,R]（0.0-1.0），无声道时 [0,0]
     QVariantList getLevels() const;
-    // FFT 幅度数组（1024 点 FFT 的前 512 个 bin，0.0-1.0 左右），无声道时全 0
     QVariantList getFft() const;
-    // 32 段对数频谱（0..1），阶段2 SpectrumItem 用
     QVariantList getSpectrum(int bands = 32) const;
-    // 实时进度（秒，不等 250ms 定时器），波形播放头刷新用
     double positionNow() const;
 
 signals:
@@ -96,11 +107,15 @@ private:
     void setError(const QString &msg);
     void releaseStream();
     void updatePosition();
+    bool openBass(const QString &path);
+    bool openFfmpeg(const QString &path, QString &error);
+    bool startFfmpegStream(double startPos);
+    void applyTagsAndTelemetry(const QString &path);
     static void __stdcall endSyncProc(unsigned long handle, unsigned long channel,
                                       unsigned long data, void *user);
 
-    unsigned long m_stream = 0;     // HSTREAM
-    unsigned long m_flacPlugin = 0; // HPLUGIN
+    unsigned long m_stream = 0;
+    unsigned long m_flacPlugin = 0;
     bool m_bassReady = false;
     State m_state = State::Stopped;
     QString m_fileName;
@@ -116,5 +131,11 @@ private:
     bool m_lossless = false;
     QString m_coverPath;
     int m_bitDepth = 0;
+    TrackTags m_tags;
+    std::unique_ptr<FfmpegDecoder> m_decoder;
+    bool m_usingFfmpeg = false;
+    bool m_ffNeedsRestart = false;
+    double m_ffBasePos = 0.0;
+    std::atomic<unsigned> m_ffGeneration{0};
     QTimer m_timer;
 };

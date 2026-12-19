@@ -16,7 +16,12 @@ AppController::AppController(QObject *parent)
 
     connect(&m_player, &PlayerEngine::playbackFinished,
             this, &AppController::onPlaybackFinished);
-    connect(&m_playlist, &PlaylistModel::tracksChanged, this, [this] { saveState(); });
+    // 标签后台回填会逐首触发 tracksChanged，防抖 2 秒再落盘，避免频繁写 JSON
+    m_saveDebounce.setSingleShot(true);
+    m_saveDebounce.setInterval(2000);
+    connect(&m_saveDebounce, &QTimer::timeout, this, [this] { saveState(); });
+    connect(&m_playlist, &PlaylistModel::tracksChanged, this,
+            [this] { m_saveDebounce.start(); });
     connect(&m_playlist, &PlaylistModel::currentIndexChanged, this, [this] {
         emit currentChanged();
         saveState();
@@ -24,6 +29,10 @@ AppController::AppController(QObject *parent)
     connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
     // 歌词跟随曲目：切歌加载同名 .lrc，进度（250ms 定时器/seek）驱动滚动高亮
     connect(&m_player, &PlayerEngine::fileChanged, this, [this] {
+        // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长）
+        m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
+                                   m_player.artist(), m_player.album(),
+                                   m_player.duration());
         m_lyrics.loadForTrack(m_player.currentPath());
         m_lyrics.setPosition(m_player.position());
         emit currentChanged();
@@ -48,17 +57,28 @@ AppController::~AppController()
 
 QString AppController::currentTitle() const
 {
+    // 优先 FFmpeg 标签标题，其次列表标题（可能已回填），最后文件名
+    if (!m_player.title().isEmpty())
+        return m_player.title();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    // 列表标题为空时退回引擎文件名；歌词标签 ti 不覆盖（文件名更可控）
     return t.title.isEmpty() && !m_player.fileName().isEmpty()
-        ? m_player.fileName() : t.title;
+        ? QFileInfo(m_player.fileName()).completeBaseName() : t.title;
 }
 
 QString AppController::currentArtist() const
 {
+    if (!m_player.artist().isEmpty())
+        return m_player.artist();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    // 标签歌手阶段3由 FFmpeg 填充；先用歌词 ar 标签兜底
     return t.artist.isEmpty() ? m_lyrics.artist() : t.artist;
+}
+
+QString AppController::currentAlbum() const
+{
+    if (!m_player.album().isEmpty())
+        return m_player.album();
+    const Track t = m_playlist.trackAt(m_playlist.currentIndex());
+    return t.album.isEmpty() ? m_lyrics.album() : t.album;
 }
 
 void AppController::setRepeatMode(RepeatMode mode)
