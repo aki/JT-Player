@@ -56,8 +56,8 @@ void LevelMeterItem::paint(QPainter *p)
 {
     const QRectF r = boundingRect();
     insetPanel(p, r);
-    const double labelW = 16.0;
-    const double scaleH = 12.0;
+    const double labelW = 20.0;
+    const double scaleH = 16.0;
     const QRectF area = r.adjusted(8, 6, -8, -6 - scaleH);
     const double barH = (area.height() - 6) / 2.0;
     const double x0 = area.left() + labelW;
@@ -65,7 +65,7 @@ void LevelMeterItem::paint(QPainter *p)
     const double levels[2] = {m_l, m_r};
     const visual::PeakHold *peaks[2] = {&m_peakL, &m_peakR};
     const char *names[2] = {"L", "R"};
-    QFont font(QStringLiteral("Consolas"), 8);
+    QFont font(QStringLiteral("Consolas"), 10);
     p->setFont(font);
     for (int i = 0; i < 2; ++i) {
         const double y = area.top() + i * (barH + 6);
@@ -145,7 +145,7 @@ void AnalogVuItem::paint(QPainter *p)
                static_cast<int>((startDeg - sweepDeg * zeroNorm) * 16),
                static_cast<int>(-sweepDeg * (1.0 - zeroNorm) * 16));
     // 刻度 + 数字
-    QFont font(QStringLiteral("Consolas"), 8);
+    QFont font(QStringLiteral("Consolas"), 10);
     p->setFont(font);
     const int ticks[] = {-40, -30, -20, -10, -6, -3, 0, 3};
     for (int db : ticks) {
@@ -164,7 +164,7 @@ void AnalogVuItem::paint(QPainter *p)
     p->setBrush(kGold);
     p->drawEllipse(center, 5, 5);
     p->setPen(kMuted);
-    QFont label(QStringLiteral("Consolas"), 9, QFont::Bold);
+    QFont label(QStringLiteral("Consolas"), 11, QFont::Bold);
     p->setFont(label);
     p->drawText(QRectF(r.left(), center.y() - radius * 0.45, r.width(), 16),
                 Qt::AlignHCenter, QStringLiteral("VU"));

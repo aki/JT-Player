@@ -17,7 +17,7 @@ QtObject {
     readonly property string uiFont: "Microsoft YaHei UI"
     readonly property string monoFont: "Consolas"
 
-    readonly property int sideWidth: 320
-    readonly property int bottomHeight: 68
-    readonly property int statusHeight: 28
+    readonly property int sideWidth: 320 // 左右栏基准宽，Main.qml 按窗口宽在 300-340 间缩放
+    readonly property int bottomHeight: 84
+    readonly property int statusHeight: 34
 }

@@ -11,8 +11,8 @@ ApplicationWindow {
     id: window
     width: 1280
     height: 800
-    minimumWidth: 960
-    minimumHeight: 600
+    minimumWidth: 1024
+    minimumHeight: 640
     visible: true
     title: "JT Player"
     color: Theme.bg
@@ -20,12 +20,13 @@ ApplicationWindow {
     property var selectedRows: []
     property int anchorRow: -1
     property double discAngle: 0
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
 
     // 机架按钮：凹槽底 + 细边框 + 按下高亮
     component RackButton: Button {
         id: rb
         font.family: Theme.uiFont
-        font.pixelSize: 12
+        font.pixelSize: 13
         contentItem: Text {
             text: rb.text
             color: rb.enabled ? (rb.down ? Theme.signal : Theme.ink) : Theme.muted
@@ -37,14 +38,14 @@ ApplicationWindow {
             color: rb.down ? Theme.bg : Theme.panel2
             border.color: rb.down ? Theme.signal : Theme.line
             border.width: 1
-            implicitHeight: 30
-            implicitWidth: 76
+            implicitHeight: 40
+            implicitWidth: 96
         }
     }
     component PanelLabel: Text {
         color: Theme.muted
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: 11
         font.letterSpacing: 2
     }
     component Telemetry: ColumnLayout {
@@ -55,14 +56,14 @@ ApplicationWindow {
             text: label
             color: Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: 10
             font.letterSpacing: 2
         }
         Text {
             text: value
             color: Theme.signal
             font.family: Theme.monoFont
-            font.pixelSize: 14
+            font.pixelSize: 16
         }
     }
 
@@ -168,7 +169,7 @@ ApplicationWindow {
                     text: "JT PLAYER"
                     color: Theme.gold
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: 13
                     font.letterSpacing: 3
                     font.bold: true
                 }
@@ -177,7 +178,7 @@ ApplicationWindow {
                           : (player.playing ? "播放中" : "就绪")
                     color: player.errorString !== "" ? Theme.accent : Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     elide: Text.ElideRight
                     Layout.fillWidth: true
                 }
@@ -185,7 +186,7 @@ ApplicationWindow {
                     text: playlist.totalCount + " 首"
                     color: Theme.muted
                     font.family: Theme.monoFont
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                 }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
@@ -199,13 +200,15 @@ ApplicationWindow {
 
             // 左：播放列表
             Rectangle {
-                Layout.preferredWidth: Theme.sideWidth
+                Layout.preferredWidth: window.clamp(window.width * 0.19, 300, 340)
+                Layout.minimumWidth: 300
+                Layout.maximumWidth: 340
                 Layout.fillHeight: true
                 color: Theme.panel
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 8
+                    anchors.margins: 16
+                    spacing: 10
 
                     RowLayout {
                         Rectangle {
@@ -217,10 +220,11 @@ ApplicationWindow {
                     TextField {
                         id: searchField
                         Layout.fillWidth: true
+                        Layout.preferredHeight: 38
                         placeholderText: "搜索…"
                         color: Theme.ink
                         font.family: Theme.uiFont
-                        font.pixelSize: 12
+                        font.pixelSize: 13
                         background: Rectangle {
                             color: Theme.panel2
                             border.color: Theme.line
@@ -244,7 +248,7 @@ ApplicationWindow {
                             required property string title
                             required property bool isCurrent
                             width: listView.width
-                            height: 36
+                            height: 42
                             color: window.isSelected(index) ? Theme.panel2
                                    : (isCurrent ? "#1E2129" : "transparent")
                             Rectangle {
@@ -261,14 +265,14 @@ ApplicationWindow {
                                     text: (rowItem.index + 1)
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 11
-                                    Layout.preferredWidth: 28
+                                    font.pixelSize: 12
+                                    Layout.preferredWidth: 30
                                 }
                                 Text {
                                     text: rowItem.title
                                     color: rowItem.isCurrent ? Theme.signal : Theme.ink
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 13
+                                    font.pixelSize: 14
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
@@ -283,7 +287,7 @@ ApplicationWindow {
                                         property real startY: 0
                                         onPressed: function(mouse) { startY = mouse.y }
                                         onReleased: function(mouse) {
-                                            var delta = Math.round((mouse.y - startY) / 36)
+                                            var delta = Math.round((mouse.y - startY) / 42)
                                             if (delta !== 0)
                                                 playlist.moveRow(rowItem.index,
                                                                  rowItem.index + delta)
@@ -305,14 +309,15 @@ ApplicationWindow {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 6
-                        RackButton { text: "添加文件"; onClicked: fileDialog.open() }
-                        RackButton { text: "添加文件夹"; onClicked: folderDialog.open() }
+                        RackButton { text: "添加文件"; Layout.fillWidth: true; Layout.preferredHeight: 36; onClicked: fileDialog.open() }
+                        RackButton { text: "添加文件夹"; Layout.fillWidth: true; Layout.preferredHeight: 36; onClicked: folderDialog.open() }
                         RackButton {
                             text: "删除选中"
+                            Layout.fillWidth: true; Layout.preferredHeight: 36
                             enabled: window.selectedRows.length > 0
                             onClicked: window.deleteSelected()
                         }
-                        RackButton { text: "清空"; onClicked: playlist.clear() }
+                        RackButton { text: "清空"; Layout.fillWidth: true; Layout.preferredHeight: 36; onClicked: playlist.clear() }
                     }
                 }
                 Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
@@ -320,29 +325,41 @@ ApplicationWindow {
 
             // 中：碟舱 + 曲名 + 遥测 + 波形 + VU 条
             Rectangle {
+                id: centerPanel
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.minimumWidth: 360
                 color: Theme.bg
+                // 响应式尺寸：碟舱约占中央区高 42-45%，波形/VU 随高缩放，避免最大化下半部空白
+                readonly property real discSize: window.clamp(
+                    Math.min(width * 0.55, height * 0.43), 190, 560)
+                readonly property real waveHeight: window.clamp(height * 0.135, 64, 140)
+                readonly property real vuHeight: window.clamp(height * 0.09, 48, 88)
+                readonly property real meterWidth: Math.min(width - 48, 1020)
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 20
-                    spacing: 14
+                    anchors.leftMargin: 24
+                    anchors.rightMargin: 24
+                    anchors.topMargin: 16
+                    anchors.bottomMargin: 16
+                    spacing: window.clamp(centerPanel.height * 0.022, 8, 24)
 
+                    Item { Layout.fillHeight: true; Layout.minimumHeight: 0 }
                     DiscBay {
                         Layout.alignment: Qt.AlignHCenter
-                        Layout.preferredWidth: 300
-                        Layout.preferredHeight: 300
+                        Layout.preferredWidth: centerPanel.discSize
+                        Layout.preferredHeight: centerPanel.discSize
                         coverPath: player.coverPath
                         angle: window.discAngle
                         spinning: player.playing
                     }
                     Text {
                         Layout.alignment: Qt.AlignHCenter
-                        Layout.maximumWidth: 560
+                        Layout.maximumWidth: Math.min(centerPanel.width - 48, 760)
                         text: app.currentTitle !== "" ? app.currentTitle : "未选择曲目"
                         color: Theme.ink
                         font.family: Theme.uiFont
-                        font.pixelSize: 20
+                        font.pixelSize: 23
                         font.weight: Font.DemiBold
                         elide: Text.ElideMiddle
                         horizontalAlignment: Text.AlignHCenter
@@ -378,7 +395,7 @@ ApplicationWindow {
                                 text: "LOSSLESS"
                                 color: Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: 10
                                 font.letterSpacing: 2
                             }
                             RowLayout {
@@ -391,7 +408,7 @@ ApplicationWindow {
                                     text: "HiFi"
                                     color: Theme.gold
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 14
+                                    font.pixelSize: 16
                                     font.bold: true
                                 }
                             }
@@ -399,8 +416,9 @@ ApplicationWindow {
                     }
                     Waveform {
                         id: wave
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 84
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: centerPanel.meterWidth
+                        Layout.preferredHeight: centerPanel.waveHeight
                         peaks: waveform.peaks
                         scanning: waveform.scanning
                         onSeekRequested: function(ratio) {
@@ -410,44 +428,54 @@ ApplicationWindow {
                     }
                     LevelMeter {
                         id: vuStrip
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 56
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: centerPanel.meterWidth
+                        Layout.preferredHeight: centerPanel.vuHeight
                     }
-                    Item { Layout.fillHeight: true }
+                    Item { Layout.fillHeight: true; Layout.minimumHeight: 0 }
                 }
             }
 
             // 右：模拟表盘 + 频谱 + 歌词占位
             Rectangle {
-                Layout.preferredWidth: Theme.sideWidth
+                id: rightPanel
+                Layout.preferredWidth: window.clamp(window.width * 0.17, 300, 340)
+                Layout.minimumWidth: 300
+                Layout.maximumWidth: 340
                 Layout.fillHeight: true
                 color: Theme.panel
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 10
+                    anchors.margins: 16
+                    spacing: 12
                     PanelLabel { text: "电平 METER" }
                     AnalogVu {
                         id: analogVu
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 170
+                        Layout.preferredHeight: window.clamp(rightPanel.height * 0.25, 160, 270)
                     }
                     PanelLabel { text: "频谱 SPECTRUM" }
                     Spectrum {
                         id: spectrum
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 120
+                        Layout.preferredHeight: window.clamp(rightPanel.height * 0.20, 110, 220)
                     }
                     PanelLabel { text: "歌词 LYRICS" }
-                    Item { Layout.fillHeight: true }
-                    Text {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "歌词功能阶段5接入"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: 12
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.minimumHeight: 90
+                        color: Theme.panel2
+                        border.color: Theme.line
+                        border.width: 1
+                        Text {
+                            anchors.centerIn: parent
+                            text: "歌词功能阶段5接入"
+                            color: Theme.muted
+                            font.family: Theme.uiFont
+                            font.pixelSize: 13
+                        }
                     }
-                    Item { Layout.fillHeight: true }
                 }
                 Rectangle { anchors.left: parent.left; width: 1; height: parent.height; color: Theme.line }
             }
@@ -461,14 +489,14 @@ ApplicationWindow {
             Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: Theme.line }
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                spacing: 12
+                anchors.leftMargin: 20
+                anchors.rightMargin: 20
+                spacing: 14
 
                 RackButton { text: "⏮ 上一首"; onClicked: app.playPrevious() }
                 RackButton {
                     text: player.playing ? "❚❚ 暂停" : "▶ 播放"
-                    Layout.preferredWidth: 96
+                    Layout.preferredWidth: 116
                     onClicked: app.togglePlayPause()
                 }
                 RackButton { text: "下一首 ⏭"; onClicked: app.playNext() }
@@ -481,19 +509,19 @@ ApplicationWindow {
                     text: window.fmt(player.position)
                     color: Theme.signal
                     font.family: Theme.monoFont
-                    font.pixelSize: 13
+                    font.pixelSize: 16
                 }
                 Item { Layout.fillWidth: true }
                 Text {
                     text: window.fmt(player.duration)
                     color: Theme.muted
                     font.family: Theme.monoFont
-                    font.pixelSize: 13
+                    font.pixelSize: 16
                 }
 
-                Text { text: "音量"; color: Theme.muted; font.family: Theme.uiFont; font.pixelSize: 12 }
+                Text { text: "音量"; color: Theme.muted; font.family: Theme.uiFont; font.pixelSize: 13 }
                 Slider {
-                    Layout.preferredWidth: 110
+                    Layout.preferredWidth: 150
                     from: 0; to: 1
                     value: player.volume
                     onMoved: player.volume = value
@@ -502,8 +530,8 @@ ApplicationWindow {
                     text: Math.round(player.volume * 100) + "%"
                     color: Theme.signal
                     font.family: Theme.monoFont
-                    font.pixelSize: 13
-                    Layout.preferredWidth: 42
+                    font.pixelSize: 15
+                    Layout.preferredWidth: 48
                 }
             }
         }
