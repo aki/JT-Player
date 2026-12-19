@@ -7,6 +7,9 @@
 // W4：EQ 面板（9 段滑杆/预设）+ 设置面板（齿轮入口，含换肤选择）
 // 为主窗内浮层。绘制颜色、字体与主要尺寸全部读取 Theme token，
 // 不硬编码颜色。
+// W5 系统集成：托盘图标+右键菜单、媒体键（RegisterHotKey +
+// WM_APPCOMMAND）、单实例（互斥体 + WM_COPYDATA 转发命令行文件）、
+// 任务栏进度条 + 缩略图按钮、关闭到托盘可选设置。
 #include <windows.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
@@ -177,6 +180,7 @@ private:
         kPanelRepeatMode,
         kPanelSkinChoice,
         kPanelOpenEq,
+        kPanelCloseToTrayToggle,
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -215,6 +219,24 @@ private:
     // 无边框标题栏：DWM 阴影/圆角、命中测试（拖动/缩放/吸附走系统）
     void applyFrameStyle();
     LRESULT hitTestFrame(HWND hwnd, LPARAM lp);
+
+    // ---- W5 系统集成 ----
+    // 图标按 Theme token 运行时光栅化（无 .rc 资源文件）：kind 见 cpp
+    HICON makeGlyphIcon(int kind, int sizePx) const;
+    void setupTray();
+    void removeTray();
+    void updateTrayTip();
+    void showTrayMenu();
+    void hideToTray();
+    void restoreFromTray();
+    void ensureOnScreen(); // 显示器拔掉后窗口落在屏外时拉回工作区
+    void registerMediaKeys();
+    void unregisterMediaKeys();
+    void handleMediaCommand(int command); // 0 播放暂停 1 上一首 2 下一首 3 停止
+    void setupTaskbar();
+    void updateTaskbar(bool force = false);
+    bool forwardToExistingInstance(
+        const std::vector<std::wstring> &paths); // 单实例转发
 
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
@@ -274,6 +296,22 @@ private:
     int m_panelDragAction = 0; // 正在拖的滑杆动作，0=无
     int m_panelDragArg = -1;
     std::vector<std::wstring> m_skinStems; // skins/*.json 文件名主干
+
+    // W5 状态
+    HANDLE m_singleMutex = nullptr;
+    HICON m_trayIcon = nullptr;
+    bool m_trayAdded = false;
+    bool m_exiting = false; // 托盘菜单「退出」置位，绕过关闭到托盘
+    std::wstring m_trayTip;
+    UINT m_taskbarCreatedMsg = 0;   // TaskbarButtonCreated
+    UINT m_explorerRestartMsg = 0;  // TaskbarCreated（Explorer 重启）
+    Microsoft::WRL::ComPtr<IUnknown> m_taskbar; // ITaskbarList3（cpp 内转型）
+    void *m_thumbImages = nullptr;              // HIMAGELIST（避免 commctrl 头）
+    std::array<HICON, 4> m_thumbIcons{};        // 上一首/播放/暂停/下一首
+    bool m_thumbButtonsAdded = false;
+    int m_thumbPlayState = -1; // 缩略图播放按钮当前图标：0 播放 1 暂停
+    int m_taskbarPercent = -1;
+    bool m_taskbarPaused = false;
 
     std::set<int> m_selectedRows;
     int m_anchorRow = -1;

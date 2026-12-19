@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <commdlg.h>
+#include <commctrl.h> // ImageList（任务栏缩略图按钮图标，W5）
+#include <cstring>
 
 // EM_SETCUEBANNER 原定义在 commctrl 头文件；本地定义以彻底去掉
 // commctrl 子类化 API 依赖，搜索框子类化改用
@@ -25,6 +27,7 @@
 #endif
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h> // ITaskbarList3 任务栏进度/缩略图按钮（W5）
 #include <string>
 #include <utility>
 
@@ -39,6 +42,33 @@ constexpr int kSearchEditId = 1001;
 // 波形扫描完成/状态变化：扫描线程只 PostMessage，UI 线程再读结果
 constexpr UINT kWaveformReadyMsg = WM_APP + 1;
 constexpr int kSpectrumBands = 32;
+// W5 系统集成常量
+constexpr UINT kTrayMsg = WM_APP + 2;
+constexpr UINT kTrayIconId = 1;
+constexpr ULONG_PTR kCopyDataMagic = 0x4A54504C; // 'JTPL' 单实例转发标记
+constexpr wchar_t kSingleMutexName[] = L"Local\\JTPlayerWin32.SingleInstance";
+enum TrayMenuId {
+    kMenuPlayPause = 4001,
+    kMenuPrevious,
+    kMenuNext,
+    kMenuShow,
+    kMenuCloseToTray,
+    kMenuExit,
+};
+enum MediaHotKeyId {
+    kHotKeyPlayPause = 1,
+    kHotKeyPrevious,
+    kHotKeyNext,
+    kHotKeyStop,
+};
+// makeGlyphIcon 的 kind
+enum GlyphKind {
+    kGlyphTray = 0, // accent 圆盘 + 播放三角
+    kGlyphPrevious,
+    kGlyphPlay,
+    kGlyphPause,
+    kGlyphNext,
+};
 
 D2D1_COLOR_F toD2D(const theme::Color &c, float alpha = 1.0f)
 {
@@ -101,11 +131,39 @@ JTApp::~JTApp()
         DeleteObject(m_searchFont);
     if (m_searchBrush)
         DeleteObject(m_searchBrush);
+    if (m_trayIcon)
+        ::DestroyIcon(m_trayIcon);
+    for (HICON icon : m_thumbIcons) {
+        if (icon)
+            ::DestroyIcon(icon);
+    }
+    if (m_thumbImages)
+        ::ImageList_Destroy(static_cast<HIMAGELIST>(m_thumbImages));
+    if (m_singleMutex)
+        ::CloseHandle(m_singleMutex);
 }
 
 int JTApp::run(HINSTANCE instance, int showCmd)
 {
     m_instance = instance;
+    // W5 单实例：互斥体判重，第二个实例把命令行文件转发给已有实例
+    // （WM_COPYDATA）并唤醒其窗口后退出；转发失败（已有实例异常）时
+    // 继续正常启动，避免双击文件打不开。
+    std::vector<std::wstring> commandPaths;
+    {
+        int argc = 0;
+        LPWSTR *argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; ++i)
+                commandPaths.emplace_back(argv[i]);
+            ::LocalFree(argv);
+        }
+    }
+    m_singleMutex = ::CreateMutexW(nullptr, FALSE, kSingleMutexName);
+    if (m_singleMutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (forwardToExistingInstance(commandPaths))
+            return 0;
+    }
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     wchar_t exePath[MAX_PATH] = {};
@@ -173,6 +231,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     wc.lpfnWndProc = &JTApp::wndProc;
     wc.hInstance = instance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    m_trayIcon = makeGlyphIcon(kGlyphTray, 32); // 任务栏/Alt-Tab/托盘共用
+    wc.hIcon = m_trayIcon;
+    wc.hIconSm = m_trayIcon;
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kWindowClass;
     if (!::RegisterClassExW(&wc))
@@ -230,11 +291,19 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         ensureRowVisible(currentRow);
     }
     m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
+    if (!commandPaths.empty())
+        m_controller.addPathsAndPlay(commandPaths); // 双击文件打开即播
 
     ::ShowWindow(m_hwnd, showCmd);
     ::UpdateWindow(m_hwnd);
     ::SetFocus(m_hwnd);
     ::SetTimer(m_hwnd, kTickTimerId, kTickIntervalMs, nullptr);
+    // W5：托盘常驻、媒体键、任务栏（TaskbarButtonCreated 后补按钮）
+    m_taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarButtonCreated");
+    m_explorerRestartMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
+    setupTray();
+    registerMediaKeys();
+    setupTaskbar();
 
     MSG msg = {};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2353,7 +2422,7 @@ D2D1_RECT_F JTApp::panelRect() const
 {
     const D2D1_RECT_F client = m_layout.client;
     const float wantW = dip(m_panel == Panel::Eq ? 680.0 : 700.0);
-    const float wantH = dip(m_panel == Panel::Eq ? 440.0 : 540.0);
+    const float wantH = dip(m_panel == Panel::Eq ? 440.0 : 582.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
     const float height = std::min(wantH, std::max(dip(320.0),
@@ -2457,6 +2526,9 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
     add(D2D1::RectF(ctrlX, rowY(7), ctrlX + dip(160.0),
                     rowY(7) + dip(34.0)),
         kPanelOpenEq);
+    add(D2D1::RectF(ctrlX, rowY(8), ctrlX + dip(118.0),
+                    rowY(8) + dip(34.0)),
+        kPanelCloseToTrayToggle);
     return hits;
 }
 
@@ -2649,8 +2721,9 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
     const wchar_t *const rowLabels[] = {
         L"歌词字号", L"当前行颜色", L"歌词偏移", L"在线歌词",
         L"音量",     L"循环模式",   L"皮肤",     L"均衡器",
+        L"关闭到托盘",
     };
-    for (int row = 0; row < 8; ++row) {
+    for (int row = 0; row < 9; ++row) {
         const float y = panel.top + dip(58.0 + row * 42.0);
         drawText(rowLabels[row],
                  D2D1::RectF(panel.left + dip(24.0), y,
@@ -2749,6 +2822,15 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                             hovered(hit.action, hit.arg));
             break;
         }
+        case kPanelCloseToTrayToggle:
+            drawPanelButton(
+                hit.rect, m_controller.closeToTray() ? L"开" : L"关",
+                m_controller.closeToTray(), hovered(hit.action, hit.arg));
+            drawText(L"点关闭按钮时隐藏到系统托盘继续播放",
+                     D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
         case kPanelOpenEq:
             drawPanelButton(hit.rect, L"打开 EQ 面板", false,
                             hovered(hit.action, hit.arg));
@@ -2762,7 +2844,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         }
     }
     // 关于
-    const float aboutY = panel.top + dip(58.0 + 8 * 42.0 + 6.0);
+    const float aboutY = panel.top + dip(58.0 + 9 * 42.0 + 6.0);
     drawLine(panel.left + dip(24.0), aboutY - dip(8.0),
              panel.right - dip(24.0), aboutY - dip(8.0),
              m_theme.colors.line, dip(m_theme.metrics.borderWidth));
@@ -2770,7 +2852,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
              D2D1::RectF(panel.left + dip(24.0), aboutY,
                          panel.left + dip(140.0), aboutY + dip(30.0)),
              m_formats.baseLeft.Get(), m_theme.colors.ink);
-    drawText(L"JT Player 0.4.0（Win32 + Direct2D）· 免费分发",
+    drawText(L"JT Player 0.5.0（Win32 + Direct2D）· 免费分发",
              D2D1::RectF(panel.left + dip(150.0), aboutY,
                          panel.right - dip(24.0), aboutY + dip(28.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
@@ -2883,6 +2965,9 @@ void JTApp::activatePanelHit(const PanelHit &hit)
     case kPanelOpenEq:
         openPanel(Panel::Eq);
         break;
+    case kPanelCloseToTrayToggle:
+        m_controller.setCloseToTray(!m_controller.closeToTray());
+        break;
     default:
         break;
     }
@@ -2908,8 +2993,426 @@ void JTApp::chooseCustomLyricsColor()
     }
 }
 
+
+// ---- W5 系统集成 ----
+// 图标不依赖 .rc 资源：按 Theme token 逐像素光栅化（4x 超采样抗锯齿），
+// 托盘图标随皮肤 accent/ink 变色，缩略图按钮为 ink 色字形。
+HICON JTApp::makeGlyphIcon(int kind, int sizePx) const
+{
+    const int n = sizePx;
+    std::vector<uint32_t> pixels(static_cast<size_t>(n) * n, 0);
+    const theme::Color accent = m_theme.colors.accent;
+    const theme::Color ink = m_theme.colors.ink;
+    // 归一化坐标（0..1）形状判定；返回覆盖颜色，alpha=0 表示透明
+    auto sample = [&](double x, double y, theme::Color &out) {
+        const double dx = x - 0.5, dy = y - 0.5;
+        auto inTriangle = [](double px, double py, double x0, double y0,
+                             double x1, double y1, double x2, double y2) {
+            const double d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+            const double a = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / d;
+            const double b = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / d;
+            const double c = 1.0 - a - b;
+            return a >= 0.0 && b >= 0.0 && c >= 0.0;
+        };
+        switch (kind) {
+        case kGlyphTray:
+            if (dx * dx + dy * dy > 0.48 * 0.48)
+                return false;
+            out = inTriangle(x, y, 0.40, 0.32, 0.40, 0.68, 0.70, 0.50) ? ink
+                                                                        : accent;
+            return true;
+        case kGlyphPlay:
+            out = ink;
+            return inTriangle(x, y, 0.30, 0.22, 0.30, 0.78, 0.76, 0.50);
+        case kGlyphPause:
+            out = ink;
+            return y >= 0.24 && y <= 0.76 &&
+                   ((x >= 0.28 && x <= 0.44) || (x >= 0.56 && x <= 0.72));
+        case kGlyphPrevious:
+            out = ink;
+            return (x >= 0.20 && x <= 0.32 && y >= 0.24 && y <= 0.76) ||
+                   inTriangle(x, y, 0.82, 0.24, 0.82, 0.76, 0.38, 0.50);
+        case kGlyphNext:
+            out = ink;
+            return (x >= 0.68 && x <= 0.80 && y >= 0.24 && y <= 0.76) ||
+                   inTriangle(x, y, 0.18, 0.24, 0.18, 0.76, 0.62, 0.50);
+        default:
+            return false;
+        }
+    };
+    constexpr int kSub = 4;
+    for (int py = 0; py < n; ++py) {
+        for (int px = 0; px < n; ++px) {
+            double r = 0, g = 0, b = 0, a = 0;
+            for (int sy = 0; sy < kSub; ++sy) {
+                for (int sx = 0; sx < kSub; ++sx) {
+                    theme::Color c;
+                    if (sample((px + (sx + 0.5) / kSub) / n,
+                               (py + (sy + 0.5) / kSub) / n, c)) {
+                        r += c.r;
+                        g += c.g;
+                        b += c.b;
+                        a += 255.0;
+                    }
+                }
+            }
+            const double total = kSub * kSub;
+            if (a > 0.0) {
+                const double covered = a / 255.0;
+                pixels[static_cast<size_t>(py) * n + px] =
+                    (static_cast<uint32_t>(a / total) << 24) |
+                    (static_cast<uint32_t>(r / covered) << 16) |
+                    (static_cast<uint32_t>(g / covered) << 8) |
+                    static_cast<uint32_t>(b / covered);
+            }
+        }
+    }
+    BITMAPV5HEADER header = {};
+    header.bV5Size = sizeof(header);
+    header.bV5Width = n;
+    header.bV5Height = -n; // 自上而下
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5RedMask = 0x00FF0000;
+    header.bV5GreenMask = 0x0000FF00;
+    header.bV5BlueMask = 0x000000FF;
+    header.bV5AlphaMask = 0xFF000000;
+    void *bits = nullptr;
+    HDC dc = ::GetDC(nullptr);
+    HBITMAP colorBmp = ::CreateDIBSection(
+        dc, reinterpret_cast<BITMAPINFO *>(&header), DIB_RGB_COLORS, &bits,
+        nullptr, 0);
+    ::ReleaseDC(nullptr, dc);
+    if (!colorBmp || !bits)
+        return nullptr;
+    std::memcpy(bits, pixels.data(), pixels.size() * sizeof(uint32_t));
+    // 全 0 掩码：透明度完全由 alpha 通道决定
+    HBITMAP maskBmp = ::CreateBitmap(n, n, 1, 1, nullptr);
+    ICONINFO info = {};
+    info.fIcon = TRUE;
+    info.hbmColor = colorBmp;
+    info.hbmMask = maskBmp;
+    HICON icon = ::CreateIconIndirect(&info);
+    ::DeleteObject(colorBmp);
+    if (maskBmp)
+        ::DeleteObject(maskBmp);
+    return icon;
+}
+
+void JTApp::setupTray()
+{
+    if (m_trayAdded || !m_hwnd)
+        return;
+    if (!m_trayIcon)
+        m_trayIcon = makeGlyphIcon(kGlyphTray, 32);
+    NOTIFYICONDATAW data = {};
+    data.cbSize = sizeof(data);
+    data.hWnd = m_hwnd;
+    data.uID = kTrayIconId;
+    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uCallbackMessage = kTrayMsg;
+    data.hIcon = m_trayIcon;
+    m_trayTip = L"JT Player";
+    wcsncpy_s(data.szTip, m_trayTip.c_str(), _TRUNCATE);
+    m_trayAdded = ::Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+    if (m_trayAdded)
+        updateTrayTip();
+}
+
+void JTApp::removeTray()
+{
+    if (!m_trayAdded)
+        return;
+    NOTIFYICONDATAW data = {};
+    data.cbSize = sizeof(data);
+    data.hWnd = m_hwnd;
+    data.uID = kTrayIconId;
+    ::Shell_NotifyIconW(NIM_DELETE, &data);
+    m_trayAdded = false;
+}
+
+void JTApp::updateTrayTip()
+{
+    if (!m_trayAdded)
+        return;
+    const std::wstring title = m_controller.currentTitle();
+    const std::wstring artist = m_controller.currentArtist();
+    std::wstring tip = L"JT Player";
+    if (!title.empty()) {
+        tip = title;
+        if (!artist.empty())
+            tip += L" - " + artist;
+    }
+    if (tip == m_trayTip)
+        return;
+    m_trayTip = tip;
+    NOTIFYICONDATAW data = {};
+    data.cbSize = sizeof(data);
+    data.hWnd = m_hwnd;
+    data.uID = kTrayIconId;
+    data.uFlags = NIF_TIP;
+    wcsncpy_s(data.szTip, m_trayTip.c_str(), _TRUNCATE);
+    ::Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+void JTApp::showTrayMenu()
+{
+    HMENU menu = ::CreatePopupMenu();
+    if (!menu)
+        return;
+    const bool playing = m_controller.player()->playing();
+    ::AppendMenuW(menu, MF_STRING, kMenuPlayPause,
+                  playing ? L"暂停" : L"播放");
+    ::AppendMenuW(menu, MF_STRING, kMenuPrevious, L"上一首");
+    ::AppendMenuW(menu, MF_STRING, kMenuNext, L"下一首");
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING, kMenuShow, L"显示主窗口");
+    ::AppendMenuW(menu,
+                  MF_STRING | (m_controller.closeToTray() ? MF_CHECKED : 0),
+                  kMenuCloseToTray, L"关闭时最小化到托盘");
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
+    ::SetMenuDefaultItem(menu, kMenuShow, FALSE);
+    POINT cursor = {};
+    ::GetCursorPos(&cursor);
+    // 托盘菜单标准套路：先前台化，菜单外点击才能正常关闭
+    ::SetForegroundWindow(m_hwnd);
+    ::TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, m_hwnd,
+                     nullptr);
+    ::PostMessageW(m_hwnd, WM_NULL, 0, 0);
+    ::DestroyMenu(menu);
+}
+
+void JTApp::hideToTray()
+{
+    setupTray(); // 托盘图标不在时先补上，避免窗口隐藏后无入口
+    ::ShowWindow(m_hwnd, SW_HIDE);
+}
+
+void JTApp::ensureOnScreen()
+{
+    RECT rect = {};
+    if (!::GetWindowRect(m_hwnd, &rect))
+        return;
+    // 窗口与任一显示器工作区有交集就不用动；整窗落在屏外才拉回主屏
+    if (::MonitorFromRect(&rect, MONITOR_DEFAULTTONULL))
+        return;
+    RECT work = {};
+    ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    ::SetWindowPos(m_hwnd, nullptr,
+                   work.left + std::max(0L, (work.right - work.left - width) / 2),
+                   work.top + std::max(0L, (work.bottom - work.top - height) / 2),
+                   0, 0, SWP_NOSIZE | SWP_NOZORDER);
+}
+
+void JTApp::restoreFromTray()
+{
+    ensureOnScreen();
+    if (::IsIconic(m_hwnd))
+        ::ShowWindow(m_hwnd, SW_RESTORE);
+    else
+        ::ShowWindow(m_hwnd, SW_SHOW);
+    ::SetForegroundWindow(m_hwnd);
+    ::SetFocus(m_hwnd);
+    invalidate();
+}
+
+void JTApp::registerMediaKeys()
+{
+    // 全局媒体键：被其他程序占用时 RegisterHotKey 失败，静默降级为
+    // 仅 WM_APPCOMMAND（窗口收到系统媒体命令时仍可响应）
+    ::RegisterHotKey(m_hwnd, kHotKeyPlayPause, MOD_NOREPEAT,
+                     VK_MEDIA_PLAY_PAUSE);
+    ::RegisterHotKey(m_hwnd, kHotKeyPrevious, MOD_NOREPEAT,
+                     VK_MEDIA_PREV_TRACK);
+    ::RegisterHotKey(m_hwnd, kHotKeyNext, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK);
+    ::RegisterHotKey(m_hwnd, kHotKeyStop, MOD_NOREPEAT, VK_MEDIA_STOP);
+}
+
+void JTApp::unregisterMediaKeys()
+{
+    ::UnregisterHotKey(m_hwnd, kHotKeyPlayPause);
+    ::UnregisterHotKey(m_hwnd, kHotKeyPrevious);
+    ::UnregisterHotKey(m_hwnd, kHotKeyNext);
+    ::UnregisterHotKey(m_hwnd, kHotKeyStop);
+}
+
+void JTApp::handleMediaCommand(int command)
+{
+    switch (command) {
+    case 0:
+        m_controller.togglePlayPause();
+        break;
+    case 1:
+        m_controller.playPrevious();
+        break;
+    case 2:
+        m_controller.playNext();
+        break;
+    case 3:
+        m_controller.player()->stop();
+        break;
+    default:
+        return;
+    }
+    invalidate();
+}
+
+void JTApp::setupTaskbar()
+{
+    if (!m_taskbar) {
+        Microsoft::WRL::ComPtr<ITaskbarList3> taskbar;
+        if (FAILED(::CoCreateInstance(CLSID_TaskbarList, nullptr,
+                                      CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&taskbar))))
+            return;
+        if (FAILED(taskbar->HrInit()))
+            return;
+        m_taskbar = taskbar;
+    }
+    if (m_thumbButtonsAdded || !m_hwnd)
+        return;
+    // 缩略图按钮图标列表：上一首/播放/暂停/下一首（播放暂停共用一钮换图标）
+    if (!m_thumbImages) {
+        m_thumbIcons = {makeGlyphIcon(kGlyphPrevious, 32),
+                        makeGlyphIcon(kGlyphPlay, 32),
+                        makeGlyphIcon(kGlyphPause, 32),
+                        makeGlyphIcon(kGlyphNext, 32)};
+        HIMAGELIST images =
+            ::ImageList_Create(32, 32, ILC_COLOR32, 4, 0);
+        if (!images)
+            return;
+        for (HICON icon : m_thumbIcons)
+            ::ImageList_AddIcon(images, icon);
+        m_thumbImages = images;
+    }
+    auto *taskbar = static_cast<ITaskbarList3 *>(m_taskbar.Get());
+    if (FAILED(taskbar->ThumbBarSetImageList(
+            m_hwnd, static_cast<HIMAGELIST>(m_thumbImages))))
+        return;
+    const bool playing = m_controller.player()->playing();
+    THUMBBUTTON buttons[3] = {};
+    buttons[0].dwMask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
+    buttons[0].iId = kMenuPrevious;
+    buttons[0].iBitmap = 0;
+    wcsncpy_s(buttons[0].szTip, L"上一首", _TRUNCATE);
+    buttons[0].dwFlags = THBF_ENABLED;
+    buttons[1] = buttons[0];
+    buttons[1].iId = kMenuPlayPause;
+    buttons[1].iBitmap = playing ? 2 : 1;
+    wcsncpy_s(buttons[1].szTip, playing ? L"暂停" : L"播放", _TRUNCATE);
+    buttons[2] = buttons[0];
+    buttons[2].iId = kMenuNext;
+    buttons[2].iBitmap = 3;
+    wcsncpy_s(buttons[2].szTip, L"下一首", _TRUNCATE);
+    if (SUCCEEDED(taskbar->ThumbBarAddButtons(m_hwnd, 3, buttons))) {
+        m_thumbButtonsAdded = true;
+        m_thumbPlayState = playing ? 1 : 0;
+    }
+    updateTaskbar(true);
+}
+
+void JTApp::updateTaskbar(bool force)
+{
+    if (!m_taskbar || !m_hwnd)
+        return;
+    auto *taskbar = static_cast<ITaskbarList3 *>(m_taskbar.Get());
+    PlayerEngine *player = m_controller.player();
+    const double duration = player->duration();
+    const bool playing = player->playing();
+    // 进度条：百分比变化才更新，避免 20fps tick 里刷 COM 调用
+    const int percent = duration > 0.0
+        ? static_cast<int>(std::clamp(player->positionNow() / duration, 0.0,
+                                      1.0) *
+                           1000.0)
+        : -1;
+    if (force || percent != m_taskbarPercent ||
+        playing != !m_taskbarPaused) {
+        m_taskbarPercent = percent;
+        m_taskbarPaused = !playing;
+        if (percent < 0) {
+            taskbar->SetProgressState(m_hwnd, TBPF_NOPROGRESS);
+        } else {
+            taskbar->SetProgressState(m_hwnd,
+                                      playing ? TBPF_NORMAL : TBPF_PAUSED);
+            taskbar->SetProgressValue(m_hwnd,
+                                      static_cast<ULONGLONG>(percent), 1000);
+        }
+    }
+    // 缩略图播放/暂停图标随状态切换
+    const int playState = playing ? 1 : 0;
+    if (m_thumbButtonsAdded && playState != m_thumbPlayState) {
+        m_thumbPlayState = playState;
+        THUMBBUTTON button = {};
+        button.dwMask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
+        button.iId = kMenuPlayPause;
+        button.iBitmap = playing ? 2 : 1;
+        wcsncpy_s(button.szTip, playing ? L"暂停" : L"播放", _TRUNCATE);
+        button.dwFlags = THBF_ENABLED;
+        taskbar->ThumbBarUpdateButtons(m_hwnd, 1, &button);
+    }
+}
+
+bool JTApp::forwardToExistingInstance(
+    const std::vector<std::wstring> &paths)
+{
+    // 已有实例可能还在启动（窗口未建）：短暂重试找窗口
+    HWND existing = nullptr;
+    for (int attempt = 0; attempt < 30 && !existing; ++attempt) {
+        existing = ::FindWindowW(kWindowClass, nullptr);
+        if (!existing)
+            ::Sleep(100);
+    }
+    if (!existing)
+        return false;
+    ::AllowSetForegroundWindow(ASFW_ANY);
+    if (!paths.empty()) {
+        std::wstring payload;
+        for (const std::wstring &path : paths) {
+            if (!payload.empty())
+                payload += L'\n';
+            payload += path;
+        }
+        COPYDATASTRUCT data = {};
+        data.dwData = kCopyDataMagic;
+        data.cbData =
+            static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
+        data.lpData = const_cast<wchar_t *>(payload.c_str());
+        ::SendMessageW(existing, WM_COPYDATA, 0,
+                       reinterpret_cast<LPARAM>(&data));
+    } else {
+        // 无文件参数：只唤醒已有窗口
+        COPYDATASTRUCT data = {};
+        data.dwData = kCopyDataMagic;
+        data.cbData = sizeof(wchar_t);
+        wchar_t empty = L'\0';
+        data.lpData = &empty;
+        ::SendMessageW(existing, WM_COPYDATA, 0,
+                       reinterpret_cast<LPARAM>(&data));
+    }
+    return true;
+}
+
 LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    // 动态注册消息不能进 switch：任务栏按钮就绪 / Explorer 重启后
+    // 缩略图按钮与托盘图标都要重建
+    if (msg != 0 && msg == m_taskbarCreatedMsg) {
+        m_thumbButtonsAdded = false;
+        m_taskbarPercent = -1;
+        setupTaskbar();
+        return 0;
+    }
+    if (msg != 0 && msg == m_explorerRestartMsg) {
+        m_trayAdded = false;
+        setupTray();
+        m_thumbButtonsAdded = false;
+        setupTaskbar();
+        return 0;
+    }
     switch (msg) {
     case WM_TIMER:
         if (wp == kTickTimerId) {
@@ -2920,6 +3423,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_lastTickMs = nowMs;
             m_controller.tick();
             ensureWaveformScan();
+            updateTrayTip();   // 曲名变化才真正发 NIM_MODIFY
+            updateTaskbar();   // 百分比/播放状态变化才更新
             const int current = m_controller.lyrics()->currentIndex();
             const double target = std::max(0, current);
             if (m_lyricsDisplayIndex < 0.0 ||
@@ -2960,6 +3465,106 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_waveScanning = m_waveScanner.scanning();
             invalidateRect(m_layout.waveform);
         }
+        return 0;
+    case kTrayMsg:
+        if (lp == WM_LBUTTONDBLCLK) {
+            restoreFromTray();
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            showTrayMenu();
+        }
+        return 0;
+    case WM_CLOSE:
+        // 关闭到托盘（设置可选）：隐藏窗口继续播放，托盘菜单退出
+        if (m_controller.closeToTray() && !m_exiting) {
+            hideToTray();
+            return 0;
+        }
+        ::DestroyWindow(hwnd);
+        return 0;
+    case WM_COPYDATA: {
+        // 单实例转发：第二个实例的命令行文件（换行分隔）在此播放
+        const auto *data = reinterpret_cast<const COPYDATASTRUCT *>(lp);
+        if (data && data->dwData == kCopyDataMagic && data->lpData &&
+            data->cbData >= sizeof(wchar_t)) {
+            const std::wstring payload(
+                static_cast<const wchar_t *>(data->lpData),
+                data->cbData / sizeof(wchar_t));
+            std::vector<std::wstring> paths;
+            size_t begin = 0;
+            while (begin < payload.size()) {
+                const size_t end = payload.find(L'\n', begin);
+                std::wstring path = payload.substr(
+                    begin, end == std::wstring::npos ? std::wstring::npos
+                                                     : end - begin);
+                if (!path.empty() && path.back() == L'\0')
+                    path.pop_back();
+                if (!path.empty())
+                    paths.push_back(path);
+                if (end == std::wstring::npos)
+                    break;
+                begin = end + 1;
+            }
+            restoreFromTray();
+            if (!paths.empty())
+                m_controller.addPathsAndPlay(paths);
+            invalidate();
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_HOTKEY:
+        switch (wp) {
+        case kHotKeyPlayPause:
+            handleMediaCommand(0);
+            break;
+        case kHotKeyPrevious:
+            handleMediaCommand(1);
+            break;
+        case kHotKeyNext:
+            handleMediaCommand(2);
+            break;
+        case kHotKeyStop:
+            handleMediaCommand(3);
+            break;
+        default:
+            break;
+        }
+        return 0;
+    case WM_APPCOMMAND: {
+        // 系统媒体命令（热键被占用时的降级路径、键盘媒体键转发）
+        const int command = GET_APPCOMMAND_LPARAM(lp);
+        switch (command) {
+        case APPCOMMAND_MEDIA_PLAY_PAUSE:
+        case APPCOMMAND_MEDIA_PLAY:
+        case APPCOMMAND_MEDIA_PAUSE:
+            // PLAY/PAUSE 为明确语义：已在该状态则不翻转
+            if (command == APPCOMMAND_MEDIA_PLAY &&
+                m_controller.player()->playing())
+                return TRUE;
+            if (command == APPCOMMAND_MEDIA_PAUSE &&
+                !m_controller.player()->playing())
+                return TRUE;
+            handleMediaCommand(0);
+            return TRUE;
+        case APPCOMMAND_MEDIA_PREVIOUSTRACK:
+            handleMediaCommand(1);
+            return TRUE;
+        case APPCOMMAND_MEDIA_NEXTTRACK:
+            handleMediaCommand(2);
+            return TRUE;
+        case APPCOMMAND_MEDIA_STOP:
+            handleMediaCommand(3);
+            return TRUE;
+        default:
+            break;
+        }
+        break;
+    }
+    case WM_DISPLAYCHANGE:
+        // 显示器插拔/分辨率变化：DPI 由 WM_DPICHANGED 跟进，这里
+        // 只确保窗口没落在已消失的显示器上并全窗重绘
+        ensureOnScreen();
+        invalidate();
         return 0;
     case WM_NCCALCSIZE:
         if (wp) {
@@ -3018,6 +3623,31 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         handleDroppedFiles(reinterpret_cast<HDROP>(wp));
         return 0;
     case WM_COMMAND:
+        // 托盘菜单 / 任务栏缩略图按钮共用命令 id
+        switch (LOWORD(wp)) {
+        case kMenuPlayPause:
+            handleMediaCommand(0);
+            return 0;
+        case kMenuPrevious:
+            handleMediaCommand(1);
+            return 0;
+        case kMenuNext:
+            handleMediaCommand(2);
+            return 0;
+        case kMenuShow:
+            restoreFromTray();
+            return 0;
+        case kMenuCloseToTray:
+            m_controller.setCloseToTray(!m_controller.closeToTray());
+            invalidate();
+            return 0;
+        case kMenuExit:
+            m_exiting = true;
+            ::DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+        }
         if (LOWORD(wp) == kSearchEditId && HIWORD(wp) == EN_CHANGE &&
             reinterpret_cast<HWND>(lp) == m_searchEdit) {
             const int len = GetWindowTextLengthW(m_searchEdit);
@@ -3378,6 +4008,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DESTROY:
         ::KillTimer(hwnd, kTickTimerId);
+        unregisterMediaKeys();
+        removeTray();
         ::DragAcceptFiles(hwnd, FALSE);
         m_controller.saveState();
         ::PostQuitMessage(0);

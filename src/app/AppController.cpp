@@ -312,6 +312,14 @@ void AppController::setSkinName(const std::wstring &name)
     saveState();
 }
 
+void AppController::setCloseToTray(bool enabled)
+{
+    if (m_closeToTray == enabled)
+        return;
+    m_closeToTray = enabled;
+    saveState();
+}
+
 int AppController::nextIndex(bool manual) const
 {
     const int n = m_playlist.totalCount();
@@ -430,6 +438,7 @@ void AppController::saveState() const
     root.set(L"lyricsOffsetMs", json::Value(m_lyricsOffsetMs));
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
+    root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
 
     // writeFileBytes 自动建父目录
     text::writeFileBytes(m_statePath, json::stringify(root));
@@ -491,6 +500,7 @@ void AppController::restoreState()
         if (!skin.empty())
             m_skinName = skin;
     }
+    m_closeToTray = boolField(root, L"closeToTray", false);
     if (m_events.onSettingsChanged)
         m_events.onSettingsChanged();
 

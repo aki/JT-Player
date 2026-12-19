@@ -56,6 +56,8 @@ public:
     // 当前皮肤名（skins/<name>.json 的文件名主干，W4 换肤持久化；
     // Qt 版 state.json 无此字段，多出的字段互读无影响）
     std::wstring skinName() const { return m_skinName; }
+    // W5：关闭按钮最小化到托盘（默认关，state.json closeToTray）
+    bool closeToTray() const { return m_closeToTray; }
     std::wstring currentTitle() const;
     std::wstring currentArtist() const;
     std::wstring currentAlbum() const;
@@ -74,6 +76,7 @@ public:
     void setLyricsOffsetMs(int ms);                    // 钳制 -5000..5000
     void setOnlineLyricsEnabled(bool enabled);
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
+    void setCloseToTray(bool enabled);
     void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
     void playNext();
@@ -120,4 +123,5 @@ private:
     int m_lyricsOffsetMs = 0;
     bool m_onlineLyricsEnabled = true;
     std::wstring m_skinName = L"default";
+    bool m_closeToTray = false;
 };
