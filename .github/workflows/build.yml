@@ -42,6 +42,7 @@ jobs:
           Copy-Item build\Release\avutil-60.dll dist\
           Copy-Item build\Release\swresample-6.dll dist\
           Copy-Item build\Release\bassflac.dll dist\
+          Copy-Item build\Release\bass_fx.dll dist\
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml "dist\JT Player.exe"
           Compress-Archive -Path dist\* -DestinationPath JT-Player-Qt-win-x64.zip
 
