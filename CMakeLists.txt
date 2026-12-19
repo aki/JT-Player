@@ -279,7 +279,7 @@ add_executable(JTPlayer WIN32
     src/win32/JTApp.cpp
     src/win32/JTApp.h)
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
-    windowscodecs comdlg32)
+    windowscodecs comdlg32 comctl32)
 target_link_options(JTPlayer PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(JTPlayer PRIVATE delayimp)
 add_custom_command(TARGET JTPlayer POST_BUILD
