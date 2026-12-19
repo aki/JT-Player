@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
 if(NOT WIN32)
-    message(FATAL_ERROR "JT Player Qt 版阶段0只支持 Windows x64（BASS 使用 Windows 包）。")
+    message(FATAL_ERROR "JT Player Qt 版只支持 Windows x64（BASS 使用 Windows 包）。")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "请使用 x64 工具链配置（cmake -A x64），当前不是 64 位。")
@@ -61,11 +61,52 @@ set_target_properties(bass PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bass")
 
 # ---------------------------------------------------------------------------
+# bassflac 插件（FLAC 解码）：同样构建时下载校验，dll 拷到 exe 旁运行时加载。
+# ---------------------------------------------------------------------------
+set(BASSFLAC_URL "https://www.un4seen.com/files/bassflac24.zip")
+set(BASSFLAC_SHA256 "147280210f62a80e52094e1822e73a16fd3b1a8c9c857c24dcca7dcfcb4ffa14")
+set(BASSFLAC_DL_DIR "${CMAKE_BINARY_DIR}/_deps/bassflac")
+set(BASSFLAC_ZIP "${BASSFLAC_DL_DIR}/bassflac24.zip")
+set(BASSFLAC_DLL "${BASSFLAC_DL_DIR}/x64/bassflac.dll")
+
+if(NOT EXISTS "${BASSFLAC_DLL}")
+    file(MAKE_DIRECTORY "${BASSFLAC_DL_DIR}")
+    message(STATUS "下载 bassflac: ${BASSFLAC_URL}")
+    file(DOWNLOAD "${BASSFLAC_URL}" "${BASSFLAC_ZIP}"
+        EXPECTED_HASH "SHA256=${BASSFLAC_SHA256}"
+        STATUS _flac_status
+        SHOW_PROGRESS)
+    list(GET _flac_status 0 _flac_code)
+    list(GET _flac_status 1 _flac_msg)
+    if(NOT _flac_code EQUAL 0)
+        message(FATAL_ERROR
+            "bassflac 下载/校验失败（${_flac_msg}）。\n"
+            "可能是网络问题，或官网更新了 bassflac24.zip 导致哈希变化。\n"
+            "请手动下载 ${BASSFLAC_URL} 核对后，更新 CMakeLists.txt 中的 BASSFLAC_SHA256，"
+            "或把 x64/bassflac.dll 放到 ${BASSFLAC_DL_DIR}/x64/ 后重新配置。")
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xf "${BASSFLAC_ZIP}"
+        WORKING_DIRECTORY "${BASSFLAC_DL_DIR}"
+        RESULT_VARIABLE _flac_extract)
+    if(NOT _flac_extract EQUAL 0 OR NOT EXISTS "${BASSFLAC_DLL}")
+        message(FATAL_ERROR
+            "bassflac 解压后未找到 x64/bassflac.dll，官网包结构可能已变化，"
+            "请检查 ${BASSFLAC_ZIP} 内容并调整 CMakeLists.txt。")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # 播放引擎（静态库，app 与 tests 共用）
 # ---------------------------------------------------------------------------
 add_library(player_engine STATIC
     src/audio/PlayerEngine.cpp
-    src/audio/PlayerEngine.h)
+    src/audio/PlayerEngine.h
+    src/playlist/PlaylistModel.cpp
+    src/playlist/PlaylistModel.h
+    src/playlist/Track.h
+    src/app/AppController.cpp
+    src/app/AppController.h)
 target_include_directories(player_engine PUBLIC src)
 target_link_libraries(player_engine PUBLIC Qt6::Core bass)
 
@@ -84,7 +125,9 @@ set_target_properties(jt-player-qt PROPERTIES
 add_custom_command(TARGET jt-player-qt POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASS_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass.dll"
-    COMMENT "拷贝 bass.dll 到输出目录")
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bassflac.dll"
+    COMMENT "拷贝 bass.dll / bassflac.dll 到输出目录")
 
 # ---------------------------------------------------------------------------
 # 测试
@@ -94,5 +137,7 @@ qt_add_executable(test_player_engine tests/test_player_engine.cpp)
 target_link_libraries(test_player_engine PRIVATE player_engine Qt6::Test)
 add_custom_command(TARGET test_player_engine POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll")
+            "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll")
 add_test(NAME test_player_engine COMMAND test_player_engine)

@@ -1,8 +1,22 @@
-# JT Player — Qt C++ 重写（阶段0）
+# JT Player — Qt C++ 重写（阶段1）
 
 旧 Electron 版（0.2.5）在 `main` 分支保留；本分支 `qt-rewrite` 按方案清单
 （PLAN.md）分阶段重写：Qt 6 + QML 界面，BASS 主引擎，BASS_FX 做 EQ，
 FFmpeg 补格式。只做 Windows x64。
+
+## 阶段1内容（引擎+列表+静态布局）
+
+- `src/playlist/PlaylistModel`：添加文件/文件夹递归扫描、去重、搜索过滤、
+  多选删除、拖拽排序、JSON 持久化（`%APPDATA%/JT Player/playlist.json`）
+- `src/app/AppController`：循环三模式（列表/单曲/随机）、上一首/下一首、
+  结束自动下一首、断点续播（列表+当前曲+进度+音量+循环模式存 `state.json`，
+  启动恢复不自动播放）
+- `PlayerEngine`：bassflac 插件加载（FLAC 可播）、电平/FFT 数据接口预留阶段2
+- `qml/Main.qml` + `qml/Theme.qml`：三栏静态布局（左列表/中碟舱占位/
+  右歌词占位）+ 底栏控制，DESIGN 色板 token 化；拖拽文件入窗、空格播放暂停、
+  Delete 删选中、←/→ 快退快进
+- CMake 构建时下载校验 bassflac，`bassflac.dll` 拷到 exe 旁
+  （打包分发时需与 `bass.dll` 一起带上）
 
 ## 阶段0内容（骨架播 MP3）
 

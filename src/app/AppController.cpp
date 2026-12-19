@@ -1,0 +1,209 @@
+#include "app/AppController.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRandomGenerator>
+#include <QStandardPaths>
+
+AppController::AppController(QObject *parent)
+    : QObject(parent)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    m_statePath = dir + QStringLiteral("/state.json");
+
+    connect(&m_player, &PlayerEngine::playbackFinished,
+            this, &AppController::onPlaybackFinished);
+    connect(&m_playlist, &PlaylistModel::tracksChanged, this, [this] { saveState(); });
+    connect(&m_playlist, &PlaylistModel::currentIndexChanged, this, [this] {
+        emit currentChanged();
+        saveState();
+    });
+    connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
+
+    // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多
+    m_saveTimer.setInterval(5000);
+    connect(&m_saveTimer, &QTimer::timeout, this, [this] {
+        if (m_player.playing())
+            saveState();
+    });
+    m_saveTimer.start();
+}
+
+AppController::~AppController()
+{
+    saveState();
+}
+
+QString AppController::currentTitle() const
+{
+    const Track t = m_playlist.trackAt(m_playlist.currentIndex());
+    return t.title;
+}
+
+void AppController::setRepeatMode(RepeatMode mode)
+{
+    if (m_repeat == mode)
+        return;
+    m_repeat = mode;
+    emit repeatModeChanged();
+    saveState();
+}
+
+void AppController::cycleRepeatMode()
+{
+    switch (m_repeat) {
+    case RepeatMode::ListLoop: setRepeatMode(RepeatMode::RepeatOne); break;
+    case RepeatMode::RepeatOne: setRepeatMode(RepeatMode::Shuffle); break;
+    case RepeatMode::Shuffle: setRepeatMode(RepeatMode::ListLoop); break;
+    }
+}
+
+int AppController::nextIndex(bool manual) const
+{
+    const int n = m_playlist.totalCount();
+    if (n == 0)
+        return -1;
+    const int cur = m_playlist.currentIndex();
+    if (!manual && m_repeat == RepeatMode::RepeatOne && cur >= 0)
+        return cur;
+    if (m_repeat == RepeatMode::Shuffle && n > 1) {
+        int pick = cur;
+        while (pick == cur)
+            pick = int(QRandomGenerator::global()->bounded(n));
+        return pick;
+    }
+    if (cur < 0)
+        return 0;
+    return (cur + 1) % n;
+}
+
+int AppController::previousIndex() const
+{
+    const int n = m_playlist.totalCount();
+    if (n == 0)
+        return -1;
+    const int cur = m_playlist.currentIndex();
+    if (cur < 0)
+        return n - 1;
+    return (cur - 1 + n) % n;
+}
+
+void AppController::playAtIndex(int sourceIndex)
+{
+    const Track t = m_playlist.trackAt(sourceIndex);
+    if (t.path.isEmpty())
+        return;
+    m_playlist.setCurrentIndex(sourceIndex);
+    m_player.openPath(t.path, true);
+}
+
+void AppController::playAtRow(int row)
+{
+    playAtIndex(m_playlist.sourceIndexAtRow(row));
+}
+
+void AppController::playNext()
+{
+    playAtIndex(nextIndex(true));
+}
+
+void AppController::playPrevious()
+{
+    // 播放超过 3 秒时「上一首」先回到本曲开头（常见播放器行为）
+    if (m_player.position() > 3.0 && m_playlist.currentIndex() >= 0) {
+        m_player.seek(0.0);
+        return;
+    }
+    playAtIndex(previousIndex());
+}
+
+void AppController::togglePlayPause()
+{
+    if (m_player.fileName().isEmpty() && m_playlist.totalCount() > 0) {
+        playAtIndex(m_playlist.currentIndex() >= 0 ? m_playlist.currentIndex() : 0);
+        return;
+    }
+    m_player.togglePlayPause();
+}
+
+void AppController::addFilesAndPlay(const QList<QUrl> &urls)
+{
+    const int before = m_playlist.totalCount();
+    m_playlist.addFiles(urls);
+    if (m_playlist.totalCount() > before)
+        playAtIndex(before); // 播刚加入的第一首
+}
+
+void AppController::onPlaybackFinished()
+{
+    const int idx = nextIndex(false);
+    if (idx < 0)
+        return;
+    if (idx == m_playlist.currentIndex()) {
+        // 单曲循环：回到开头重播
+        m_player.seek(0.0);
+        m_player.play();
+        return;
+    }
+    playAtIndex(idx);
+}
+
+void AppController::saveState() const
+{
+    if (m_restoring)
+        return; // 恢复中途的信号不能覆盖还没读完的断点
+    m_playlist.save();
+    QJsonObject root;
+    root[QStringLiteral("version")] = 1;
+    root[QStringLiteral("repeatMode")] = int(m_repeat);
+    root[QStringLiteral("volume")] = m_player.volume();
+    root[QStringLiteral("currentPath")] = m_player.currentPath();
+    root[QStringLiteral("position")] = m_player.position();
+
+    QDir().mkpath(QFileInfo(m_statePath).absolutePath());
+    QFile f(m_statePath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+}
+
+void AppController::restoreState()
+{
+    m_restoring = true;
+    m_playlist.load();
+
+    QFile f(m_statePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        m_restoring = false;
+        return;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) {
+        m_restoring = false;
+        return;
+    }
+    const QJsonObject root = doc.object();
+
+    const int mode = root.value(QStringLiteral("repeatMode")).toInt(0);
+    if (mode >= 0 && mode <= 2) {
+        m_repeat = RepeatMode(mode);
+        emit repeatModeChanged();
+    }
+    m_player.setVolume(root.value(QStringLiteral("volume")).toDouble(0.8));
+
+    // 断点续播：恢复当前曲并定位到上次位置，暂停状态等用户按播放
+    const int cur = m_playlist.currentIndex();
+    const Track t = m_playlist.trackAt(cur);
+    const QString savedPath = root.value(QStringLiteral("currentPath")).toString();
+    if (!t.path.isEmpty() && t.path == savedPath) {
+        if (m_player.openPath(t.path, false)) {
+            const double pos = root.value(QStringLiteral("position")).toDouble(0.0);
+            if (pos > 0.0 && pos < m_player.duration())
+                m_player.seek(pos);
+        }
+    }
+    m_restoring = false;
+    emit currentChanged();
+}
