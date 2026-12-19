@@ -153,8 +153,10 @@ set_target_properties(bass_fx PROPERTIES
 # FFmpeg（阶段3）：LGPL shared 构建，动态链接。固定 BtbN autobuild 版本，
 # 构建时下载校验哈希，DLL/头文件/lib 不入仓。只用 avformat/avcodec/
 # avutil/swresample 四个 DLL（不带 avfilter/avdevice/swscale 与 exe 工具）。
-# /DELAYLOAD：真正调用 FFmpeg 前不加载 DLL，保持 Widgets 版低占用；
-# 调用前代码里先查 ffmpeg::available()，DLL 缺失时跳过而非崩溃。
+# 手动动态加载（LoadLibrary + GetProcAddress，见 FfmpegDecoder.cpp）：
+# BtbN 的 .lib 是 dlltool 生成的导入库，MSVC 忽略对它的 /DELAYLOAD
+# （实测导入表仍是普通导入），故不链接导入库、只用头文件；
+# 真正调用前先查 ffmpeg::available()，DLL 缺失时跳过而非崩溃。
 # 授权：LGPL v3（BtbN lgpl 包），动态链接分发需附 LICENSE 并可替换 DLL。
 # ---------------------------------------------------------------------------
 set(FFMPEG_VERSION_DIR "ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-shared-8.1")
@@ -193,27 +195,9 @@ if(NOT EXISTS "${FFMPEG_ROOT}/include/libavformat/avformat.h")
     endif()
 endif()
 
-foreach(_pair "avformat:avformat-62" "avcodec:avcodec-62"
-              "avutil:avutil-60" "swresample:swresample-6")
-    string(REPLACE ":" ";" _parts "${_pair}")
-    list(GET _parts 0 _ff)
-    list(GET _parts 1 _dll)
-    add_library(ffmpeg_${_ff} SHARED IMPORTED)
-    set_target_properties(ffmpeg_${_ff} PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_ROOT}/bin/${_dll}.dll"
-        IMPORTED_IMPLIB "${FFMPEG_ROOT}/lib/${_ff}.lib"
-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_ROOT}/include")
-endforeach()
-
-# delay-load 选项（exe 目标用）：DLL 名与 FfmpegDecoder.cpp 中一致。
-# 字面量写死：W3 产物实测列表变量展开的写法没进链接行（FFmpeg 成了
-# 普通导入、启动即加载 93MB avcodec），FfmpegDecoder.cpp 里另有
-# #pragma comment(linker) 双保险，改 DLL 版本时两处一起改。
-set(FFMPEG_DELAYLOAD_OPTIONS
-    "/DELAYLOAD:avcodec-62.dll"
-    "/DELAYLOAD:avformat-62.dll"
-    "/DELAYLOAD:avutil-60.dll"
-    "/DELAYLOAD:swresample-6.dll")
+# 只用头文件，不链接导入库（手动动态加载，理由见上）
+add_library(ffmpeg_headers INTERFACE)
+target_include_directories(ffmpeg_headers INTERFACE "${FFMPEG_ROOT}/include")
 
 
 # ---------------------------------------------------------------------------
@@ -246,8 +230,8 @@ add_library(player_engine STATIC
     src/ui/Theme.h)
 target_include_directories(player_engine PUBLIC src)
 target_link_libraries(player_engine PUBLIC bass bass_fx
-    ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample
     winhttp shell32 ole32)
+target_link_libraries(player_engine PRIVATE ffmpeg_headers)
 
 # ---------------------------------------------------------------------------
 # W0 控制台测试程序（无界面；W1 起主程序为 Win32+D2D 窗口）
@@ -257,7 +241,7 @@ target_link_libraries(player_engine PUBLIC bass bass_fx
 enable_testing()
 add_executable(jt_tests tests/test_main.cpp)
 target_link_libraries(jt_tests PRIVATE player_engine)
-target_link_options(jt_tests PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
+target_link_options(jt_tests PRIVATE "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(jt_tests PRIVATE delayimp)
 add_custom_command(TARGET jt_tests POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -286,7 +270,7 @@ add_executable(JTPlayer WIN32
     src/win32/JTApp.h)
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
     windowscodecs comdlg32 comctl32 dwmapi)
-target_link_options(JTPlayer PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
+target_link_options(JTPlayer PRIVATE "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(JTPlayer PRIVATE delayimp)
 add_custom_command(TARGET JTPlayer POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different

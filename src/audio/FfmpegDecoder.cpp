@@ -1,16 +1,11 @@
 #include "audio/FfmpegDecoder.h"
 
-// FFmpeg 四 DLL 必须 delay-load：只播 MP3/FLAC 时不加载 93MB 的
-// avcodec，启动与内存基线才压得住。CMake 里也有 /DELAYLOAD 选项，
-// 但 W3 产物实测导入表里 FFmpeg 仍是普通导入（只有 bass_fx 生效），
-// 故在引用 FFmpeg 符号的本文件再用 pragma 钉死一遍（MSVC 专有，
-// 链接 delayimp.lib 已在 CMake 里）。
-#if defined(_MSC_VER)
-#pragma comment(linker, "/DELAYLOAD:avcodec-62.dll")
-#pragma comment(linker, "/DELAYLOAD:avformat-62.dll")
-#pragma comment(linker, "/DELAYLOAD:avutil-60.dll")
-#pragma comment(linker, "/DELAYLOAD:swresample-6.dll")
-#endif
+// FFmpeg 四 DLL 手动动态加载（LoadLibrary + GetProcAddress，见下方
+// ffload）：只播 MP3/FLAC 且不读标签时不加载 93MB 的 avcodec，
+// DLL 缺失也不崩溃。原先用 /DELAYLOAD，但 BtbN 的 .lib 是
+// dlltool 生成的导入库，MSVC 链接器对它忽略 /DELAYLOAD
+// （W3/W4 产物实测导入表里 FFmpeg 仍是普通导入、启动即加载），
+// 故改手动加载，exe 导入表里不再出现 FFmpeg。
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -85,6 +80,8 @@ std::wstring toUpperW(std::wstring s)
 
 } // namespace
 
+namespace ffload { bool ensureLoaded(); }
+
 bool ffmpeg::available()
 {
     static const bool ok = [] {
@@ -95,10 +92,113 @@ bool ffmpeg::available()
             if (!fileExists(dir + L'\\' + name))
                 return false;
         }
-        return true;
+        return ffload::ensureLoaded();
     }();
     return ok;
 }
+
+
+// ---------------------------------------------------------------------------
+// FFmpeg 手动动态加载：函数指针表 + 宏把下方 av_*/swr_* 调用转到指针。
+// available() 首次调用时加载四 DLL 并解析全部符号，任一失败返回 false，
+// 调用方（readTags/scanPeaks/open）都先查 available()，不会空指针调用。
+// av_q2d 是头文件内联函数，不在表内。
+// ---------------------------------------------------------------------------
+namespace ffload {
+
+#define FF_API_LIST(X)                                                     \
+    X(avformat_open_input) X(avformat_find_stream_info)                    \
+    X(avformat_close_input) X(avformat_seek_file) X(av_find_best_stream)   \
+    X(av_read_frame) X(avcodec_find_decoder) X(avcodec_alloc_context3)     \
+    X(avcodec_free_context) X(avcodec_parameters_to_context)               \
+    X(avcodec_open2) X(avcodec_descriptor_get) X(avcodec_send_packet)      \
+    X(avcodec_receive_frame) X(avcodec_flush_buffers)                      \
+    X(av_packet_alloc) X(av_packet_free) X(av_packet_unref)                \
+    X(av_frame_alloc) X(av_frame_free) X(av_frame_unref)                   \
+    X(av_channel_layout_default) X(av_channel_layout_uninit)               \
+    X(av_dict_iterate) X(av_get_bytes_per_sample) X(av_log_set_level)      \
+    X(av_rescale_rnd) X(av_sample_fmt_is_planar)                           \
+    X(swr_alloc_set_opts2) X(swr_init) X(swr_convert) X(swr_get_delay)     \
+    X(swr_free)
+
+struct Api {
+#define FF_API_FIELD(name) decltype(&name) name = nullptr;
+    FF_API_LIST(FF_API_FIELD)
+#undef FF_API_FIELD
+};
+
+Api api;
+
+bool load()
+{
+    const std::wstring dir = exeDir();
+    if (dir.empty())
+        return false;
+    HMODULE modules[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        modules[i] = ::LoadLibraryW((dir + L'\\' + kFfmpegDlls[i]).c_str());
+        if (!modules[i])
+            return false;
+    }
+    bool ok = true;
+#define FF_API_RESOLVE(name)                                               \
+    do {                                                                   \
+        for (HMODULE module : modules) {                                   \
+            if (FARPROC proc = ::GetProcAddress(module, #name)) {          \
+                api.name = reinterpret_cast<decltype(&name)>(proc);        \
+                break;                                                     \
+            }                                                              \
+        }                                                                  \
+        if (!api.name)                                                     \
+            ok = false;                                                    \
+    } while (0);
+    FF_API_LIST(FF_API_RESOLVE)
+#undef FF_API_RESOLVE
+    return ok;
+}
+
+bool ensureLoaded()
+{
+    static const bool ok = load(); // 线程安全的一次性加载
+    return ok;
+}
+
+} // namespace ffload
+
+// 下方所有 FFmpeg 调用走函数指针表
+#define avformat_open_input ffload::api.avformat_open_input
+#define avformat_find_stream_info ffload::api.avformat_find_stream_info
+#define avformat_close_input ffload::api.avformat_close_input
+#define avformat_seek_file ffload::api.avformat_seek_file
+#define av_find_best_stream ffload::api.av_find_best_stream
+#define av_read_frame ffload::api.av_read_frame
+#define avcodec_find_decoder ffload::api.avcodec_find_decoder
+#define avcodec_alloc_context3 ffload::api.avcodec_alloc_context3
+#define avcodec_free_context ffload::api.avcodec_free_context
+#define avcodec_parameters_to_context ffload::api.avcodec_parameters_to_context
+#define avcodec_open2 ffload::api.avcodec_open2
+#define avcodec_descriptor_get ffload::api.avcodec_descriptor_get
+#define avcodec_send_packet ffload::api.avcodec_send_packet
+#define avcodec_receive_frame ffload::api.avcodec_receive_frame
+#define avcodec_flush_buffers ffload::api.avcodec_flush_buffers
+#define av_packet_alloc ffload::api.av_packet_alloc
+#define av_packet_free ffload::api.av_packet_free
+#define av_packet_unref ffload::api.av_packet_unref
+#define av_frame_alloc ffload::api.av_frame_alloc
+#define av_frame_free ffload::api.av_frame_free
+#define av_frame_unref ffload::api.av_frame_unref
+#define av_channel_layout_default ffload::api.av_channel_layout_default
+#define av_channel_layout_uninit ffload::api.av_channel_layout_uninit
+#define av_dict_iterate ffload::api.av_dict_iterate
+#define av_get_bytes_per_sample ffload::api.av_get_bytes_per_sample
+#define av_log_set_level ffload::api.av_log_set_level
+#define av_rescale_rnd ffload::api.av_rescale_rnd
+#define av_sample_fmt_is_planar ffload::api.av_sample_fmt_is_planar
+#define swr_alloc_set_opts2 ffload::api.swr_alloc_set_opts2
+#define swr_init ffload::api.swr_init
+#define swr_convert ffload::api.swr_convert
+#define swr_get_delay ffload::api.swr_get_delay
+#define swr_free ffload::api.swr_free
 
 namespace {
 

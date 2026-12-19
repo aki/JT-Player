@@ -25,9 +25,9 @@ Qt Widgets 版在 `qt-rewrite` 分支保留可用，验证通过后再切换默�
   当前行颜色 6 预设+自定义取色、歌词偏移 ±3s、在线歌词开关、音量、
   循环模式、EQ 入口、关于含 BASS 非商用/FFmpeg LGPL 说明）；换肤选择
   （扫描 skins/*.json，切换即时重载 Theme 全窗重绘并记住选择，随包
-  附 default + deepblue 深蓝示例皮肤）。FFmpeg 四 DLL 改为真正的
-  delay-load（CMake 字面量选项 + FfmpegDecoder.cpp pragma 双保险，
-  只播 MP3/FLAC 不加载 avcodec）。
+  附 default + deepblue 深蓝示例皮肤）。FFmpeg 改手动动态加载
+  （BtbN 导入库让 MSVC 忽略 /DELAYLOAD，实测启动即加载 avcodec；
+  现 exe 导入表无 FFmpeg，首次真正调用才 LoadLibrary）。
 - W5 托盘/媒体键/单实例 → W6 打包发布。
 
 ## 构建（Windows x64，MSVC 2022）
@@ -40,7 +40,7 @@ build\Release\jt_tests.exe
 
 - 无 Qt 依赖，不再需要 install-qt / windeployqt；静态 CRT（/MT）。
 - BASS / bassflac / BASS_FX / FFmpeg 构建时下载校验（同 Qt 版），DLL 不入仓；
-  FFmpeg 与 bass_fx 为 delay-load。
+  FFmpeg 手动动态加载、bass_fx 为 delay-load，启动不加载。
 - 手动播放验证：`jt_tests.exe --play <音频文件>`（播 5 秒打印状态）。
 
 ## 授权
