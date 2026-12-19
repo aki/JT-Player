@@ -217,10 +217,11 @@ private slots:
                                             0.2f, 0.8f, 0.0f, -0.4f};
         const auto peaks = visual::waveformPeaks(samples, 2, 2);
         QCOMPARE(int(peaks.size()), 4);
-        QCOMPARE(peaks[0], 1.0);   // L 桶0
-        QCOMPARE(peaks[1], 0.25);  // R 桶0
-        QCOMPARE(peaks[2], 0.2);
-        QCOMPARE(peaks[3], 0.8);
+        // float 采样转 double 后 0.2f != 0.2，须容差比较（曾致 CI 静默失败）
+        QVERIFY(std::abs(peaks[0] - 1.0) < 1e-6);  // L 桶0
+        QVERIFY(std::abs(peaks[1] - 0.25) < 1e-6); // R 桶0
+        QVERIFY(std::abs(peaks[2] - 0.2) < 1e-6);
+        QVERIFY(std::abs(peaks[3] - 0.8) < 1e-6);
         // 单声道 L=R，空输入全零
         const auto mono = visual::waveformPeaks({0.3f, -0.6f}, 1, 1);
         QCOMPARE(mono[0], mono[1]);
@@ -270,5 +271,18 @@ private slots:
     }
 };
 
-QTEST_MAIN(TestPlayerEngine)
+// 自定义 main：QCoreApplication 避免 QGuiApplication 在无显示 CI 上
+// 因平台插件缺失启动失败；默认加 -o -,txt 保证失败输出不被吞。
+int main(int argc, char *argv[])
+{
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QCoreApplication app(argc, argv);
+    TestPlayerEngine tc;
+    QStringList args;
+    for (int i = 0; i < argc; ++i)
+        args << QString::fromLocal8Bit(argv[i]);
+    if (argc < 2)
+        args << "-o" << "-,txt";
+    return QTest::qExec(&tc, args);
+}
 #include "test_player_engine.moc"

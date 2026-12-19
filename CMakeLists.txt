@@ -149,4 +149,6 @@ add_custom_command(TARGET test_player_engine POST_BUILD
             "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll")
-add_test(NAME test_player_engine COMMAND test_player_engine)
+add_test(NAME test_player_engine COMMAND test_player_engine -o -,txt)
+set_tests_properties(test_player_engine PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
