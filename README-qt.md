@@ -1,6 +1,6 @@
 # JT Player — Qt C++ 重写（阶段0）
 
-旧 Electron 版（0.2.5）在 `master` 分支保留；本分支 `qt-rewrite` 按方案清单
+旧 Electron 版（0.2.5）在 `main` 分支保留；本分支 `qt-rewrite` 按方案清单
 （PLAN.md）分阶段重写：Qt 6 + QML 界面，BASS 主引擎，BASS_FX 做 EQ，
 FFmpeg 补格式。只做 Windows x64。
 
