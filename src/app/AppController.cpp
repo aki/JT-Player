@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QStandardPaths>
@@ -27,6 +28,8 @@ AppController::AppController(QObject *parent)
         saveState();
     });
     connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
+    connect(&m_player, &PlayerEngine::eqChanged, this,
+            [this] { m_saveDebounce.start(); }); // 拖滑杆频繁，防抖落盘
     // 歌词跟随曲目：切歌加载同名 .lrc，进度（250ms 定时器/seek）驱动滚动高亮
     connect(&m_player, &PlayerEngine::fileChanged, this, [this] {
         // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长）
@@ -200,6 +203,13 @@ void AppController::saveState() const
     root[QStringLiteral("volume")] = m_player.volume();
     root[QStringLiteral("currentPath")] = m_player.currentPath();
     root[QStringLiteral("position")] = m_player.position();
+    root[QStringLiteral("eqEnabled")] = m_player.eqEnabled();
+    root[QStringLiteral("eqPreset")] = QString::fromLatin1(
+        eq::presets()[m_player.eqPreset()].name);
+    QJsonArray gains;
+    for (int i = 0; i < eq::kBandCount; ++i)
+        gains.append(m_player.eqGain(i));
+    root[QStringLiteral("eqGains")] = gains;
 
     QDir().mkpath(QFileInfo(m_statePath).absolutePath());
     QFile f(m_statePath);
@@ -230,6 +240,18 @@ void AppController::restoreState()
         emit repeatModeChanged();
     }
     m_player.setVolume(root.value(QStringLiteral("volume")).toDouble(0.8));
+    {
+        std::array<double, eq::kBandCount> gains = {0, 0, 0, 0, 0};
+        const QJsonArray arr = root.value(QStringLiteral("eqGains")).toArray();
+        for (int i = 0; i < eq::kBandCount && i < arr.size(); ++i)
+            gains[i] = arr[i].toDouble(0.0);
+        m_player.setEqState(
+            root.value(QStringLiteral("eqEnabled")).toBool(false),
+            eq::presetIndexByName(
+                root.value(QStringLiteral("eqPreset")).toString("FLAT")
+                    .toLatin1().constData()),
+            gains);
+    }
 
     // 断点续播：恢复当前曲并定位到上次位置，暂停状态等用户按播放
     const int cur = m_playlist.currentIndex();

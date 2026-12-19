@@ -101,6 +101,54 @@ if(NOT EXISTS "${BASSFLAC_DLL}")
 endif()
 
 
+
+# ---------------------------------------------------------------------------
+# BASS_FX 2.4（阶段4 EQ）：头文件 third_party/bass_fx/bass_fx.h 入仓；
+# bass_fx.dll/lib 不入仓，构建时从官网下载校验。/DELAYLOAD：真正开 EQ
+# 前不加载，保持低占用；代码先查 eqAvailable()，DLL 缺失不崩溃。
+# 授权：随 BASS，非商业免费，商用需授权。
+# ---------------------------------------------------------------------------
+set(BASSFX_URL "https://www.un4seen.com/files/z/0/bass_fx24.zip")
+set(BASSFX_SHA256 "a4baf602865941963127acb15ed12627d108189f99c2757970432ae7da0366cd")
+set(BASSFX_DL_DIR "${CMAKE_BINARY_DIR}/_deps/bassfx")
+set(BASSFX_ZIP "${BASSFX_DL_DIR}/bass_fx24.zip")
+set(BASSFX_DLL "${BASSFX_DL_DIR}/x64/bass_fx.dll")
+set(BASSFX_LIB "${BASSFX_DL_DIR}/C/x64/bass_fx.lib")
+
+if(NOT EXISTS "${BASSFX_DLL}" OR NOT EXISTS "${BASSFX_LIB}")
+    file(MAKE_DIRECTORY "${BASSFX_DL_DIR}")
+    message(STATUS "下载 BASS_FX: ${BASSFX_URL}")
+    file(DOWNLOAD "${BASSFX_URL}" "${BASSFX_ZIP}"
+        EXPECTED_HASH "SHA256=${BASSFX_SHA256}"
+        STATUS _bassfx_status
+        SHOW_PROGRESS)
+    list(GET _bassfx_status 0 _bassfx_code)
+    list(GET _bassfx_status 1 _bassfx_msg)
+    if(NOT _bassfx_code EQUAL 0)
+        message(FATAL_ERROR
+            "BASS_FX 下载/校验失败（${_bassfx_msg}）。\n"
+            "请手动下载 ${BASSFX_URL} 核对后更新 CMakeLists.txt 中的 "
+            "BASSFX_SHA256，或把 x64/bass_fx.dll 与 C/x64/bass_fx.lib "
+            "放到 ${BASSFX_DL_DIR} 对应位置后重新配置。")
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xf "${BASSFX_ZIP}"
+        WORKING_DIRECTORY "${BASSFX_DL_DIR}"
+        RESULT_VARIABLE _bassfx_extract)
+    if(NOT _bassfx_extract EQUAL 0 OR NOT EXISTS "${BASSFX_DLL}"
+       OR NOT EXISTS "${BASSFX_LIB}")
+        message(FATAL_ERROR
+            "BASS_FX 解压后未找到 x64/bass_fx.dll 或 C/x64/bass_fx.lib，"
+            "官网包结构可能已变化，请检查 ${BASSFX_ZIP} 并调整 CMakeLists.txt。")
+    endif()
+endif()
+
+add_library(bass_fx SHARED IMPORTED)
+set_target_properties(bass_fx PROPERTIES
+    IMPORTED_LOCATION "${BASSFX_DLL}"
+    IMPORTED_IMPLIB "${BASSFX_LIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bass_fx")
+
 # ---------------------------------------------------------------------------
 # FFmpeg（阶段3）：LGPL shared 构建，动态链接。固定 BtbN autobuild 版本，
 # 构建时下载校验哈希，DLL/头文件/lib 不入仓。只用 avformat/avcodec/
@@ -172,6 +220,7 @@ add_library(player_engine STATIC
     src/audio/FfmpegDecoder.cpp
     src/audio/FfmpegDecoder.h
     src/audio/FormatRoute.h
+    src/audio/EqSettings.h
     src/playlist/PlaylistModel.cpp
     src/playlist/PlaylistModel.h
     src/playlist/Track.h
@@ -183,7 +232,7 @@ add_library(player_engine STATIC
     src/lyrics/LyricsModel.h
     src/visual/VisualMath.h)
 target_include_directories(player_engine PUBLIC src)
-target_link_libraries(player_engine PUBLIC Qt6::Core bass
+target_link_libraries(player_engine PUBLIC Qt6::Core bass bass_fx
     ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample)
 
 # ---------------------------------------------------------------------------
@@ -198,14 +247,16 @@ qt_add_executable(jt-player-qt
     src/ui/LyricsWidget.cpp
     src/ui/LyricsWidget.h
     src/ui/MainWindow.cpp
-    src/ui/MainWindow.h)
+    src/ui/MainWindow.h
+    src/ui/EqPanel.cpp
+    src/ui/EqPanel.h)
 target_link_libraries(jt-player-qt PRIVATE
     player_engine Qt6::Gui Qt6::Widgets)
 set_target_properties(jt-player-qt PROPERTIES
     WIN32_EXECUTABLE TRUE
     OUTPUT_NAME "JT Player")
 
-target_link_options(jt-player-qt PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS})
+target_link_options(jt-player-qt PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(jt-player-qt PRIVATE delayimp)
 
 add_custom_command(TARGET jt-player-qt POST_BUILD
@@ -213,7 +264,9 @@ add_custom_command(TARGET jt-player-qt POST_BUILD
             "${BASS_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bassflac.dll"
-    COMMENT "拷贝 bass.dll / bassflac.dll 到输出目录")
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass_fx.dll"
+    COMMENT "拷贝 bass.dll / bassflac.dll / bass_fx.dll 到输出目录")
 foreach(_dll ${FFMPEG_DLLS})
     add_custom_command(TARGET jt-player-qt POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -227,13 +280,15 @@ endforeach()
 enable_testing()
 qt_add_executable(test_player_engine tests/test_player_engine.cpp)
 target_link_libraries(test_player_engine PRIVATE player_engine Qt6::Test)
-target_link_options(test_player_engine PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS})
+target_link_options(test_player_engine PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(test_player_engine PRIVATE delayimp)
 add_custom_command(TARGET test_player_engine POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll")
+            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass_fx.dll")
 foreach(_dll ${FFMPEG_DLLS})
     add_custom_command(TARGET test_player_engine POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different

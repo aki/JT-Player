@@ -9,7 +9,9 @@
 #include <atomic>
 #include <memory>
 
+#include "audio/EqSettings.h"
 #include "audio/FfmpegDecoder.h"
+#include <array>
 
 // 播放引擎：BASS 初始化 + bassflac 插件、打开/播放/暂停/停止、进度/音量、
 // 电平与 FFT 数据。阶段3格式路由：BASS 原生优先，M4A/AAC/Opus/WebM/MP4/
@@ -40,6 +42,8 @@ class PlayerEngine : public QObject
     Q_PROPERTY(QString album READ album NOTIFY fileChanged)
     Q_PROPERTY(QString codecName READ codecName NOTIFY fileChanged)
     Q_PROPERTY(bool usingFfmpeg READ usingFfmpeg NOTIFY fileChanged)
+    Q_PROPERTY(bool eqEnabled READ eqEnabled NOTIFY eqChanged)
+    Q_PROPERTY(int eqPreset READ eqPreset NOTIFY eqChanged)
 
 public:
     enum class State { Stopped, Playing, Paused, Error };
@@ -75,6 +79,14 @@ public:
     QString codecName() const { return m_tags.codecName; }
     const QByteArray &coverData() const { return m_tags.coverData; }
     bool usingFfmpeg() const { return m_usingFfmpeg; }
+    // EQ（阶段4）：5 段参数 EQ，BASS_FX PEAKEQ，切歌自动重挂
+    bool eqEnabled() const { return m_eqEnabled; }
+    int eqPreset() const { return m_eqPreset; }
+    double eqGain(int band) const
+    {
+        return (band >= 0 && band < eq::kBandCount) ? m_eqGains[band] : 0.0;
+    }
+    bool eqAvailable() const; // bass_fx.dll 是否在 exe 旁
 
     static bool isSupportedFile(const QString &path);
     static QStringList supportedExtensions();
@@ -88,6 +100,12 @@ public slots:
     void stop();
     void seek(double seconds);
     void setVolume(double volume);
+    void setEqEnabled(bool enabled);
+    void setEqPreset(int presetIndex);       // 应用预设增益并启用
+    void setEqGain(int band, double db);     // 手动改一段 -> 自定义档
+    void setEqState(bool enabled, int presetIndex,
+                    const std::array<double, eq::kBandCount> &gains); // 恢复持久化
+    void toggleVocal();                      // VOCAL 预设开关
 
     QVariantList getLevels() const;
     QVariantList getFft() const;
@@ -101,6 +119,7 @@ signals:
     void volumeChanged();
     void errorChanged();
     void playbackFinished();
+    void eqChanged();
 
 private:
     void setState(State s);
@@ -111,6 +130,8 @@ private:
     bool openFfmpeg(const QString &path, QString &error);
     bool startFfmpegStream(double startPos);
     void applyTagsAndTelemetry(const QString &path);
+    void applyEq();        // 给当前 stream 挂/更新 5 段 PEAKEQ（无流/DLL 时只记状态）
+    void detachEq();       // 释放流前清句柄（FX 随 stream 释放）
     static void __stdcall endSyncProc(unsigned long handle, unsigned long channel,
                                       unsigned long data, void *user);
 
@@ -138,4 +159,9 @@ private:
     double m_ffBasePos = 0.0;
     std::atomic<unsigned> m_ffGeneration{0};
     QTimer m_timer;
+    bool m_eqEnabled = false;
+    int m_eqPreset = 0;
+    std::array<double, eq::kBandCount> m_eqGains = {0, 0, 0, 0, 0};
+    std::array<unsigned long, eq::kBandCount> m_eqFx = {0, 0, 0, 0, 0};
+    unsigned long m_eqStream = 0; // FX 挂的 stream，防重复挂/挂错流
 };

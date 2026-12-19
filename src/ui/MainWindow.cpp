@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 #include "app/AppController.h"
 #include "audio/WaveformScanner.h"
+#include "ui/EqPanel.h"
 #include "ui/LyricsWidget.h"
 #include "ui/Meters.h"
 #include "ui/Theme.h"
@@ -296,12 +297,10 @@ void MainWindow::buildUi()
     auto *bottom = new QHBoxLayout;
     auto *bottomLeft = new QHBoxLayout;
     auto *bottomRight = new QHBoxLayout;
-    auto *vocalBtn = makeButton(QStringLiteral("VOCAL"));
-    auto *eqBtn = makeButton(QStringLiteral("EQ ON"));
-    vocalBtn->setEnabled(false); // 阶段4 DSP
-    eqBtn->setEnabled(false);
-    bottomLeft->addWidget(vocalBtn);
-    bottomLeft->addWidget(eqBtn);
+    m_vocalBtn = makeButton(QStringLiteral("VOCAL"));
+    m_eqBtn = makeButton(QStringLiteral("EQ OFF"));
+    bottomLeft->addWidget(m_vocalBtn);
+    bottomLeft->addWidget(m_eqBtn);
     m_trackLabel = makeLabel(QStringLiteral("TRACK -- / --"), 11, theme::muted(), false, true);
     m_timeLabel = makeLabel(QStringLiteral("00:00"), 20, theme::signal(), true, true);
     m_rateLabel = makeLabel(QString(), 11, theme::gold(), false, true);
@@ -401,6 +400,31 @@ void MainWindow::connectSignals()
     });
     connect(m_waveform, &WaveformScanner::scanningChanged, this, [this] {
         m_wave->setScanning(m_waveform->scanning());
+    });
+    connect(m_vocalBtn, &QPushButton::clicked, player,
+            &PlayerEngine::toggleVocal);
+    connect(m_eqBtn, &QPushButton::clicked, this, [this] {
+        if (!m_eqPanel)
+            m_eqPanel = new EqPanel(m_app->player(), this);
+        m_eqPanel->show();
+        m_eqPanel->raise();
+        m_eqPanel->activateWindow();
+    });
+    connect(player, &PlayerEngine::eqChanged, this, [this] {
+        PlayerEngine *p = m_app->player();
+        const bool vocal = p->eqEnabled() && p->eqPreset() == 1;
+        m_eqBtn->setText(p->eqEnabled() ? QStringLiteral("EQ ON")
+                                        : QStringLiteral("EQ OFF"));
+        m_eqBtn->setStyleSheet(p->eqEnabled()
+            ? QStringLiteral("QPushButton{background:#1A1D24;color:#3DDBD9;"
+                             "border:1px solid #3DDBD9;border-radius:3px;"
+                             "padding:4px 10px;}")
+            : theme::buttonStyle());
+        m_vocalBtn->setStyleSheet(vocal
+            ? QStringLiteral("QPushButton{background:#4A141C;color:#ECEAE6;"
+                             "border:1px solid #D42B3A;border-radius:3px;"
+                             "padding:4px 10px;}")
+            : theme::buttonStyle());
     });
     m_volume->setValue(int(player->volume() * 100));
     m_waveform->scan(player->currentPath());

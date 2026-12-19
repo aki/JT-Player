@@ -12,6 +12,7 @@
 #include "visual/VisualMath.h"
 
 #include "bass.h"
+#include "bass_fx.h"
 
 PlayerEngine::PlayerEngine(QObject *parent)
     : QObject(parent)
@@ -130,6 +131,7 @@ bool PlayerEngine::startFfmpegStream(double startPos)
         return false;
     m_stream = stream;
     m_ffBasePos = startPos;
+    applyEq(); // FFmpeg push stream 同样挂 EQ
     m_ffNeedsRestart = false;
     BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, float(m_volume));
     BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0,
@@ -217,6 +219,7 @@ bool PlayerEngine::openPath(const QString &path, bool autoplay)
         BASS_ChannelSetSync(m_stream, BASS_SYNC_END, 0,
                             &PlayerEngine::endSyncProc, this);
     }
+    applyEq(); // 切歌自动重挂 EQ（BASS 原生链）
     setError(QString());
     emit fileChanged();
     emit positionChanged();
@@ -237,6 +240,7 @@ void PlayerEngine::play()
         ++m_ffGeneration;
         if (m_decoder)
             m_decoder->stop();
+        detachEq();
         if (m_stream) {
             BASS_StreamFree(m_stream);
             m_stream = 0;
@@ -305,6 +309,7 @@ void PlayerEngine::seek(double seconds)
         ++m_ffGeneration;
         if (m_decoder)
             m_decoder->stop();
+        detachEq();
         if (m_stream) {
             BASS_StreamFree(m_stream);
             m_stream = 0;
@@ -378,6 +383,7 @@ void PlayerEngine::setError(const QString &msg)
 
 void PlayerEngine::releaseStream()
 {
+    detachEq();
     m_timer.stop();
     ++m_ffGeneration;
     if (m_decoder)
@@ -412,6 +418,112 @@ void __stdcall PlayerEngine::endSyncProc(unsigned long, unsigned long,
         self->setState(State::Stopped);
         emit self->playbackFinished();
     }, Qt::QueuedConnection);
+}
+
+
+bool PlayerEngine::eqAvailable() const
+{
+    static const bool ok = QFileInfo::exists(
+        QCoreApplication::applicationDirPath() + QStringLiteral("/bass_fx.dll"));
+    return ok;
+}
+
+void PlayerEngine::detachEq()
+{
+    m_eqFx.fill(0);
+    m_eqStream = 0;
+}
+
+void PlayerEngine::applyEq()
+{
+    if (!m_stream || !m_eqEnabled || !eqAvailable()) {
+        if (!m_eqEnabled && m_stream && m_eqStream == m_stream) {
+            // 关闭 EQ：摘掉当前流上的效果
+            for (unsigned long fx : m_eqFx)
+                if (fx)
+                    BASS_ChannelRemoveFX(m_stream, fx);
+            detachEq();
+        }
+        return;
+    }
+    // 首次真正用 EQ 才触发 delay-load bass_fx.dll（保持低占用）
+    static const bool fxLoaded = [] {
+        return BASS_FX_GetVersion() != 0;
+    }();
+    if (!fxLoaded)
+        return;
+    if (m_eqStream != m_stream) {
+        detachEq();
+        m_eqStream = m_stream;
+    }
+    for (int i = 0; i < eq::kBandCount; ++i) {
+        if (!m_eqFx[i])
+            m_eqFx[i] = BASS_ChannelSetFX(m_stream, BASS_FX_BFX_PEAKEQ, 0);
+        if (!m_eqFx[i])
+            continue;
+        BASS_BFX_PEAKEQ params = {};
+        params.lBand = i;
+        params.fBandwidth = 1.5f; // 约 1.5 倍频程，覆盖相邻频点
+        params.fQ = 0.0f;
+        params.fCenter = float(eq::bandFreqs()[i]);
+        params.fGain = float(m_eqGains[i]);
+        params.lChannel = BASS_BFX_CHANALL;
+        BASS_FXSetParameters(m_eqFx[i], &params);
+    }
+}
+
+void PlayerEngine::setEqEnabled(bool enabled)
+{
+    if (m_eqEnabled == enabled)
+        return;
+    m_eqEnabled = enabled;
+    applyEq();
+    emit eqChanged();
+}
+
+void PlayerEngine::setEqPreset(int presetIndex)
+{
+    const auto &table = eq::presets();
+    if (presetIndex < 0 || presetIndex >= int(table.size()))
+        return;
+    m_eqPreset = presetIndex;
+    if (presetIndex != eq::customPresetIndex())
+        m_eqGains = table[presetIndex].gains;
+    m_eqEnabled = true;
+    applyEq();
+    emit eqChanged();
+}
+
+void PlayerEngine::setEqGain(int band, double db)
+{
+    if (band < 0 || band >= eq::kBandCount)
+        return;
+    m_eqGains[band] = eq::clampGain(db);
+    m_eqPreset = eq::customPresetIndex();
+    m_eqEnabled = true;
+    applyEq();
+    emit eqChanged();
+}
+
+void PlayerEngine::setEqState(bool enabled, int presetIndex,
+                              const std::array<double, eq::kBandCount> &gains)
+{
+    m_eqEnabled = enabled;
+    const auto &table = eq::presets();
+    m_eqPreset = (presetIndex >= 0 && presetIndex < int(table.size()))
+        ? presetIndex : 0;
+    for (int i = 0; i < eq::kBandCount; ++i)
+        m_eqGains[i] = eq::clampGain(gains[i]);
+    applyEq();
+    emit eqChanged();
+}
+
+void PlayerEngine::toggleVocal()
+{
+    if (m_eqEnabled && m_eqPreset == eq::vocalPresetIndex())
+        setEqEnabled(false);
+    else
+        setEqPreset(eq::vocalPresetIndex());
 }
 
 QVariantList PlayerEngine::getSpectrum(int bands) const

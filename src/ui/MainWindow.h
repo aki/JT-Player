@@ -19,6 +19,7 @@ class SpectrumWidget;
 class WaveformWidget;
 class DiscWidget;
 class LyricsWidget;
+class EqPanel;
 
 class MainWindow : public QMainWindow
 {
@@ -75,6 +76,9 @@ private:
     QLabel *m_rateLabel = nullptr;
     QPushButton *m_playBtn = nullptr;
     QPushButton *m_repeatBtn = nullptr;
+    QPushButton *m_vocalBtn = nullptr;
+    QPushButton *m_eqBtn = nullptr;
+    EqPanel *m_eqPanel = nullptr;
     QSlider *m_volume = nullptr;
     QString m_coverKeyLoaded;
     QPixmap m_coverPixmap; // 缩放后封面（<=640），背景/缩略图共用

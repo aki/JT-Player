@@ -6,6 +6,7 @@
 
 #include "app/AppController.h"
 #include "audio/FfmpegDecoder.h"
+#include "audio/EqSettings.h"
 #include "audio/FormatRoute.h"
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
@@ -404,6 +405,49 @@ private slots:
         QCOMPARE(restored.repeatMode(), AppController::RepeatMode::Shuffle);
         QCOMPARE(restored.player()->volume(), 0.33);
     }
+    void eqPresetsAndClamp()
+    {
+        // 5 段频点 60Hz-14kHz
+        QCOMPARE(eq::bandFreqs().front(), 60.0);
+        QCOMPARE(eq::bandFreqs().back(), 14000.0);
+        // 9 档预设，增益都在 ±12 内
+        QCOMPARE(int(eq::presets().size()), 9);
+        for (const auto &p : eq::presets())
+            for (double g : p.gains)
+                QVERIFY(g >= -12.0 && g <= 12.0);
+        // VOCAL 人声：中频抬升、低频压低（旧版映射）
+        const auto &vocal = eq::presets()[eq::vocalPresetIndex()];
+        QVERIFY(vocal.gains[0] < 0);
+        QVERIFY(vocal.gains[1] > 0 && vocal.gains[2] > 0);
+        // 增益钳制
+        QCOMPARE(eq::clampGain(99.0), 12.0);
+        QCOMPARE(eq::clampGain(-99.0), -12.0);
+        QCOMPARE(eq::clampGain(3.5), 3.5);
+        QCOMPARE(eq::presetIndexByName("VOCAL"), eq::vocalPresetIndex());
+        QCOMPARE(eq::presetIndexByName("不存在"), 0);
+    }
+
+    void eqEngineState()
+    {
+        // 无音频设备/无流时 EQ 状态机也要安全（CI）
+        PlayerEngine engine;
+        QVERIFY(!engine.eqEnabled());
+        engine.setEqPreset(eq::vocalPresetIndex());
+        QVERIFY(engine.eqEnabled());
+        QCOMPARE(engine.eqPreset(), eq::vocalPresetIndex());
+        QCOMPARE(engine.eqGain(2), 3.0);
+        engine.toggleVocal(); // 再按 VOCAL 关闭
+        QVERIFY(!engine.eqEnabled());
+        engine.setEqGain(0, 99.0); // 钳制 + 落自定义档 + 自动启用
+        QCOMPARE(engine.eqGain(0), 12.0);
+        QCOMPARE(engine.eqPreset(), eq::customPresetIndex());
+        QVERIFY(engine.eqEnabled());
+        engine.setEqGain(99, 5.0); // 越界段忽略不崩
+        engine.setEqState(false, 0, {0, 0, 0, 0, 0});
+        QVERIFY(!engine.eqEnabled());
+        QCOMPARE(engine.eqGain(0), 0.0);
+    }
+
 };
 
 // 自定义 main：QCoreApplication 避免 QGuiApplication 在无显示 CI 上
