@@ -1,8 +1,27 @@
-# JT Player — Qt C++ 重写（阶段2 + JS 版界面重构）
+# JT Player — Qt C++ 重写（Widgets 自绘版）
 
 旧 Electron 版（0.2.5）在 `main` 分支保留；本分支 `qt-rewrite` 按方案清单
-（PLAN.md）分阶段重写：Qt 6 + QML 界面，BASS 主引擎，BASS_FX 做 EQ，
-FFmpeg 补格式。只做 Windows x64。
+（PLAN.md）分阶段重写：BASS 主引擎，BASS_FX 做 EQ，FFmpeg 补格式。
+只做 Windows x64。
+
+## 界面层换 Qt Widgets 自绘（对标 AIMP 低占用）
+
+QML/Quick 版实测内存约 100MB、CPU 约 5%，与 AIMP（Delphi + BASS，
+约 20MB / 1%）差距大，主因是 QML 场景图。界面层已换为 Qt Widgets
+全自绘（QPainter，AIMP 同路线），引擎/列表/歌词/波形模块不变：
+
+- 去掉 Qml/Quick 依赖，CMake 只留 Core/Gui/Widgets/Test；
+  旧 QML 界面移入 `qml-legacy/` 保留（Main.qml/Theme.qml/VisualItems），
+  不参与构建
+- `src/ui/`：MainWindow（JS 版布局：顶栏/左列表/中央歌词大屏/右 CD 舱+
+  属性表+双表盘+频谱/双 VU 条+波形/底栏播放键居中）、Meters
+  （VU 条/表盘/频谱/波形/旋转碟）、LyricsWidget、Theme 色板
+- 仪表刷新 20fps，仅播放且窗口可见时跑（暂停/最小化/隐藏即停并归零）；
+  静态层（波形/表盘刻度/碟面/歌词背景）缓存 QPixmap，每帧只合成+
+  动态元素，局部 update 只重绘仪表区；封面缩放上限 640
+- 目标占用：内存 30–45MB、CPU 1–2%（待实测确认）
+- 打包：`windeployqt` 不再需要 `--qmldir qml`，产物不再带 QtQuick/Qml
+  相关 DLL 与 qml 目录，体积更小；bass.dll/bassflac.dll 仍需手动带上
 
 ## 阶段2 + 界面重构（按 JS 版截图）
 

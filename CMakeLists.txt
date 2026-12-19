@@ -17,7 +17,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "请使用 x64 工具链配置（cmake -A x64），当前不是 64 位。")
 endif()
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Qml Quick Test)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Test)
 
 # ---------------------------------------------------------------------------
 # BASS 2.4（Un4seen）：头文件在 third_party/bass/bass.h 入仓；
@@ -122,13 +122,18 @@ target_link_libraries(player_engine PUBLIC Qt6::Core bass)
 # ---------------------------------------------------------------------------
 # 主程序
 # ---------------------------------------------------------------------------
+# Widgets 自绘界面（无 QML/Quick）：旧 QML 版在 qml-legacy/ 保留，不参与构建
 qt_add_executable(jt-player-qt
     src/app/main.cpp
-    src/visual/VisualItems.cpp
-    src/visual/VisualItems.h
-    qml/qml.qrc)
+    src/ui/Theme.h
+    src/ui/Meters.cpp
+    src/ui/Meters.h
+    src/ui/LyricsWidget.cpp
+    src/ui/LyricsWidget.h
+    src/ui/MainWindow.cpp
+    src/ui/MainWindow.h)
 target_link_libraries(jt-player-qt PRIVATE
-    player_engine Qt6::Gui Qt6::Qml Qt6::Quick)
+    player_engine Qt6::Gui Qt6::Widgets)
 set_target_properties(jt-player-qt PROPERTIES
     WIN32_EXECUTABLE TRUE
     OUTPUT_NAME "JT Player")
