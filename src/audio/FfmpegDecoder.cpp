@@ -1,13 +1,21 @@
 #include "audio/FfmpegDecoder.h"
 
-#include <QCoreApplication>
-#include <QFileInfo>
-#include <QMap>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cmath>
-#include <vector>
+#include <cwctype>
+#include <map>
+#include <utility>
 
 #include "audio/FormatRoute.h"
+#include "platform/Text.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -16,22 +24,63 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/log.h>
 #include <libavutil/mem.h>
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 }
 
+namespace {
+
 // 与 CMakeLists.txt 中拷贝的 DLL 名保持一致（BtbN lgpl-shared 8.1 包）
-static const char *kFfmpegDlls[] = {
-    "avcodec-62.dll", "avformat-62.dll", "avutil-60.dll", "swresample-6.dll",
+const wchar_t *const kFfmpegDlls[] = {
+    L"avcodec-62.dll", L"avformat-62.dll", L"avutil-60.dll",
+    L"swresample-6.dll",
 };
+
+// exe 所在目录（不带尾部分隔符）；取不到返回空
+std::wstring exeDir()
+{
+    std::vector<wchar_t> buf(MAX_PATH);
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(),
+                                           static_cast<DWORD>(buf.size()));
+        if (n == 0)
+            return std::wstring();
+        if (n < buf.size()) {
+            std::wstring path(buf.data(), n);
+            const std::size_t slash = path.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? std::wstring()
+                                               : path.substr(0, slash);
+        }
+        buf.resize(buf.size() * 2); // 路径超长，扩容重试
+    }
+}
+
+bool fileExists(const std::wstring &path)
+{
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES
+        && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring toUpperW(std::wstring s)
+{
+    for (wchar_t &c : s)
+        c = static_cast<wchar_t>(std::towupper(c));
+    return s;
+}
+
+} // namespace
 
 bool ffmpeg::available()
 {
     static const bool ok = [] {
-        const QString dir = QCoreApplication::applicationDirPath();
-        for (const char *name : kFfmpegDlls) {
-            if (!QFileInfo::exists(dir + QLatin1Char('/') + QLatin1String(name)))
+        const std::wstring dir = exeDir();
+        if (dir.empty())
+            return false;
+        for (const wchar_t *name : kFfmpegDlls) {
+            if (!fileExists(dir + L'\\' + name))
                 return false;
         }
         return true;
@@ -47,19 +96,23 @@ void ensureQuietLog()
         av_log_set_level(AV_LOG_QUIET);
         return true;
     }();
-    Q_UNUSED(once);
+    (void)once;
 }
 
 struct FormatCtx {
     AVFormatContext *fmt = nullptr;
-    ~FormatCtx() { if (fmt) avformat_close_input(&fmt); }
+    ~FormatCtx()
+    {
+        if (fmt)
+            avformat_close_input(&fmt);
+    }
 };
 
-bool openInput(const QString &path, FormatCtx &ctx, int &audioIdx)
+bool openInput(const std::wstring &path, FormatCtx &ctx, int &audioIdx)
 {
     ensureQuietLog();
-    const QByteArray utf8 = path.toUtf8();
-    if (avformat_open_input(&ctx.fmt, utf8.constData(), nullptr, nullptr) < 0)
+    const std::string utf8 = text::wideToUtf8(path);
+    if (avformat_open_input(&ctx.fmt, utf8.c_str(), nullptr, nullptr) < 0)
         return false;
     if (avformat_find_stream_info(ctx.fmt, nullptr) < 0)
         return false;
@@ -68,45 +121,48 @@ bool openInput(const QString &path, FormatCtx &ctx, int &audioIdx)
     return audioIdx >= 0;
 }
 
-QMap<QString, QString> collectTags(AVFormatContext *fmt, AVStream *audio)
+// 标签字典：key 小写化（formatroute::pick* 的约定），值 trim 后非空才收。
+// 容器级先入、流级后入覆盖（流级优先，如 MP4 的 ©nam 在容器、APE 在流）。
+std::map<std::wstring, std::wstring> collectTags(AVFormatContext *fmt,
+                                                 AVStream *audio)
 {
-    QMap<QString, QString> tags;
+    std::map<std::wstring, std::wstring> tags;
     auto merge = [&tags](AVDictionary *dict) {
         const AVDictionaryEntry *e = nullptr;
         while ((e = av_dict_iterate(dict, e)) != nullptr) {
-            const QString key = QString::fromUtf8(e->key).toLower();
-            const QString val = QString::fromUtf8(e->value).trimmed();
-            if (!val.isEmpty())
-                tags.insert(key, val);
+            const std::wstring key = text::toLowerAscii(text::utf8ToWide(e->key));
+            const std::wstring val = text::trim(text::utf8ToWide(e->value));
+            if (!val.empty())
+                tags[key] = val;
         }
     };
     merge(fmt->metadata);
     if (audio)
-        merge(audio->metadata); // 流级标签优先（如 MP4 的 ©nam 在容器、APE 在流）
+        merge(audio->metadata);
     return tags;
 }
 
-void fillTags(AVFormatContext *fmt, int audioIdx, const QString &path,
+void fillTags(AVFormatContext *fmt, int audioIdx, const std::wstring &path,
               bool wantCover, TrackTags &out)
 {
     AVStream *audio = fmt->streams[audioIdx];
-    const QMap<QString, QString> tags = collectTags(fmt, audio);
+    const std::map<std::wstring, std::wstring> tags = collectTags(fmt, audio);
     out.title = formatroute::pickTitle(tags);
     out.artist = formatroute::pickArtist(tags);
     out.album = formatroute::pickAlbum(tags);
 
     const AVCodecParameters *par = audio->codecpar;
     if (const AVCodecDescriptor *desc = avcodec_descriptor_get(par->codec_id))
-        out.codecName = QString::fromLatin1(desc->name);
-    const QString ext = QFileInfo(path).suffix().toLower();
-    out.formatName = ext.toUpper();
+        out.codecName = text::utf8ToWide(desc->name);
+    const std::wstring ext = text::extensionLower(path);
+    out.formatName = toUpperW(ext);
     out.sampleRate = par->sample_rate;
     out.channels = par->ch_layout.nb_channels;
     out.bitDepth = par->bits_per_raw_sample > 0 ? par->bits_per_raw_sample
-                                                 : par->bits_per_coded_sample;
+                                                : par->bits_per_coded_sample;
     if (out.bitDepth > 64)
         out.bitDepth = 0;
-    const int64_t br = fmt->bit_rate > 0 ? fmt->bit_rate : par->bit_rate;
+    const std::int64_t br = fmt->bit_rate > 0 ? fmt->bit_rate : par->bit_rate;
     out.bitrateKbps = br > 0 ? int(br / 1000) : 0;
     if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
         out.duration = double(fmt->duration) / AV_TIME_BASE;
@@ -123,9 +179,9 @@ void fillTags(AVFormatContext *fmt, int audioIdx, const QString &path,
             if ((s->disposition & AV_DISPOSITION_ATTACHED_PIC)
                 && s->attached_pic.size > 0
                 && s->attached_pic.size <= 16 * 1024 * 1024) {
-                out.coverData = QByteArray(
-                    reinterpret_cast<const char *>(s->attached_pic.data),
-                    s->attached_pic.size);
+                out.coverData.assign(
+                    s->attached_pic.data,
+                    s->attached_pic.data + s->attached_pic.size);
                 break;
             }
         }
@@ -152,33 +208,34 @@ struct DecoderCore {
     int outChannels = 2;
     ~DecoderCore()
     {
-        if (frame) av_frame_free(&frame);
-        if (pkt) av_packet_free(&pkt);
-        if (swr) swr_free(&swr);
-        if (codec) avcodec_free_context(&codec);
+        if (frame)
+            av_frame_free(&frame);
+        if (pkt)
+            av_packet_free(&pkt);
+        if (swr)
+            swr_free(&swr);
+        if (codec)
+            avcodec_free_context(&codec);
     }
 };
 
-bool openDecoder(const QString &path, DecoderCore &d, QString &error)
+bool openDecoder(const std::wstring &path, DecoderCore &d, std::wstring &error)
 {
     if (!openInput(path, d.ctx, d.audioIdx)) {
-        error = QStringLiteral("FFmpeg 无法打开文件：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg 无法打开文件：" + text::fileName(path);
         return false;
     }
     AVStream *audio = d.ctx.fmt->streams[d.audioIdx];
     const AVCodec *dec = avcodec_find_decoder(audio->codecpar->codec_id);
     if (!dec) {
-        error = QStringLiteral("FFmpeg 无此编码解码器：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg 无此编码解码器：" + text::fileName(path);
         return false;
     }
     d.codec = avcodec_alloc_context3(dec);
     if (!d.codec
         || avcodec_parameters_to_context(d.codec, audio->codecpar) < 0
         || avcodec_open2(d.codec, dec, nullptr) < 0) {
-        error = QStringLiteral("FFmpeg 解码器初始化失败：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg 解码器初始化失败：" + text::fileName(path);
         return false;
     }
     d.outChannels = d.codec->ch_layout.nb_channels == 1 ? 1 : 2;
@@ -191,8 +248,7 @@ bool openDecoder(const QString &path, DecoderCore &d, QString &error)
         0, nullptr);
     av_channel_layout_uninit(&outLayout);
     if (swrRet < 0 || !d.swr || swr_init(d.swr) < 0) {
-        error = QStringLiteral("FFmpeg 重采样初始化失败：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg 重采样初始化失败：" + text::fileName(path);
         return false;
     }
     d.pkt = av_packet_alloc();
@@ -209,7 +265,7 @@ bool decodeLoop(DecoderCore &d, double startPos,
 {
     AVStream *audio = d.ctx.fmt->streams[d.audioIdx];
     if (startPos > 0.0) {
-        const int64_t ts = int64_t(startPos / av_q2d(audio->time_base));
+        const std::int64_t ts = std::int64_t(startPos / av_q2d(audio->time_base));
         avformat_seek_file(d.ctx.fmt, d.audioIdx, INT64_MIN, ts, ts, 0);
         avcodec_flush_buffers(d.codec);
     }
@@ -233,23 +289,24 @@ bool decodeLoop(DecoderCore &d, double startPos,
         const int inFrames = frame->nb_samples - skipFrames;
         if (inFrames <= 0)
             return true;
-        const int64_t delay = swr_get_delay(d.swr, d.codec->sample_rate);
+        const std::int64_t delay = swr_get_delay(d.swr, d.codec->sample_rate);
         const int outCap = int(av_rescale_rnd(delay + inFrames, d.outRate,
                                               d.codec->sample_rate,
                                               AV_ROUND_UP)) + 64;
         outBuf.resize(std::size_t(outCap) * d.outChannels);
-        uint8_t *outPtr = reinterpret_cast<uint8_t *>(outBuf.data());
+        std::uint8_t *outPtr = reinterpret_cast<std::uint8_t *>(outBuf.data());
         // planar/交织统一走 swr：输入指针按格式取（planar 时每声道一个指针）
-        const uint8_t **inPtrs = const_cast<const uint8_t **>(frame->extended_data);
-        std::vector<const uint8_t *> shifted;
+        const std::uint8_t **inPtrs =
+            const_cast<const std::uint8_t **>(frame->extended_data);
+        std::vector<const std::uint8_t *> shifted;
         if (skipFrames > 0) {
             const bool planar = av_sample_fmt_is_planar(d.codec->sample_fmt);
             const int bps = av_get_bytes_per_sample(d.codec->sample_fmt);
             const int ch = d.codec->ch_layout.nb_channels;
             shifted.resize(std::size_t(ch));
             for (int c = 0; c < ch; ++c) {
-                const uint8_t *base = planar ? frame->extended_data[c]
-                                             : frame->extended_data[0];
+                const std::uint8_t *base = planar ? frame->extended_data[c]
+                                                  : frame->extended_data[0];
                 shifted[std::size_t(c)] = base + std::size_t(skipFrames)
                     * bps * (planar ? 1 : ch);
             }
@@ -299,7 +356,7 @@ bool decodeLoop(DecoderCore &d, double startPos,
     // 冲刷重采样器残留
     for (;;) {
         outBuf.resize(std::size_t(8192) * d.outChannels);
-        uint8_t *outPtr = reinterpret_cast<uint8_t *>(outBuf.data());
+        std::uint8_t *outPtr = reinterpret_cast<std::uint8_t *>(outBuf.data());
         const int got = swr_convert(d.swr, &outPtr, 8192, nullptr, 0);
         if (got <= 0)
             break;
@@ -311,7 +368,7 @@ bool decodeLoop(DecoderCore &d, double startPos,
 
 } // namespace
 
-bool ffmpeg::readTags(const QString &path, TrackTags &out, bool wantCover)
+bool ffmpeg::readTags(const std::wstring &path, TrackTags &out, bool wantCover)
 {
     if (!available())
         return false;
@@ -324,13 +381,13 @@ bool ffmpeg::readTags(const QString &path, TrackTags &out, bool wantCover)
     return true;
 }
 
-QVariantList ffmpeg::scanPeaks(const QString &path, int buckets)
+std::vector<double> ffmpeg::scanPeaks(const std::wstring &path, int buckets)
 {
-    QVariantList result;
+    std::vector<double> result;
     if (!available() || buckets <= 0)
         return result;
     DecoderCore d;
-    QString error;
+    std::wstring error;
     if (!openDecoder(path, d, error))
         return result;
     TrackTags tags;
@@ -354,9 +411,9 @@ QVariantList ffmpeg::scanPeaks(const QString &path, int buckets)
         }
         return true;
     });
-    result.reserve(int(peaks.size()));
+    result.reserve(peaks.size());
     for (double v : peaks)
-        result.append(std::clamp(v, 0.0, 1.0));
+        result.push_back(std::clamp(v, 0.0, 1.0));
     return result;
 }
 
@@ -365,19 +422,17 @@ FfmpegDecoder::~FfmpegDecoder()
     stop();
 }
 
-bool FfmpegDecoder::open(const QString &path, QString &error)
+bool FfmpegDecoder::open(const std::wstring &path, std::wstring &error)
 {
     stop();
     if (!ffmpeg::available()) {
-        error = QStringLiteral("FFmpeg DLL 缺失，无法播放此格式：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg DLL 缺失，无法播放此格式：" + text::fileName(path);
         return false;
     }
     FormatCtx ctx;
     int audioIdx = -1;
     if (!openInput(path, ctx, audioIdx)) {
-        error = QStringLiteral("FFmpeg 无法打开文件：%1")
-                    .arg(QFileInfo(path).fileName());
+        error = L"FFmpeg 无法打开文件：" + text::fileName(path);
         return false;
     }
     m_path = path;
@@ -412,7 +467,7 @@ void FfmpegDecoder::threadMain(double startPos, PcmCallback onPcm,
                                FinishedCallback onFinished)
 {
     DecoderCore d;
-    QString error;
+    std::wstring error;
     bool finishedNaturally = false;
     if (openDecoder(m_path, d, error)) {
         finishedNaturally = decodeLoop(d, startPos, &m_stop, onPcm);

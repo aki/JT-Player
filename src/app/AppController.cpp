@@ -1,98 +1,210 @@
 #include "app/AppController.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QRandomGenerator>
-#include <QVector>
-#include <QStandardPaths>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
-AppController::AppController(QObject *parent)
-    : QObject(parent)
+#include "audio/EqSettings.h"
+#include "platform/Json.h"
+#include "platform/Text.h"
+#include "playlist/Track.h"
+
+namespace {
+
+std::wstring widenAscii(const char *s)
 {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    m_statePath = dir + QStringLiteral("/state.json");
+    std::wstring out;
+    if (s) {
+        for (const char *p = s; *p; ++p)
+            out.push_back(wchar_t(static_cast<unsigned char>(*p)));
+    }
+    return out;
+}
 
-    connect(&m_player, &PlayerEngine::playbackFinished,
-            this, &AppController::onPlaybackFinished);
-    // 标签后台回填会逐首触发 tracksChanged，防抖 2 秒再落盘，避免频繁写 JSON
-    m_saveDebounce.setSingleShot(true);
-    m_saveDebounce.setInterval(2000);
-    connect(&m_saveDebounce, &QTimer::timeout, this, [this] { saveState(); });
-    connect(&m_playlist, &PlaylistModel::tracksChanged, this,
-            [this] { m_saveDebounce.start(); });
-    connect(&m_playlist, &PlaylistModel::currentIndexChanged, this, [this] {
-        emit currentChanged();
-        saveState();
-    });
-    connect(&m_player, &PlayerEngine::volumeChanged, this, [this] { saveState(); });
-    connect(&m_player, &PlayerEngine::eqChanged, this,
-            [this] { m_saveDebounce.start(); }); // 拖滑杆频繁，防抖落盘
-    // 在线歌词结果：填入模型并按当前进度定位；失败降级占位
-    connect(&m_onlineLyrics, &OnlineLyrics::lyricsReady, this,
-            [this](const QString &lrc, const QString &label) {
-                if (m_lyrics.loadFromText(lrc, label))
-                    applyLyricsPosition();
-                else
-                    m_lyrics.setStatusLabel(QStringLiteral("未找到歌词"));
-            });
-    connect(&m_onlineLyrics, &OnlineLyrics::lyricsFailed, this, [this] {
-        if (!m_lyrics.hasLyrics())
-            m_lyrics.setStatusLabel(QStringLiteral("未找到歌词"));
-    });
-    // 歌词跟随曲目：本地 .lrc > 内嵌歌词 > 在线搜索（网易云/QQ，带缓存）
-    connect(&m_player, &PlayerEngine::fileChanged, this, [this] {
-        // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长）
+std::string narrowAscii(const std::wstring &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t c : s)
+        out.push_back(c >= 0 && c < 128 ? char(c) : '?');
+    return out;
+}
+
+// ---- state.json 取值（缺失/类型不符回退默认值，同 Qt 版 toInt/toDouble 语义） ----
+
+double numberField(const json::Value &root, const wchar_t *key, double fallback)
+{
+    const json::Value *v = root.find(key);
+    return v ? v->asNumber() : fallback;
+}
+
+int intField(const json::Value &root, const wchar_t *key, int fallback)
+{
+    const json::Value *v = root.find(key);
+    return v ? int(v->asNumber()) : fallback;
+}
+
+bool boolField(const json::Value &root, const wchar_t *key, bool fallback)
+{
+    const json::Value *v = root.find(key);
+    return v ? v->asBool() : fallback;
+}
+
+std::wstring stringField(const json::Value &root, const wchar_t *key)
+{
+    const json::Value *v = root.find(key);
+    return v ? v->asString() : std::wstring();
+}
+
+} // namespace
+
+AppController::AppController()
+    : m_lastPeriodicSave(std::chrono::steady_clock::now()),
+      m_rng(std::random_device{}()
+            ^ unsigned(std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count()))
+{
+    m_statePath = text::appDataDir() + L"/state.json";
+
+    PlayerEngine::Events playerEvents;
+    playerEvents.onPlaybackFinished = [this] { onPlaybackFinished(); };
+    // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长），歌词跟随曲目：
+    // 本地 .lrc > 内嵌歌词 > 在线搜索（网易云/QQ，带缓存）
+    playerEvents.onFileChanged = [this] {
         m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
                                    m_player.artist(), m_player.album(),
                                    m_player.duration());
         loadLyricsForCurrent();
-        emit currentChanged();
-    });
-    connect(&m_player, &PlayerEngine::positionChanged, this,
-            [this] { applyLyricsPosition(); });
+        if (m_events.onCurrentChanged)
+            m_events.onCurrentChanged();
+    };
+    playerEvents.onPositionChanged = [this] { applyLyricsPosition(); };
+    playerEvents.onVolumeChanged = [this] { saveState(); };
+    // 拖 EQ 滑杆频繁，防抖落盘
+    playerEvents.onEqChanged = [this] { scheduleSaveDebounce(); };
+    m_player.setEvents(std::move(playerEvents));
 
-    // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多
-    m_saveTimer.setInterval(5000);
-    connect(&m_saveTimer, &QTimer::timeout, this, [this] {
-        if (m_player.playing())
-            saveState();
-    });
-    m_saveTimer.start();
+    PlaylistModel::Events playlistEvents;
+    // 标签后台回填会逐首触发 tracksChanged，防抖 2 秒再落盘，避免频繁写 JSON
+    playlistEvents.onTracksChanged = [this] { scheduleSaveDebounce(); };
+    playlistEvents.onCurrentChanged = [this] {
+        if (m_events.onCurrentChanged)
+            m_events.onCurrentChanged();
+        saveState();
+    };
+    // 后台标签扫描线程回调：只置标志，tick() 在调用方线程真正回填
+    playlistEvents.onTagUpdatesPending = [this] {
+        m_tagUpdatesPending.store(true, std::memory_order_release);
+    };
+    m_playlist.setEvents(std::move(playlistEvents));
+
+    // 在线歌词结果在后台线程触发：只暂存，tick() 时在调用方线程填入模型
+    OnlineLyrics::Events onlineEvents;
+    onlineEvents.onReady = [this](const std::wstring &lrc,
+                                  const std::wstring &label) {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        m_pendingLyrics = std::make_pair(lrc, label);
+        m_pendingSeq = m_onlineSeq.load(std::memory_order_acquire);
+        m_pendingFailed = false;
+    };
+    onlineEvents.onFailed = [this] {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        m_pendingLyrics.reset();
+        m_pendingSeq = m_onlineSeq.load(std::memory_order_acquire);
+        m_pendingFailed = true;
+    };
+    m_onlineLyrics.setEvents(std::move(onlineEvents));
 }
 
 AppController::~AppController()
 {
+    // 先停在线歌词线程，后台回调不再触碰本对象成员；再存断点
+    m_onlineLyrics.shutdown();
     saveState();
 }
 
-QString AppController::currentTitle() const
+void AppController::tick()
 {
-    // 优先 FFmpeg 标签标题，其次列表标题（可能已回填），最后文件名
-    if (!m_player.title().isEmpty())
+    m_player.tick(); // 引擎位置更新/结束检测（可能同步触发上面接的事件）
+    if (m_tagUpdatesPending.exchange(false, std::memory_order_acquire))
+        m_playlist.processPendingTagUpdates(); // 后台标签结果回填
+    drainPendingOnlineLyrics();
+    applyLyricsPosition();
+
+    const auto now = std::chrono::steady_clock::now();
+    if (m_savePending && now >= m_saveDeadline) {
+        m_savePending = false;
+        saveState();
+    }
+    // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多（Qt 版 m_saveTimer）
+    if (now - m_lastPeriodicSave >= std::chrono::seconds(5)) {
+        m_lastPeriodicSave = now;
+        if (m_player.playing())
+            saveState();
+    }
+}
+
+void AppController::scheduleSaveDebounce() const
+{
+    // 每次触发重新计时（同 QTimer::start 重启单次定时器）
+    m_savePending = true;
+    m_saveDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+}
+
+void AppController::drainPendingOnlineLyrics()
+{
+    std::optional<std::pair<std::wstring, std::wstring>> ready;
+    bool failed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        if (m_pendingSeq != m_onlineSeq.load(std::memory_order_acquire)) {
+            m_pendingLyrics.reset(); // 已切歌，旧结果丢弃
+            m_pendingFailed = false;
+            return;
+        }
+        ready = std::move(m_pendingLyrics);
+        m_pendingLyrics.reset();
+        failed = m_pendingFailed;
+        m_pendingFailed = false;
+    }
+    if (ready) {
+        if (m_lyrics.loadFromText(ready->first, ready->second))
+            applyLyricsPosition();
+        else
+            m_lyrics.setStatusLabel(L"未找到歌词");
+    } else if (failed && !m_lyrics.hasLyrics()) {
+        m_lyrics.setStatusLabel(L"未找到歌词");
+    }
+}
+
+std::wstring AppController::currentTitle() const
+{
+    // 优先引擎标签标题，其次列表标题（可能已回填），最后文件名
+    if (!m_player.title().empty())
         return m_player.title();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    return t.title.isEmpty() && !m_player.fileName().isEmpty()
-        ? QFileInfo(m_player.fileName()).completeBaseName() : t.title;
+    return t.title.empty() && !m_player.fileName().empty()
+        ? text::baseName(m_player.fileName()) : t.title;
 }
 
-QString AppController::currentArtist() const
+std::wstring AppController::currentArtist() const
 {
-    if (!m_player.artist().isEmpty())
+    if (!m_player.artist().empty())
         return m_player.artist();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    return t.artist.isEmpty() ? m_lyrics.artist() : t.artist;
+    return t.artist.empty() ? m_lyrics.artist() : t.artist;
 }
 
-QString AppController::currentAlbum() const
+std::wstring AppController::currentAlbum() const
 {
-    if (!m_player.album().isEmpty())
+    if (!m_player.album().empty())
         return m_player.album();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
-    return t.album.isEmpty() ? m_lyrics.album() : t.album;
+    return t.album.empty() ? m_lyrics.album() : t.album;
 }
 
 void AppController::setRepeatMode(RepeatMode mode)
@@ -100,7 +212,8 @@ void AppController::setRepeatMode(RepeatMode mode)
     if (m_repeat == mode)
         return;
     m_repeat = mode;
-    emit repeatModeChanged();
+    if (m_events.onRepeatModeChanged)
+        m_events.onRepeatModeChanged();
     saveState();
 }
 
@@ -115,24 +228,30 @@ void AppController::cycleRepeatMode()
 
 void AppController::applyLyricsPosition()
 {
-    m_lyrics.setPosition(m_player.position() + m_lyricsOffsetMs / 1000.0);
+    m_lyrics.setPosition(m_player.positionNow() + m_lyricsOffsetMs / 1000.0);
 }
 
 void AppController::loadLyricsForCurrent()
 {
     m_onlineLyrics.cancel(); // 丢弃上一首/上次的在途搜索
+    m_onlineSeq.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        m_pendingLyrics.reset();
+        m_pendingFailed = false;
+    }
     const bool local = m_lyrics.loadForTrack(m_player.currentPath());
     if (!local) {
-        const QString embedded = m_player.embeddedLyrics();
-        const bool hasEmbedded = !embedded.trimmed().isEmpty()
-            && m_lyrics.loadFromText(embedded, QStringLiteral("内嵌歌词"));
+        const std::wstring embedded = m_player.embeddedLyrics();
+        const bool hasEmbedded = !text::trim(embedded).empty()
+            && m_lyrics.loadFromText(embedded, L"内嵌歌词");
         if (!hasEmbedded) {
             m_lyrics.clear();
             if (m_onlineLyricsEnabled) {
-                m_lyrics.setStatusLabel(QStringLiteral("搜索歌词…"));
+                m_lyrics.setStatusLabel(L"搜索歌词…");
                 m_onlineLyrics.fetch(currentTitle(), currentArtist());
             } else {
-                m_lyrics.setStatusLabel(QStringLiteral("在线歌词已关闭"));
+                m_lyrics.setStatusLabel(L"在线歌词已关闭");
             }
         }
     }
@@ -141,32 +260,35 @@ void AppController::loadLyricsForCurrent()
 
 void AppController::setLyricsFontSize(int px)
 {
-    px = qBound(14, px, 40);
+    px = std::clamp(px, 14, 40);
     if (m_lyricsFontSize == px)
         return;
     m_lyricsFontSize = px;
-    emit settingsChanged();
-    m_saveDebounce.start();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
+    scheduleSaveDebounce();
 }
 
-void AppController::setLyricsColor(const QString &color)
+void AppController::setLyricsColor(const std::wstring &color)
 {
-    if (color.isEmpty() || m_lyricsColor == color)
+    if (color.empty() || m_lyricsColor == color)
         return;
     m_lyricsColor = color;
-    emit settingsChanged();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
     saveState();
 }
 
 void AppController::setLyricsOffsetMs(int ms)
 {
-    ms = qBound(-5000, ms, 5000);
+    ms = std::clamp(ms, -5000, 5000);
     if (m_lyricsOffsetMs == ms)
         return;
     m_lyricsOffsetMs = ms;
     applyLyricsPosition(); // 立即按新偏移定位当前行
-    emit settingsChanged();
-    m_saveDebounce.start();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
+    scheduleSaveDebounce();
 }
 
 void AppController::setOnlineLyricsEnabled(bool enabled)
@@ -174,10 +296,11 @@ void AppController::setOnlineLyricsEnabled(bool enabled)
     if (m_onlineLyricsEnabled == enabled)
         return;
     m_onlineLyricsEnabled = enabled;
-    emit settingsChanged();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
     saveState();
     // 当前曲没歌词时立即按新开关重走一遍（开=搜索，关=取消并提示）
-    if (!m_player.currentPath().isEmpty() && !m_lyrics.hasLyrics())
+    if (!m_player.currentPath().empty() && !m_lyrics.hasLyrics())
         loadLyricsForCurrent();
 }
 
@@ -190,10 +313,11 @@ int AppController::nextIndex(bool manual) const
     if (!manual && m_repeat == RepeatMode::RepeatOne && cur >= 0)
         return cur;
     if (m_repeat == RepeatMode::Shuffle && n > 1) {
-        int pick = cur;
-        while (pick == cur)
-            pick = int(QRandomGenerator::global()->bounded(n));
-        return pick;
+        std::uniform_int_distribution<int> pick(0, n - 1);
+        int idx = cur;
+        while (idx == cur)
+            idx = pick(m_rng);
+        return idx;
     }
     if (cur < 0)
         return 0;
@@ -214,7 +338,7 @@ int AppController::previousIndex() const
 void AppController::playAtIndex(int sourceIndex)
 {
     const Track t = m_playlist.trackAt(sourceIndex);
-    if (t.path.isEmpty())
+    if (t.path.empty())
         return;
     m_playlist.setCurrentIndex(sourceIndex);
     m_player.openPath(t.path, true);
@@ -233,7 +357,7 @@ void AppController::playNext()
 void AppController::playPrevious()
 {
     // 播放超过 3 秒时「上一首」先回到本曲开头（常见播放器行为）
-    if (m_player.position() > 3.0 && m_playlist.currentIndex() >= 0) {
+    if (m_player.positionNow() > 3.0 && m_playlist.currentIndex() >= 0) {
         m_player.seek(0.0);
         return;
     }
@@ -242,17 +366,18 @@ void AppController::playPrevious()
 
 void AppController::togglePlayPause()
 {
-    if (m_player.fileName().isEmpty() && m_playlist.totalCount() > 0) {
-        playAtIndex(m_playlist.currentIndex() >= 0 ? m_playlist.currentIndex() : 0);
+    if (m_player.fileName().empty() && m_playlist.totalCount() > 0) {
+        playAtIndex(m_playlist.currentIndex() >= 0 ? m_playlist.currentIndex()
+                                                   : 0);
         return;
     }
     m_player.togglePlayPause();
 }
 
-void AppController::addFilesAndPlay(const QList<QUrl> &urls)
+void AppController::addPathsAndPlay(const std::vector<std::wstring> &paths)
 {
     const int before = m_playlist.totalCount();
-    m_playlist.addFiles(urls);
+    m_playlist.addPaths(paths);
     if (m_playlist.totalCount() > before)
         playAtIndex(before); // 播刚加入的第一首
 }
@@ -276,28 +401,29 @@ void AppController::saveState() const
     if (m_restoring)
         return; // 恢复中途的信号不能覆盖还没读完的断点
     m_playlist.save();
-    QJsonObject root;
-    root[QStringLiteral("version")] = 1;
-    root[QStringLiteral("repeatMode")] = int(m_repeat);
-    root[QStringLiteral("volume")] = m_player.volume();
-    root[QStringLiteral("currentPath")] = m_player.currentPath();
-    root[QStringLiteral("position")] = m_player.position();
-    root[QStringLiteral("eqEnabled")] = m_player.eqEnabled();
-    root[QStringLiteral("eqPreset")] = QString::fromLatin1(
-        eq::presets()[m_player.eqPreset()].name);
-    QJsonArray gains;
-    for (int i = 0; i < eq::kBandCount; ++i)
-        gains.append(m_player.eqGain(i));
-    root[QStringLiteral("eqGains")] = gains;
-    root[QStringLiteral("lyricsFontSize")] = m_lyricsFontSize;
-    root[QStringLiteral("lyricsColor")] = m_lyricsColor;
-    root[QStringLiteral("lyricsOffsetMs")] = m_lyricsOffsetMs;
-    root[QStringLiteral("onlineLyricsEnabled")] = m_onlineLyricsEnabled;
 
-    QDir().mkpath(QFileInfo(m_statePath).absolutePath());
-    QFile f(m_statePath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    // 字段与 Qt 版 state.json 一致（version 1），旧文件可直接互读
+    json::Value root = json::Value::object();
+    root.set(L"version", json::Value(1));
+    root.set(L"repeatMode", json::Value(int(m_repeat)));
+    root.set(L"volume", json::Value(m_player.volume()));
+    root.set(L"currentPath", json::Value(m_player.currentPath()));
+    root.set(L"position", json::Value(m_player.positionNow()));
+    root.set(L"eqEnabled", json::Value(m_player.eqEnabled()));
+    const int preset = std::clamp(m_player.eqPreset(), 0,
+                                  int(eq::presets().size()) - 1);
+    root.set(L"eqPreset", json::Value(widenAscii(eq::presets()[preset].name)));
+    json::Value gains = json::Value::array();
+    for (int i = 0; i < eq::kBandCount; ++i)
+        gains.push(json::Value(m_player.eqGain(i)));
+    root.set(L"eqGains", gains);
+    root.set(L"lyricsFontSize", json::Value(m_lyricsFontSize));
+    root.set(L"lyricsColor", json::Value(m_lyricsColor));
+    root.set(L"lyricsOffsetMs", json::Value(m_lyricsOffsetMs));
+    root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
+
+    // writeFileBytes 自动建父目录
+    text::writeFileBytes(m_statePath, json::stringify(root));
 }
 
 void AppController::restoreState()
@@ -305,63 +431,67 @@ void AppController::restoreState()
     m_restoring = true;
     m_playlist.load();
 
-    QFile f(m_statePath);
-    if (!f.open(QIODevice::ReadOnly)) {
+    std::vector<std::uint8_t> bytes;
+    if (!text::readFileBytes(m_statePath, bytes)) {
         m_restoring = false;
         return;
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject()) {
+    const auto doc =
+        json::parse(std::string(bytes.begin(), bytes.end()));
+    if (!doc) {
         m_restoring = false;
         return;
     }
-    const QJsonObject root = doc.object();
+    const json::Value &root = *doc;
 
-    const int mode = root.value(QStringLiteral("repeatMode")).toInt(0);
+    const int mode = intField(root, L"repeatMode", 0);
     if (mode >= 0 && mode <= 2) {
         m_repeat = RepeatMode(mode);
-        emit repeatModeChanged();
+        if (m_events.onRepeatModeChanged)
+            m_events.onRepeatModeChanged();
     }
-    m_player.setVolume(root.value(QStringLiteral("volume")).toDouble(0.8));
+    m_player.setVolume(numberField(root, L"volume", 0.8));
     {
         // 旧 5 段增益自动迁移到 9 段（对数频率插值）
-        const QJsonArray arr = root.value(QStringLiteral("eqGains")).toArray();
-        QVector<double> saved;
-        for (const QJsonValue &v : arr)
-            saved.append(v.toDouble(0.0));
+        std::vector<double> saved;
+        if (const json::Value *arr = root.find(L"eqGains")) {
+            for (const json::Value &v : arr->asArray())
+                saved.push_back(v.asNumber());
+        }
         const std::array<double, eq::kBandCount> gains =
-            eq::migrateGains(saved.constData(), int(saved.size()));
-        m_player.setEqState(
-            root.value(QStringLiteral("eqEnabled")).toBool(false),
-            eq::presetIndexByName(
-                root.value(QStringLiteral("eqPreset")).toString("FLAT")
-                    .toLatin1().constData()),
-            gains);
+            eq::migrateGains(saved.data(), int(saved.size()));
+        std::wstring presetName = stringField(root, L"eqPreset");
+        if (presetName.empty())
+            presetName = L"FLAT";
+        m_player.setEqState(boolField(root, L"eqEnabled", false),
+                            eq::presetIndexByName(
+                                narrowAscii(presetName).c_str()),
+                            gains);
     }
 
-    m_lyricsFontSize = qBound(14,
-        root.value(QStringLiteral("lyricsFontSize")).toInt(24), 40);
-    const QString color =
-        root.value(QStringLiteral("lyricsColor")).toString();
-    if (!color.isEmpty())
+    m_lyricsFontSize =
+        std::clamp(intField(root, L"lyricsFontSize", 24), 14, 40);
+    const std::wstring color = stringField(root, L"lyricsColor");
+    if (!color.empty())
         m_lyricsColor = color;
-    m_lyricsOffsetMs = qBound(-5000,
-        root.value(QStringLiteral("lyricsOffsetMs")).toInt(0), 5000);
-    m_onlineLyricsEnabled =
-        root.value(QStringLiteral("onlineLyricsEnabled")).toBool(true);
-    emit settingsChanged();
+    m_lyricsOffsetMs =
+        std::clamp(intField(root, L"lyricsOffsetMs", 0), -5000, 5000);
+    m_onlineLyricsEnabled = boolField(root, L"onlineLyricsEnabled", true);
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
 
     // 断点续播：恢复当前曲并定位到上次位置，暂停状态等用户按播放
     const int cur = m_playlist.currentIndex();
     const Track t = m_playlist.trackAt(cur);
-    const QString savedPath = root.value(QStringLiteral("currentPath")).toString();
-    if (!t.path.isEmpty() && t.path == savedPath) {
+    const std::wstring savedPath = stringField(root, L"currentPath");
+    if (!t.path.empty() && t.path == savedPath) {
         if (m_player.openPath(t.path, false)) {
-            const double pos = root.value(QStringLiteral("position")).toDouble(0.0);
+            const double pos = numberField(root, L"position", 0.0);
             if (pos > 0.0 && pos < m_player.duration())
                 m_player.seek(pos);
         }
     }
     m_restoring = false;
-    emit currentChanged();
+    if (m_events.onCurrentChanged)
+        m_events.onCurrentChanged();
 }

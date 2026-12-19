@@ -1,84 +1,71 @@
 #pragma once
-
-#include <QByteArray>
-#include <QObject>
-#include <QString>
-#include <QTimer>
-#include <QUrl>
-#include <QVariantList>
+// 播放引擎（Win32 版，剥离自 Qt 版）：BASS 初始化 + bassflac 插件、
+// 打开/播放/暂停/停止、进度/音量、电平与 FFT 数据。格式路由：BASS 原生
+// 优先，M4A/AAC/Opus/WebM/MP4/WMA/APE/DSD 等走 FFmpeg 解码喂 BASS push
+// stream（VU/频谱/EQ 同一条链）；BASS 打开失败自动回退 FFmpeg。
+// 标签/内嵌封面由 FFmpeg 读取。内部字符串统一 std::wstring。
+//
+// 线程约定：除 BASS 结束同步回调外，所有方法与事件回调都在调用方线程
+// （UI 线程）执行。原版 QTimer(250ms) 改为 tick()：调用方以 20–30fps
+// （或至少约 4fps）调用，更新 position 并发 onPositionChanged，同时在
+// tick 里处理 BASS 线程置位的“播放结束”标志（发 onPlaybackFinished），
+// 因此窗口存活期间应持续调用 tick()，哪怕暂停/最小化时降频。
+#include <array>
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "audio/EqSettings.h"
 #include "audio/FfmpegDecoder.h"
-#include <array>
 
-// 播放引擎：BASS 初始化 + bassflac 插件、打开/播放/暂停/停止、进度/音量、
-// 电平与 FFT 数据。阶段3格式路由：BASS 原生优先，M4A/AAC/Opus/WebM/MP4/
-// WMA/APE/DSD 等走 FFmpeg 解码喂 BASS push stream（VU/频谱/EQ 同一条链）；
-// BASS 打开失败自动回退 FFmpeg。标签/内嵌封面由 FFmpeg 读取。
-class PlayerEngine : public QObject
-{
-    Q_OBJECT
-    Q_PROPERTY(State state READ state NOTIFY stateChanged)
-    Q_PROPERTY(bool playing READ playing NOTIFY stateChanged)
-    Q_PROPERTY(QString fileName READ fileName NOTIFY fileChanged)
-    Q_PROPERTY(QString currentPath READ currentPath NOTIFY fileChanged)
-    Q_PROPERTY(double position READ position NOTIFY positionChanged)
-    Q_PROPERTY(double duration READ duration NOTIFY fileChanged)
-    Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
-    Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
-    Q_PROPERTY(bool flacPluginLoaded READ flacPluginLoaded NOTIFY fileChanged)
-    Q_PROPERTY(int sampleRate READ sampleRate NOTIFY fileChanged)
-    Q_PROPERTY(int channels READ channels NOTIFY fileChanged)
-    Q_PROPERTY(int bitrateKbps READ bitrateKbps NOTIFY fileChanged)
-    Q_PROPERTY(QString formatName READ formatName NOTIFY fileChanged)
-    Q_PROPERTY(bool lossless READ lossless NOTIFY fileChanged)
-    Q_PROPERTY(QString coverPath READ coverPath NOTIFY fileChanged)
-    Q_PROPERTY(QUrl coverUrl READ coverUrl NOTIFY fileChanged)
-    Q_PROPERTY(int bitDepth READ bitDepth NOTIFY fileChanged)
-    Q_PROPERTY(QString title READ title NOTIFY fileChanged)
-    Q_PROPERTY(QString artist READ artist NOTIFY fileChanged)
-    Q_PROPERTY(QString album READ album NOTIFY fileChanged)
-    Q_PROPERTY(QString codecName READ codecName NOTIFY fileChanged)
-    Q_PROPERTY(bool usingFfmpeg READ usingFfmpeg NOTIFY fileChanged)
-    Q_PROPERTY(bool eqEnabled READ eqEnabled NOTIFY eqChanged)
-    Q_PROPERTY(int eqPreset READ eqPreset NOTIFY eqChanged)
-
+class PlayerEngine {
 public:
     enum class State { Stopped, Playing, Paused, Error };
-    Q_ENUM(State)
 
-    explicit PlayerEngine(QObject *parent = nullptr);
-    ~PlayerEngine() override;
+    // 事件回调（原 Qt signals 的替代）；未设置的回调直接跳过。
+    // 全部在调用方线程触发（onPlaybackFinished 在 tick() 里触发）。
+    struct Events {
+        std::function<void()> onStateChanged;
+        std::function<void()> onFileChanged;
+        std::function<void()> onPositionChanged;
+        std::function<void()> onVolumeChanged;
+        std::function<void()> onErrorChanged;
+        std::function<void()> onPlaybackFinished;
+        std::function<void()> onEqChanged;
+    };
+    void setEvents(Events events) { m_events = std::move(events); }
+
+    PlayerEngine();
+    ~PlayerEngine();
+    PlayerEngine(const PlayerEngine &) = delete;
+    PlayerEngine &operator=(const PlayerEngine &) = delete;
 
     State state() const { return m_state; }
     bool playing() const { return m_state == State::Playing; }
-    QString fileName() const { return m_fileName; }
-    QString currentPath() const { return m_currentPath; }
+    const std::wstring &fileName() const { return m_fileName; }
+    const std::wstring &currentPath() const { return m_currentPath; }
     double position() const { return m_position; }
     double duration() const { return m_duration; }
     double volume() const { return m_volume; }
-    QString errorString() const { return m_error; }
+    const std::wstring &errorString() const { return m_error; }
     bool flacPluginLoaded() const { return m_flacPlugin != 0; }
     bool bassReady() const { return m_bassReady; }
     int sampleRate() const { return m_sampleRate; }
     int channels() const { return m_channels; }
     int bitrateKbps() const { return m_bitrateKbps; }
-    QString formatName() const { return m_formatName; }
+    const std::wstring &formatName() const { return m_formatName; }
     bool lossless() const { return m_lossless; }
-    QString coverPath() const { return m_coverPath; }
-    QUrl coverUrl() const
-    {
-        return m_coverPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_coverPath);
-    }
+    const std::wstring &coverPath() const { return m_coverPath; }
     int bitDepth() const { return m_bitDepth; }
-    QString title() const { return m_tags.title; }
-    QString artist() const { return m_tags.artist; }
-    QString album() const { return m_tags.album; }
-    QString codecName() const { return m_tags.codecName; }
-    const QByteArray &coverData() const { return m_tags.coverData; }
-    QString embeddedLyrics() const { return m_tags.lyrics; }
+    const std::wstring &title() const { return m_tags.title; }
+    const std::wstring &artist() const { return m_tags.artist; }
+    const std::wstring &album() const { return m_tags.album; }
+    const std::wstring &codecName() const { return m_tags.codecName; }
+    const std::vector<std::uint8_t> &coverData() const { return m_tags.coverData; }
+    const std::wstring &embeddedLyrics() const { return m_tags.lyrics; }
     bool usingFfmpeg() const { return m_usingFfmpeg; }
     // EQ：9 段参数 EQ，BASS_FX PEAKEQ，切歌自动重挂
     bool eqEnabled() const { return m_eqEnabled; }
@@ -89,12 +76,10 @@ public:
     }
     bool eqAvailable() const; // bass_fx.dll 是否在 exe 旁
 
-    static bool isSupportedFile(const QString &path);
-    static QStringList supportedExtensions();
+    static bool isSupportedFile(const std::wstring &path);
+    static std::vector<std::wstring> supportedExtensions();
 
-public slots:
-    bool openFile(const QUrl &url);
-    bool openPath(const QString &path, bool autoplay = true);
+    bool openPath(const std::wstring &path, bool autoplay = true);
     void play();
     void pause();
     void togglePlayPause();
@@ -102,56 +87,55 @@ public slots:
     void seek(double seconds);
     void setVolume(double volume);
     void setEqEnabled(bool enabled);
-    void setEqPreset(int presetIndex);       // 应用预设增益并启用
-    void setEqGain(int band, double db);     // 手动改一段 -> 自定义档
+    void setEqPreset(int presetIndex);   // 应用预设增益并启用
+    void setEqGain(int band, double db); // 手动改一段 -> 自定义档
     void setEqState(bool enabled, int presetIndex,
                     const std::array<double, eq::kBandCount> &gains); // 恢复持久化
-    void toggleVocal();                      // VOCAL 预设开关
+    void toggleVocal();                  // VOCAL 预设开关
 
-    QVariantList getLevels() const;
-    QVariantList getFft() const;
-    QVariantList getSpectrum(int bands = 32) const;
+    // 调用方节拍（替代原 QTimer）：处理播放结束标志；播放/暂停期间
+    // （原 timer 运行期间）刷新 position 并发 onPositionChanged。
+    void tick();
+
+    std::array<double, 2> getLevels() const;
+    std::vector<float> getFft() const; // 512 个 FFT 幅度 bin
+    std::vector<double> getSpectrum(int bands = 32) const;
     double positionNow() const;
-
-signals:
-    void stateChanged();
-    void fileChanged();
-    void positionChanged();
-    void volumeChanged();
-    void errorChanged();
-    void playbackFinished();
-    void eqChanged();
 
 private:
     void setState(State s);
-    void setError(const QString &msg);
+    void setError(const std::wstring &msg);
     void releaseStream();
     void updatePosition();
-    bool openBass(const QString &path);
-    bool openFfmpeg(const QString &path, QString &error);
+    void handlePlaybackEnd(); // tick() 内处理 BASS 结束同步
+    bool openBass(const std::wstring &path);
+    bool openFfmpeg(const std::wstring &path, std::wstring &error);
     bool startFfmpegStream(double startPos);
-    void applyTagsAndTelemetry(const QString &path);
-    void applyEq();        // 给当前 stream 挂/更新 9 段 PEAKEQ（无流/DLL 时只记状态）
-    void detachEq();       // 释放流前清句柄（FX 随 stream 释放）
+    void applyTagsAndTelemetry(const std::wstring &path);
+    void applyEq();   // 给当前 stream 挂/更新 9 段 PEAKEQ（无流/DLL 时只记状态）
+    void detachEq();  // 释放流前清句柄（FX 随 stream 释放）
+    // BASS 同步回调在 BASS 线程执行：只置原子标志，真正的结束处理在 tick()。
     static void __stdcall endSyncProc(unsigned long handle, unsigned long channel,
                                       unsigned long data, void *user);
 
-    unsigned long m_stream = 0;
+    Events m_events;
+    // 原子：endSyncProc 在 BASS 线程读它核对是否仍是当前流
+    std::atomic<unsigned long> m_stream{0};
     unsigned long m_flacPlugin = 0;
     bool m_bassReady = false;
     State m_state = State::Stopped;
-    QString m_fileName;
-    QString m_currentPath;
-    QString m_error;
+    std::wstring m_fileName;
+    std::wstring m_currentPath;
+    std::wstring m_error;
     double m_position = 0.0;
     double m_duration = 0.0;
     double m_volume = 0.8;
     int m_sampleRate = 0;
     int m_channels = 0;
     int m_bitrateKbps = 0;
-    QString m_formatName;
+    std::wstring m_formatName;
     bool m_lossless = false;
-    QString m_coverPath;
+    std::wstring m_coverPath;
     int m_bitDepth = 0;
     TrackTags m_tags;
     std::unique_ptr<FfmpegDecoder> m_decoder;
@@ -159,7 +143,8 @@ private:
     bool m_ffNeedsRestart = false;
     double m_ffBasePos = 0.0;
     std::atomic<unsigned> m_ffGeneration{0};
-    QTimer m_timer;
+    bool m_tickActive = false; // 原 QTimer 是否在跑（play 后至 stop/结束/切歌）
+    std::atomic<bool> m_endPending{false};
     bool m_eqEnabled = false;
     int m_eqPreset = 0;
     std::array<double, eq::kBandCount> m_eqGains = {};

@@ -1,31 +1,48 @@
 #pragma once
-
-#include <QObject>
-#include <QString>
-#include <QTimer>
+// 总调度：把 PlayerEngine 与 PlaylistModel 接起来，管循环模式、上下首、
+// 结束自动下一首、歌词来源（本地 > 内嵌 > 在线）、断点续播与状态持久化。
+// Qt 版的 QTimer 改为 tick()：调用方（UI 消息循环/定时器）须周期调用，
+// 内部依次做引擎 tick、在线歌词结果排空、歌词位置更新、
+// 2 秒防抖保存与播放中每 5 秒断点保存（对应 Qt 版两个 QTimer）。
+//
+// 事件约定：player()/playlist() 的 Events 已被本控制器占用（播放结束、
+// 切歌、音量/EQ/列表变化都要接），界面不要再 setEvents 覆盖它们，
+// 否则控制器接线会断；界面刷新靠 AppController::Events + tick 后读
+// 子对象状态。lyrics() 的 Events 控制器未占用，界面可自行订阅。
+// OnlineLyrics 的事件在后台线程触发，控制器只把结果暂存，
+// 在 tick()（调用方线程）里才填入 LyricsModel，界面无需跨线程处理。
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
 #include "playlist/PlaylistModel.h"
 
-// 总调度：把 PlayerEngine 与 PlaylistModel 接起来，管循环模式、上下首、
-// 结束自动下一首、断点续播与状态持久化。暴露给 QML 为 `app`，
-// 另有 `player`（引擎）与 `playlist`（列表模型）两个上下文对象。
-class AppController : public QObject
+class AppController
 {
-    Q_OBJECT
-    Q_PROPERTY(RepeatMode repeatMode READ repeatMode WRITE setRepeatMode NOTIFY repeatModeChanged)
-    Q_PROPERTY(QString currentTitle READ currentTitle NOTIFY currentChanged)
-    Q_PROPERTY(QString currentArtist READ currentArtist NOTIFY currentChanged)
-    Q_PROPERTY(QString currentAlbum READ currentAlbum NOTIFY currentChanged)
-
 public:
-    enum class RepeatMode { ListLoop, RepeatOne, Shuffle };
-    Q_ENUM(RepeatMode)
+    enum class RepeatMode { ListLoop, RepeatOne, Shuffle }; // 值 0/1/2 落盘
 
-    explicit AppController(QObject *parent = nullptr);
-    ~AppController() override;
+    struct Events {
+        std::function<void()> onRepeatModeChanged;
+        std::function<void()> onCurrentChanged; // 当前曲/标题歌手专辑变化
+        std::function<void()> onSettingsChanged; // 歌词字号/颜色/偏移/在线开关
+    };
+
+    AppController();
+    ~AppController(); // 取消在途在线歌词并 saveState()
+    AppController(const AppController &) = delete;
+    AppController &operator=(const AppController &) = delete;
+
+    void setEvents(Events events) { m_events = std::move(events); }
 
     PlayerEngine *player() { return &m_player; }
     PlaylistModel *playlist() { return &m_playlist; }
@@ -33,58 +50,69 @@ public:
     RepeatMode repeatMode() const { return m_repeat; }
     // 设置（齿轮面板）：歌词字号/当前行颜色/时间偏移/在线歌词开关
     int lyricsFontSize() const { return m_lyricsFontSize; }
-    QString lyricsColor() const { return m_lyricsColor; }
+    std::wstring lyricsColor() const { return m_lyricsColor; }
     int lyricsOffsetMs() const { return m_lyricsOffsetMs; }
     bool onlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
-    QString currentTitle() const;
-    QString currentArtist() const;
-    QString currentAlbum() const;
+    std::wstring currentTitle() const;
+    std::wstring currentArtist() const;
+    std::wstring currentAlbum() const;
 
-    // 状态文件路径（默认 AppDataLocation/state.json，测试可改）
-    void setStatePath(const QString &path) { m_statePath = path; }
+    // 状态文件路径（默认 appDataDir()/state.json，测试可改）
+    void setStatePath(const std::wstring &path) { m_statePath = path; }
+    std::wstring statePath() const { return m_statePath; }
     // 下一首的 source 索引（纯逻辑，供测试）：manual=true 为手动切歌
     int nextIndex(bool manual) const;
     int previousIndex() const;
 
-public slots:
     void setRepeatMode(RepeatMode mode);
     void cycleRepeatMode();
-    void setLyricsFontSize(int px);
-    void setLyricsColor(const QString &color); // "#RRGGBB"
-    void setLyricsOffsetMs(int ms);
+    void setLyricsFontSize(int px);                    // 钳制 14..40
+    void setLyricsColor(const std::wstring &color);    // L"#RRGGBB"
+    void setLyricsOffsetMs(int ms);                    // 钳制 -5000..5000
     void setOnlineLyricsEnabled(bool enabled);
-    void playAtRow(int row);          // 双击列表行
+    void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
     void playNext();
-    void playPrevious();
+    void playPrevious();              // 播放 >3 秒时先回到本曲开头
     void togglePlayPause();
-    void addFilesAndPlay(const QList<QUrl> &urls);
+    void addPathsAndPlay(const std::vector<std::wstring> &paths);
     void restoreState();              // 启动时恢复列表+断点（不自动播放）
     void saveState() const;
-
-signals:
-    void repeatModeChanged();
-    void currentChanged();
-    void settingsChanged();
-
-private slots:
-    void onPlaybackFinished();
+    // 调用方周期调用（建议 <=250ms，与 Qt 版引擎位置定时器同频）：
+    // 引擎 tick、在线歌词结果排空、歌词位置、防抖/断点保存
+    void tick();
 
 private:
+    void onPlaybackFinished();
     void loadLyricsForCurrent(); // 本地 > 内嵌 > 在线（开关关则不搜）
     void applyLyricsPosition();  // 播放位置 + 用户偏移 -> 歌词当前行
+    void scheduleSaveDebounce() const; // 2 秒防抖（标签回填/EQ 拖动等高频变化）
+    void drainPendingOnlineLyrics();   // tick 里把后台歌词结果填入模型
+
+    // 同步/暂存成员声明在子对象之前：析构时后销毁，
+    // 后台线程（在线歌词/列表标签扫描）回调不会碰到已销毁的 mutex/atomic
+    mutable bool m_savePending = false; // saveState 为 const 故 mutable
+    mutable std::chrono::steady_clock::time_point m_saveDeadline{};
+    std::chrono::steady_clock::time_point m_lastPeriodicSave{};
+    mutable std::mt19937 m_rng; // Shuffle 用
+    std::atomic<bool> m_tagUpdatesPending{false}; // 列表后台标签待回填
+    // 在线歌词后台结果暂存：序号防切歌后旧结果落到新曲上
+    std::atomic<int> m_onlineSeq{0};
+    std::mutex m_pendingMutex;
+    std::optional<std::pair<std::wstring, std::wstring>> m_pendingLyrics;
+    int m_pendingSeq = -1;
+    bool m_pendingFailed = false;
 
     PlayerEngine m_player;
     PlaylistModel m_playlist;
     LyricsModel m_lyrics;
-    OnlineLyrics m_onlineLyrics;
+    OnlineLyrics m_onlineLyrics; // 声明在 lyrics 之后：析构先 join 其线程
+    Events m_events;
     RepeatMode m_repeat = RepeatMode::ListLoop;
-    QString m_statePath;
-    QTimer m_saveTimer;
-    QTimer m_saveDebounce;
+    std::wstring m_statePath;
     bool m_restoring = false;
     int m_lyricsFontSize = 24;
-    QString m_lyricsColor = QStringLiteral("#3DDBD9"); // theme::signal
+    std::wstring m_lyricsColor = L"#3DDBD9"; // theme::signal
     int m_lyricsOffsetMs = 0;
     bool m_onlineLyricsEnabled = true;
 };

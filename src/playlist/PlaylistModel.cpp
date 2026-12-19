@@ -1,27 +1,31 @@
 #include "playlist/PlaylistModel.h"
 
-#include <QDir>
-#include <QDirIterator>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSet>
-#include <QStandardPaths>
-
 #include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <set>
+#include <system_error>
 
 #include "audio/FfmpegDecoder.h"
-#include "audio/PlayerEngine.h"
+#include "audio/FormatRoute.h"
+#include "platform/Json.h"
+#include "platform/Text.h"
 
-#include <QMetaObject>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
-PlaylistModel::PlaylistModel(QObject *parent)
-    : QAbstractListModel(parent)
+namespace fs = std::filesystem;
+
+PlaylistModel::PlaylistModel()
+    : m_storagePath(text::appDataDir() + L"/playlist.json")
 {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    m_storagePath = dir + QStringLiteral("/playlist.json");
 }
 
 PlaylistModel::~PlaylistModel()
@@ -32,385 +36,370 @@ PlaylistModel::~PlaylistModel()
         m_tagThread.join();
 }
 
-// 后台逐首读 FFmpeg 标签（不取封面省内存），结果按路径回填。
+// 后台逐首读 FFmpeg 标签（不取封面省内存），结果入待处理队列，
+// 由 UI 线程 processPendingTagUpdates() 回填（对应 Qt 版 QueuedConnection）。
 // 串行单线程：加一整个文件夹也不抢 CPU；新一批扫描会取代旧批次。
-void PlaylistModel::queueTagScan(const QStringList &paths)
+// 调用前查 ffmpeg::available() 防 delay-load 崩溃（同 Qt 版）。
+void PlaylistModel::queueTagScan(const std::vector<std::wstring> &paths)
 {
-    if (paths.isEmpty() || !ffmpeg::available())
+    if (paths.empty() || !ffmpeg::available())
         return;
     const unsigned gen = ++m_tagGeneration;
     if (m_tagThread.joinable())
         m_tagThread.join(); // 上一批靠 generation 检查快速退出
     m_tagThread = std::thread([this, paths, gen] {
-        for (const QString &path : paths) {
+        for (const std::wstring &path : paths) {
             if (m_tagStop.load() || gen != m_tagGeneration.load())
                 return;
             TrackTags tags;
             if (!ffmpeg::readTags(path, tags, false))
                 continue;
-            if (tags.title.isEmpty() && tags.artist.isEmpty()
-                && tags.album.isEmpty() && tags.duration <= 0)
+            if (tags.title.empty() && tags.artist.empty()
+                && tags.album.empty() && tags.duration <= 0)
                 continue;
-            QMetaObject::invokeMethod(this, [this, path, tags] {
-                updateTrackTags(path, tags.title, tags.artist, tags.album,
-                                tags.duration);
-            }, Qt::QueuedConnection);
+            std::function<void()> notify;
+            {
+                std::lock_guard<std::mutex> lock(m_pendingMutex);
+                m_pending.push_back(PendingTags{path, tags.title, tags.artist,
+                                                tags.album, tags.duration});
+                notify = m_events.onTagUpdatesPending;
+            }
+            if (notify)
+                notify(); // 扫描线程回调：只能投递到 UI 线程
         }
     });
 }
 
-void PlaylistModel::updateTrackTags(const QString &path, const QString &title,
-                                    const QString &artist, const QString &album,
+void PlaylistModel::processPendingTagUpdates()
+{
+    std::vector<PendingTags> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        pending.swap(m_pending);
+    }
+    for (const PendingTags &p : pending)
+        updateTrackTags(p.path, p.title, p.artist, p.album, p.duration);
+}
+
+void PlaylistModel::updateTrackTags(const std::wstring &path,
+                                    const std::wstring &title,
+                                    const std::wstring &artist,
+                                    const std::wstring &album,
                                     double duration)
 {
-    for (int i = 0; i < m_tracks.size(); ++i) {
-        Track &t = m_tracks[i];
-        if (t.path.compare(path, Qt::CaseInsensitive) != 0)
+    const std::wstring pathLower = text::toLower(path);
+    for (Track &t : m_tracks) {
+        if (text::toLower(t.path) != pathLower)
             continue;
         bool changed = false;
-        if (!title.isEmpty() && t.title != title) { t.title = title; changed = true; }
-        if (!artist.isEmpty() && t.artist != artist) { t.artist = artist; changed = true; }
-        if (!album.isEmpty() && t.album != album) { t.album = album; changed = true; }
-        if (duration > 0 && qAbs(t.duration - duration) > 0.5) {
-            t.duration = duration; changed = true;
+        if (!title.empty() && t.title != title) { t.title = title; changed = true; }
+        if (!artist.empty() && t.artist != artist) { t.artist = artist; changed = true; }
+        if (!album.empty() && t.album != album) { t.album = album; changed = true; }
+        if (duration > 0 && std::fabs(t.duration - duration) > 0.5) {
+            t.duration = duration;
+            changed = true;
         }
         if (!changed)
             return;
-        const int row = int(m_visible.indexOf(i));
-        if (row >= 0)
-            emit dataChanged(index(row), index(row),
-                             {TitleRole, ArtistRole, DurationRole});
-        emit tracksChanged(); // 持久化标签，下次启动列表直接有歌手/时长
+        // 与 Qt 版一致：不重建可见表（过滤命中变化等下次 setFilter 生效），
+        // 只通知曲目内容变化（UI 重绘 + 防抖落盘）
+        fireTracks();
         return;
     }
-}
-
-int PlaylistModel::rowCount(const QModelIndex &parent) const
-{
-    return parent.isValid() ? 0 : int(m_visible.size());
-}
-
-QVariant PlaylistModel::data(const QModelIndex &index, int role) const
-{
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_visible.size())
-        return {};
-    const int src = m_visible.at(index.row());
-    const Track &t = m_tracks.at(src);
-    switch (role) {
-    case TitleRole: return t.title;
-    case ArtistRole: return t.artist;
-    case PathRole: return t.path;
-    case DurationRole: return t.duration;
-    case CurrentRole: return src == m_current;
-    case SourceIndexRole: return src;
-    case Qt::DisplayRole: return t.title;
-    default: return {};
-    }
-}
-
-QHash<int, QByteArray> PlaylistModel::roleNames() const
-{
-    return {
-        {TitleRole, "title"},
-        {ArtistRole, "artist"},
-        {PathRole, "path"},
-        {DurationRole, "duration"},
-        {CurrentRole, "isCurrent"},
-        {SourceIndexRole, "sourceIndex"},
-    };
 }
 
 int PlaylistModel::currentRow() const
 {
-    return int(m_visible.indexOf(m_current));
+    for (int i = 0; i < int(m_visible.size()); ++i) {
+        if (m_visible[std::size_t(i)] == m_current)
+            return i;
+    }
+    return -1;
 }
 
 Track PlaylistModel::trackAt(int sourceIndex) const
 {
-    if (sourceIndex < 0 || sourceIndex >= m_tracks.size())
-        return {};
-    return m_tracks.at(sourceIndex);
+    if (sourceIndex < 0 || sourceIndex >= int(m_tracks.size()))
+        return Track();
+    return m_tracks[std::size_t(sourceIndex)];
 }
 
 int PlaylistModel::sourceIndexAtRow(int row) const
 {
-    if (row < 0 || row >= m_visible.size())
+    if (row < 0 || row >= int(m_visible.size()))
         return -1;
-    return m_visible.at(row);
+    return m_visible[std::size_t(row)];
 }
 
 void PlaylistModel::setCurrentIndex(int sourceIndex)
 {
-    if (sourceIndex < -1 || sourceIndex >= m_tracks.size())
+    if (sourceIndex < -1 || sourceIndex >= int(m_tracks.size()))
         sourceIndex = -1;
     if (m_current == sourceIndex)
         return;
-    const int oldRow = currentRow();
     m_current = sourceIndex;
-    const int newRow = currentRow();
-    if (oldRow >= 0)
-        emit dataChanged(index(oldRow), index(oldRow), {CurrentRole});
-    if (newRow >= 0)
-        emit dataChanged(index(newRow), index(newRow), {CurrentRole});
-    emit currentIndexChanged();
+    fireCurrent();
 }
 
-void PlaylistModel::setFilter(const QString &filter)
+void PlaylistModel::setFilter(const std::wstring &filter)
 {
     if (m_filter == filter)
         return;
     m_filter = filter;
-    beginResetModel();
     rebuildVisible();
-    endResetModel();
-    emit filterChanged();
-    emit countChanged();
-    emit currentIndexChanged(); // currentRow 可能变化
+    fireFilter();
+    fireCount();
+    fireCurrent(); // currentRow 可能变化
 }
 
 bool PlaylistModel::matches(const Track &t) const
 {
-    if (m_filter.isEmpty())
+    if (m_filter.empty())
         return true;
-    return t.title.contains(m_filter, Qt::CaseInsensitive)
-        || t.artist.contains(m_filter, Qt::CaseInsensitive)
-        || t.path.contains(m_filter, Qt::CaseInsensitive);
+    const std::wstring needle = text::toLower(m_filter);
+    return text::toLower(t.title).find(needle) != std::wstring::npos
+        || text::toLower(t.artist).find(needle) != std::wstring::npos
+        || text::toLower(t.path).find(needle) != std::wstring::npos;
 }
 
 void PlaylistModel::rebuildVisible()
 {
     m_visible.clear();
-    for (int i = 0; i < m_tracks.size(); ++i) {
-        if (matches(m_tracks.at(i)))
-            m_visible.append(i);
+    for (int i = 0; i < int(m_tracks.size()); ++i) {
+        if (matches(m_tracks[std::size_t(i)]))
+            m_visible.push_back(i);
     }
 }
 
-Track PlaylistModel::makeTrack(const QString &path)
+Track PlaylistModel::makeTrack(const std::wstring &path)
 {
     Track t;
-    t.path = QDir::cleanPath(path);
-    t.title = QFileInfo(path).completeBaseName();
+    t.path = text::cleanPath(path);
+    t.title = text::baseName(path);
     return t;
 }
 
-int PlaylistModel::addPaths(const QStringList &paths)
+int PlaylistModel::addPaths(const std::vector<std::wstring> &paths)
 {
-    QSet<QString> existing;
+    std::set<std::wstring> existing;
     for (const Track &t : m_tracks)
-        existing.insert(t.path.toLower());
+        existing.insert(text::toLower(t.path));
 
-    QList<Track> fresh;
-    for (const QString &p : paths) {
-        if (!PlayerEngine::isSupportedFile(p))
+    std::vector<Track> fresh;
+    for (const std::wstring &p : paths) {
+        if (!formatroute::isSupportedFile(p))
             continue;
         Track t = makeTrack(p);
-        if (existing.contains(t.path.toLower()))
+        const std::wstring key = text::toLower(t.path);
+        if (existing.count(key))
             continue;
-        existing.insert(t.path.toLower());
-        fresh.append(t);
+        existing.insert(key);
+        fresh.push_back(std::move(t));
     }
-    if (fresh.isEmpty())
+    if (fresh.empty())
         return 0;
 
-    QStringList freshPaths;
+    std::vector<std::wstring> freshPaths;
     for (const Track &t : fresh)
-        freshPaths.append(t.path);
-    m_tracks.append(fresh);
-    beginResetModel();
+        freshPaths.push_back(t.path);
+    const int added = int(fresh.size());
+    m_tracks.insert(m_tracks.end(), std::make_move_iterator(fresh.begin()),
+                    std::make_move_iterator(fresh.end()));
     rebuildVisible();
-    endResetModel();
-    emit countChanged();
-    emit tracksChanged();
+    fireCount();
+    fireTracks();
     queueTagScan(freshPaths);
-    return int(fresh.size());
+    return added;
 }
 
-int PlaylistModel::addFiles(const QList<QUrl> &urls)
+int PlaylistModel::addFolderPath(const std::wstring &dirPath)
 {
-    QStringList paths;
-    for (const QUrl &u : urls) {
-        if (u.isLocalFile())
-            paths.append(u.toLocalFile());
-    }
-    return addPaths(paths);
-}
-
-int PlaylistModel::addFolderPath(const QString &dirPath)
-{
-    QStringList found;
-    QDirIterator it(dirPath, QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        const QString p = it.next();
-        if (PlayerEngine::isSupportedFile(p))
-            found.append(p);
+    std::vector<std::wstring> found;
+    std::error_code ec;
+    // 不跟随目录符号链接（对齐 QDirIterator 默认）；无权限目录跳过
+    fs::recursive_directory_iterator it(
+        fs::path(dirPath), fs::directory_options::skip_permission_denied, ec);
+    const fs::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2) || ec2)
+            continue;
+#ifdef _WIN32
+        // 对齐 QDir::Files（未设 Hidden/System 时隐藏/系统文件不列出）
+        const DWORD attr = GetFileAttributesW(it->path().c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES
+            && (attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+            continue;
+#endif
+        std::wstring p = it->path().wstring();
+        if (formatroute::isSupportedFile(p))
+            found.push_back(std::move(p));
     }
     std::sort(found.begin(), found.end(),
-              [](const QString &a, const QString &b) {
-                  return QString::compare(a, b, Qt::CaseInsensitive) < 0;
+              [](const std::wstring &a, const std::wstring &b) {
+                  return text::toLower(a) < text::toLower(b);
               });
     return addPaths(found);
 }
 
-int PlaylistModel::addFolder(const QUrl &url)
+void PlaylistModel::removeSourceIndices(const std::vector<int> &indices)
 {
-    return url.isLocalFile() ? addFolderPath(url.toLocalFile()) : 0;
-}
-
-void PlaylistModel::removeSourceIndices(const QList<int> &indices)
-{
-    QSet<int> drop;
+    std::set<int> drop;
     for (int i : indices) {
-        if (i >= 0 && i < m_tracks.size())
+        if (i >= 0 && i < int(m_tracks.size()))
             drop.insert(i);
     }
-    if (drop.isEmpty())
+    if (drop.empty())
         return;
 
-    QList<Track> kept;
+    std::vector<Track> kept;
+    kept.reserve(m_tracks.size());
     int newCurrent = -1;
-    for (int i = 0; i < m_tracks.size(); ++i) {
-        if (drop.contains(i))
+    for (int i = 0; i < int(m_tracks.size()); ++i) {
+        if (drop.count(i))
             continue;
         if (i == m_current)
             newCurrent = int(kept.size());
-        kept.append(m_tracks.at(i));
+        kept.push_back(m_tracks[std::size_t(i)]);
     }
-    const bool currentRemoved = (m_current >= 0 && drop.contains(m_current));
+    const bool currentRemoved = (m_current >= 0 && drop.count(m_current) > 0);
 
-    beginResetModel();
-    m_tracks = kept;
+    m_tracks = std::move(kept);
     m_current = currentRemoved ? -1 : newCurrent;
     rebuildVisible();
-    endResetModel();
-    emit countChanged();
-    emit currentIndexChanged();
-    emit tracksChanged();
+    fireCount();
+    fireCurrent();
+    fireTracks();
 }
 
-void PlaylistModel::removeRowsAt(const QVariantList &rows)
+void PlaylistModel::removeRowsAt(const std::vector<int> &rows)
 {
-    QList<int> src;
-    for (const QVariant &r : rows) {
-        const int s = sourceIndexAtRow(r.toInt());
+    std::vector<int> src;
+    for (int r : rows) {
+        const int s = sourceIndexAtRow(r);
         if (s >= 0)
-            src.append(s);
+            src.push_back(s);
     }
     removeSourceIndices(src);
 }
 
 void PlaylistModel::clear()
 {
-    if (m_tracks.isEmpty())
+    if (m_tracks.empty())
         return;
-    beginResetModel();
     m_tracks.clear();
     m_current = -1;
     rebuildVisible();
-    endResetModel();
-    emit countChanged();
-    emit currentIndexChanged();
-    emit tracksChanged();
+    fireCount();
+    fireCurrent();
+    fireTracks();
 }
 
 void PlaylistModel::moveRow(int fromRow, int toRow)
 {
-    if (fromRow < 0 || fromRow >= m_visible.size()
-        || toRow < 0 || toRow >= m_visible.size() || fromRow == toRow)
+    if (fromRow < 0 || fromRow >= int(m_visible.size())
+        || toRow < 0 || toRow >= int(m_visible.size()) || fromRow == toRow)
         return;
-    const int srcFrom = m_visible.at(fromRow);
-    const int srcTo = m_visible.at(toRow);
+    const int srcFrom = m_visible[std::size_t(fromRow)];
+    const int srcTo = m_visible[std::size_t(toRow)];
 
     // 在 source 序列里移动，保持 current 指向同一首
-    Track moving = m_tracks.at(srcFrom);
-    const QString currentPath = m_current >= 0 ? m_tracks.at(m_current).path : QString();
-    beginResetModel();
-    m_tracks.removeAt(srcFrom);
-    int insertAt = srcTo;
-    if (srcFrom < srcTo)
-        insertAt = srcTo; // 移除后目标位置即原 srcTo（元素已左移一位，插到其后）
-    m_tracks.insert(qBound(0, insertAt, int(m_tracks.size())), moving);
-    if (!currentPath.isEmpty()) {
+    Track moving = m_tracks[std::size_t(srcFrom)];
+    const std::wstring currentPath =
+        m_current >= 0 ? m_tracks[std::size_t(m_current)].path : std::wstring();
+    m_tracks.erase(m_tracks.begin() + srcFrom);
+    // 移除后目标位置即原 srcTo（srcFrom<srcTo 时元素已左移一位，插到其后）
+    const int insertAt =
+        std::max(0, std::min(srcTo, int(m_tracks.size())));
+    m_tracks.insert(m_tracks.begin() + insertAt, std::move(moving));
+    if (!currentPath.empty()) {
         m_current = -1;
-        for (int i = 0; i < m_tracks.size(); ++i) {
-            if (m_tracks.at(i).path == currentPath) {
+        for (int i = 0; i < int(m_tracks.size()); ++i) {
+            if (m_tracks[std::size_t(i)].path == currentPath) {
                 m_current = i;
                 break;
             }
         }
     }
     rebuildVisible();
-    endResetModel();
-    emit currentIndexChanged();
-    emit tracksChanged();
+    fireCurrent();
+    fireTracks();
 }
 
 bool PlaylistModel::save() const
 {
-    QJsonArray arr;
+    // 字段与 Qt 版 playlist.json 完全一致；key 按字母序插入，
+    // 使输出与 QJsonObject（字母序）逐字节一致，Qt 版可直接读回。
+    json::Value arr = json::Value::array();
     for (const Track &t : m_tracks) {
-        QJsonObject o;
-        o[QStringLiteral("path")] = t.path;
-        o[QStringLiteral("title")] = t.title;
-        o[QStringLiteral("artist")] = t.artist;
-        o[QStringLiteral("album")] = t.album;
-        o[QStringLiteral("duration")] = t.duration;
-        arr.append(o);
+        json::Value o = json::Value::object({
+            {L"album", json::Value::string(t.album)},
+            {L"artist", json::Value::string(t.artist)},
+            {L"duration", json::Value::number(t.duration)},
+            {L"path", json::Value::string(t.path)},
+            {L"title", json::Value::string(t.title)},
+        });
+        arr.push(std::move(o));
     }
-    QJsonObject root;
-    root[QStringLiteral("version")] = 1;
-    root[QStringLiteral("tracks")] = arr;
-    root[QStringLiteral("currentIndex")] = m_current;
+    json::Value root = json::Value::object({
+        {L"currentIndex", json::Value::number(m_current)},
+        {L"tracks", std::move(arr)},
+        {L"version", json::Value::number(1)},
+    });
 
-    const QString dir = QFileInfo(m_storagePath).absolutePath();
-    QDir().mkpath(dir);
-    QFile f(m_storagePath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    const std::wstring dir = text::dirName(m_storagePath);
+    if (!dir.empty() && !text::ensureDir(dir))
         return false;
-    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    return true;
+    return text::writeFileBytes(m_storagePath, json::stringify(root));
 }
 
 bool PlaylistModel::load()
 {
-    QFile f(m_storagePath);
-    if (!f.open(QIODevice::ReadOnly))
+    std::vector<std::uint8_t> raw;
+    if (!text::readFileBytes(m_storagePath, raw))
         return false;
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject())
+    const std::string utf8(raw.begin(), raw.end());
+    const std::optional<json::Value> doc = json::parse(utf8);
+    if (!doc || !doc->isObject())
         return false;
-    const QJsonObject root = doc.object();
 
-    QList<Track> tracks;
-    for (const QJsonValue &v : root.value(QStringLiteral("tracks")).toArray()) {
-        const QJsonObject o = v.toObject();
-        Track t;
-        t.path = o.value(QStringLiteral("path")).toString();
-        if (t.path.isEmpty())
-            continue;
-        t.title = o.value(QStringLiteral("title")).toString();
-        if (t.title.isEmpty())
-            t.title = QFileInfo(t.path).completeBaseName();
-        t.artist = o.value(QStringLiteral("artist")).toString();
-        t.album = o.value(QStringLiteral("album")).toString();
-        t.duration = o.value(QStringLiteral("duration")).toDouble();
-        tracks.append(t);
+    std::vector<Track> tracks;
+    if (const json::Value *arr = doc->find(L"tracks")) {
+        for (const json::Value &v : arr->asArray()) {
+            Track t;
+            if (const json::Value *p = v.find(L"path"))
+                t.path = p->asString();
+            if (t.path.empty())
+                continue;
+            if (const json::Value *p = v.find(L"title"))
+                t.title = p->asString();
+            if (t.title.empty())
+                t.title = text::baseName(t.path);
+            if (const json::Value *p = v.find(L"artist"))
+                t.artist = p->asString();
+            if (const json::Value *p = v.find(L"album"))
+                t.album = p->asString();
+            if (const json::Value *p = v.find(L"duration"))
+                t.duration = p->asNumber();
+            tracks.push_back(std::move(t));
+        }
     }
 
-    beginResetModel();
-    m_tracks = tracks;
-    m_current = root.value(QStringLiteral("currentIndex")).toInt(-1);
-    if (m_current < -1 || m_current >= m_tracks.size())
+    m_tracks = std::move(tracks);
+    m_current = -1;
+    if (const json::Value *p = doc->find(L"currentIndex"))
+        m_current = p->asInt(-1);
+    if (m_current < -1 || m_current >= int(m_tracks.size()))
         m_current = -1;
     rebuildVisible();
-    endResetModel();
-    emit countChanged();
-    emit currentIndexChanged();
-    emit tracksChanged();
-    QStringList needTags;
-    for (const Track &t : m_tracks)
-        if (t.artist.isEmpty() && t.duration <= 0)
-            needTags.append(t.path);
+    fireCount();
+    fireCurrent();
+    fireTracks();
+    std::vector<std::wstring> needTags;
+    for (const Track &t : m_tracks) {
+        if (t.artist.empty() && t.duration <= 0)
+            needTags.push_back(t.path);
+    }
     queueTagScan(needTags);
     return true;
 }

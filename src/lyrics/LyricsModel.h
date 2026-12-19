@@ -1,75 +1,63 @@
 #pragma once
 
-#include <QAbstractListModel>
-#include <QString>
-#include <QVector>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
 
-// 本地歌词模型（基础版，提前到界面重构阶段）：
-// 歌曲同名 .lrc 解析（多时间标签、[offset:]、ti/ar/al 元信息），
-// 按播放位置滚动高亮。在线歌词（网易云/QQ）阶段5再接，届时只换数据源。
-// 暴露给 QML 为 `lyrics`，delegate 角色：text / time / isCurrent。
-class LyricsModel : public QAbstractListModel
-{
-    Q_OBJECT
-    Q_PROPERTY(bool hasLyrics READ hasLyrics NOTIFY lyricsChanged)
-    Q_PROPERTY(int currentIndex READ currentIndex NOTIFY currentIndexChanged)
-    Q_PROPERTY(int lineCount READ lineCount NOTIFY lyricsChanged)
-    Q_PROPERTY(QString sourceLabel READ sourceLabel NOTIFY lyricsChanged)
-    Q_PROPERTY(QString title READ title NOTIFY lyricsChanged)
-    Q_PROPERTY(QString artist READ artist NOTIFY lyricsChanged)
-    Q_PROPERTY(QString album READ album NOTIFY lyricsChanged)
-
+// 本地歌词模型：歌曲同名 .lrc 解析（多时间标签、[offset:]、ti/ar/al 元信息），
+// 按播放位置滚动高亮。逻辑与 Qt 版 LyricsModel 一一对应，
+// QAbstractListModel/信号改为普通类 + Events 回调。
+class LyricsModel {
 public:
-    enum Roles {
-        TextRole = Qt::UserRole + 1,
-        TimeRole,
-        CurrentRole,
-    };
-    Q_ENUM(Roles)
-
     struct Line {
         double time = 0.0; // 秒
-        QString text;
+        std::wstring text;
     };
 
-    explicit LyricsModel(QObject *parent = nullptr);
+    struct Events {
+        std::function<void()> onLyricsChanged;
+        std::function<void()> onCurrentChanged;
+    };
 
-    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
-    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
-    QHash<int, QByteArray> roleNames() const override;
+    LyricsModel() = default;
+    LyricsModel(const LyricsModel &) = delete;
+    LyricsModel &operator=(const LyricsModel &) = delete;
 
-    bool hasLyrics() const { return !m_lines.isEmpty(); }
+    void setEvents(Events events) { m_events = std::move(events); }
+
+    bool hasLyrics() const { return !m_lines.empty(); }
     int currentIndex() const { return m_current; }
     int lineCount() const { return int(m_lines.size()); }
-    QString sourceLabel() const { return m_sourceLabel; }
-    QString title() const { return m_title; }
-    QString artist() const { return m_artist; }
-    QString album() const { return m_album; }
-    const QVector<Line> &lines() const { return m_lines; }
+    const std::wstring &sourceLabel() const { return m_sourceLabel; }
+    const std::wstring &title() const { return m_title; }
+    const std::wstring &artist() const { return m_artist; }
+    const std::wstring &album() const { return m_album; }
+    const std::vector<Line> &lines() const { return m_lines; }
 
     // 位置（秒）对应的当前行（-1 = 第一行之前），纯逻辑供测试
     int indexAt(double seconds) const;
 
-public slots:
     // 按歌曲路径找同名 .lrc（同目录、同主名，大小写扩展名都试），找不到清空
-    bool loadForTrack(const QString &trackPath);
-    // 直接解析 LRC 文本（测试与后续在线歌词共用）
-    bool loadFromText(const QString &text, const QString &sourceLabel = QString());
+    bool loadForTrack(const std::wstring &trackPath);
+    // 直接解析 LRC 文本（测试与在线歌词共用）
+    bool loadFromText(const std::wstring &text,
+                      const std::wstring &sourceLabel = L"");
     void clear();
     // 无歌词时的状态标签（如「搜索歌词…」「未找到歌词」），界面左上显示
-    void setStatusLabel(const QString &label);
-    // 播放位置更新（秒）：只在当前行变化时发信号，30fps 调用也便宜
+    void setStatusLabel(const std::wstring &label);
+    // 播放位置更新（秒）：只在当前行变化时回调，30fps 调用也便宜
     void setPosition(double seconds);
 
-signals:
-    void lyricsChanged();
-    void currentIndexChanged();
-
 private:
-    QVector<Line> m_lines;
+    void fireLyrics() const { if (m_events.onLyricsChanged) m_events.onLyricsChanged(); }
+    void fireCurrent() const { if (m_events.onCurrentChanged) m_events.onCurrentChanged(); }
+
+    std::vector<Line> m_lines;
     int m_current = -1;
-    QString m_sourceLabel;
-    QString m_title;
-    QString m_artist;
-    QString m_album;
+    std::wstring m_sourceLabel;
+    std::wstring m_title;
+    std::wstring m_artist;
+    std::wstring m_album;
+    Events m_events;
 };

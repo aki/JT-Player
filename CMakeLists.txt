@@ -1,23 +1,22 @@
 cmake_minimum_required(VERSION 3.21)
-project(JTPlayerQt VERSION 0.3.0 LANGUAGES CXX)
+project(JTPlayerWin32 VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
 
 # bass.h 引入 <wtypes.h>，Windows min/max 宏会污染 std::min/std::max（C2589）。
-# 全局禁用宏；源码里 std::min/max 也已用 (std::min) 括号形式双保险。
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+add_compile_options(/utf-8)
+
+# 静态 CRT：单 exe 不依赖 VC++ 运行库
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(NOT WIN32)
-    message(FATAL_ERROR "JT Player Qt 版只支持 Windows x64（BASS 使用 Windows 包）。")
+    message(FATAL_ERROR "JT Player Win32 版只支持 Windows x64。")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "请使用 x64 工具链配置（cmake -A x64），当前不是 64 位。")
+    message(FATAL_ERROR "请使用 x64 工具链配置（cmake -A x64）。")
 endif()
-
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Test)
 
 # ---------------------------------------------------------------------------
 # BASS 2.4（Un4seen）：头文件在 third_party/bass/bass.h 入仓；
@@ -211,8 +210,9 @@ foreach(_dll ${FFMPEG_DLLS})
     list(APPEND FFMPEG_DELAYLOAD_OPTIONS "/DELAYLOAD:${_dll}")
 endforeach()
 
+
 # ---------------------------------------------------------------------------
-# 播放引擎（静态库，app 与 tests 共用）
+# 逻辑层静态库（W0：无 Qt，引擎/列表/歌词/控制器 + platform）
 # ---------------------------------------------------------------------------
 add_library(player_engine STATIC
     src/audio/PlayerEngine.cpp
@@ -221,84 +221,50 @@ add_library(player_engine STATIC
     src/audio/FfmpegDecoder.h
     src/audio/FormatRoute.h
     src/audio/EqSettings.h
+    src/audio/WaveformScanner.cpp
+    src/audio/WaveformScanner.h
     src/playlist/PlaylistModel.cpp
     src/playlist/PlaylistModel.h
     src/playlist/Track.h
-    src/app/AppController.cpp
-    src/app/AppController.h
-    src/audio/WaveformScanner.cpp
-    src/audio/WaveformScanner.h
     src/lyrics/LyricsModel.cpp
     src/lyrics/LyricsModel.h
     src/lyrics/OnlineLyrics.cpp
     src/lyrics/OnlineLyrics.h
-    src/visual/VisualMath.h)
+    src/app/AppController.cpp
+    src/app/AppController.h
+    src/platform/Text.cpp
+    src/platform/Text.h
+    src/platform/Json.cpp
+    src/platform/Json.h
+    src/visual/VisualMath.h
+    src/ui/Theme.cpp
+    src/ui/Theme.h)
 target_include_directories(player_engine PUBLIC src)
-target_link_libraries(player_engine PUBLIC Qt6::Core Qt6::Network bass bass_fx
-    ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample)
+target_link_libraries(player_engine PUBLIC bass bass_fx
+    ffmpeg_avformat ffmpeg_avcodec ffmpeg_avutil ffmpeg_swresample
+    winhttp shell32 ole32)
 
 # ---------------------------------------------------------------------------
-# 主程序
-# ---------------------------------------------------------------------------
-# Widgets 自绘界面（无 QML/Quick）：旧 QML 版在 qml-legacy/ 保留，不参与构建
-qt_add_executable(jt-player-qt
-    src/app/main.cpp
-    src/ui/Theme.h
-    src/ui/Meters.cpp
-    src/ui/Meters.h
-    src/ui/LyricsWidget.cpp
-    src/ui/LyricsWidget.h
-    src/ui/MainWindow.cpp
-    src/ui/MainWindow.h
-    src/ui/EqPanel.cpp
-    src/ui/EqPanel.h
-    src/ui/SettingsPanel.cpp
-    src/ui/SettingsPanel.h)
-target_link_libraries(jt-player-qt PRIVATE
-    player_engine Qt6::Gui Qt6::Widgets)
-set_target_properties(jt-player-qt PROPERTIES
-    WIN32_EXECUTABLE TRUE
-    OUTPUT_NAME "JT Player")
-
-target_link_options(jt-player-qt PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
-target_link_libraries(jt-player-qt PRIVATE delayimp)
-
-add_custom_command(TARGET jt-player-qt POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASS_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass.dll"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bassflac.dll"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:jt-player-qt>/bass_fx.dll"
-    COMMENT "拷贝 bass.dll / bassflac.dll / bass_fx.dll 到输出目录")
-foreach(_dll ${FFMPEG_DLLS})
-    add_custom_command(TARGET jt-player-qt POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${FFMPEG_ROOT}/bin/${_dll}"
-                "$<TARGET_FILE_DIR:jt-player-qt>/${_dll}")
-endforeach()
-
-# ---------------------------------------------------------------------------
-# 测试
+# W0 控制台测试程序（无界面；W1 起主程序为 Win32+D2D 窗口）
+# 用法：jt_tests.exe            跑全部逻辑测试，退出码 0=全过
+#       jt_tests.exe --play <文件>  打开并播放，打印状态（手动验证）
 # ---------------------------------------------------------------------------
 enable_testing()
-qt_add_executable(test_player_engine tests/test_player_engine.cpp)
-target_link_libraries(test_player_engine PRIVATE player_engine Qt6::Test)
-target_link_options(test_player_engine PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
-target_link_libraries(test_player_engine PRIVATE delayimp)
-add_custom_command(TARGET test_player_engine POST_BUILD
+add_executable(jt_tests tests/test_main.cpp)
+target_link_libraries(jt_tests PRIVATE player_engine)
+target_link_options(jt_tests PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS} "/DELAYLOAD:bass_fx.dll")
+target_link_libraries(jt_tests PRIVATE delayimp)
+add_custom_command(TARGET jt_tests POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASS_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass.dll"
+            "${BASS_DLL}" "$<TARGET_FILE_DIR:jt_tests>/bass.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bassflac.dll"
+            "${BASSFLAC_DLL}" "$<TARGET_FILE_DIR:jt_tests>/bassflac.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:test_player_engine>/bass_fx.dll")
+            "${BASSFX_DLL}" "$<TARGET_FILE_DIR:jt_tests>/bass_fx.dll")
 foreach(_dll ${FFMPEG_DLLS})
-    add_custom_command(TARGET test_player_engine POST_BUILD
+    add_custom_command(TARGET jt_tests POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${FFMPEG_ROOT}/bin/${_dll}"
-                "$<TARGET_FILE_DIR:test_player_engine>/${_dll}")
+                "$<TARGET_FILE_DIR:jt_tests>/${_dll}")
 endforeach()
-add_test(NAME test_player_engine COMMAND test_player_engine -o -,txt)
-set_tests_properties(test_player_engine PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME jt_tests COMMAND jt_tests)

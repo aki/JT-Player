@@ -1,29 +1,31 @@
 #pragma once
-// FFmpeg 层（阶段3）：标签/封面读取 + 解码线程喂 BASS push stream + 波形峰值扫描。
+// FFmpeg 层（Win32 版，剥离自 Qt 版）：标签/封面读取 + 解码线程喂 BASS
+// push stream + 波形峰值扫描。内部字符串统一 std::wstring（UTF-16），
+// 传给 FFmpeg 的路径转 UTF-8（text::wideToUtf8）。
 // FFmpeg DLL 动态链接且 /DELAYLOAD：只有真正调用本层时才加载，
 // 纯 BASS 播放且不读标签时不占内存。调用前必须先查 available()，
 // DLL 缺失时直接跳过，避免 delay-load 异常把进程带崩。
-#include <QByteArray>
-#include <QString>
-#include <QVariantList>
 #include <atomic>
+#include <cstdint>
 #include <functional>
+#include <string>
 #include <thread>
+#include <vector>
 
 struct TrackTags {
-    QString title;
-    QString artist;
-    QString album;
-    QString codecName;    // FFmpeg codec 名，如 aac/alac/opus
-    QString formatName;   // 展示用，如 M4A/OPUS（扩展名大写兜底）
-    double duration = 0.0; // 秒
+    std::wstring title;
+    std::wstring artist;
+    std::wstring album;
+    std::wstring codecName;  // FFmpeg codec 名，如 aac/alac/opus
+    std::wstring formatName; // 展示用，如 M4A/OPUS（扩展名大写兜底）
+    double duration = 0.0;   // 秒
     int sampleRate = 0;
     int channels = 0;
     int bitrateKbps = 0;
-    int bitDepth = 0;      // 原始位深，未知 0
+    int bitDepth = 0; // 原始位深，未知 0
     bool lossless = false;
-    QByteArray coverData;  // 内嵌封面原始字节（jpg/png），无则空
-    QString lyrics;        // 内嵌歌词原文（USLT/©lyr/LYRICS 标签），无则空
+    std::vector<std::uint8_t> coverData; // 内嵌封面原始字节（jpg/png），无则空
+    std::wstring lyrics; // 内嵌歌词原文（USLT/©lyr/LYRICS 标签），无则空
 };
 
 namespace ffmpeg {
@@ -32,13 +34,13 @@ namespace ffmpeg {
 bool available();
 
 // 读标签（标题/歌手/专辑/内嵌封面/时长/采样率/码率等）。
-// wantCover=false 时不取封面字节（列表批量扫描省内存）。
+// wantCover=false 时不取封面字节与内嵌歌词（列表批量扫描省内存）。
 // 成功打开容器返回 true（标签可全空）；打不开返回 false。
-bool readTags(const QString &path, TrackTags &out, bool wantCover = true);
+bool readTags(const std::wstring &path, TrackTags &out, bool wantCover = true);
 
 // 整曲解码算波形峰值桶（交织 [L,R,...] 0..1），失败返回空。
 // 给 WaveformScanner 在 BASS 扫不了（FFmpeg 格式）时回退用。
-QVariantList scanPeaks(const QString &path, int buckets);
+std::vector<double> scanPeaks(const std::wstring &path, int buckets);
 
 } // namespace ffmpeg
 
@@ -59,7 +61,7 @@ public:
 
     // 同步打开并探明输出规格（采样率/声道<=2/时长/标签），不启动线程。
     // 失败返回 false 并填 error。成功后 start() 开始喂数据。
-    bool open(const QString &path, QString &error);
+    bool open(const std::wstring &path, std::wstring &error);
     int sampleRate() const { return m_sampleRate; }
     int channels() const { return m_channels; }
     double duration() const { return m_duration; }
@@ -73,7 +75,7 @@ public:
 private:
     void threadMain(double startPos, PcmCallback onPcm, FinishedCallback onFinished);
 
-    QString m_path;
+    std::wstring m_path;
     TrackTags m_tags;
     int m_sampleRate = 0;
     int m_channels = 0; // 输出声道（1 或 2，多声道下混立体声）

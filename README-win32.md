@@ -1,0 +1,37 @@
+# JT Player Win32 + Direct2D 版（win32-d2d 分支）
+
+去掉 Qt，纯 Win32 + Direct2D/DirectWrite 自绘，占用对标 AIMP（约 20MB/1%）。
+Qt Widgets 版在 `qt-rewrite` 分支保留可用，验证通过后再切换默认。
+
+## 阶段
+
+- **W0 逻辑剥离（当前）**：引擎/解码/列表/歌词/在线歌词/控制器去 Qt
+  （信号槽→回调、QString→std::wstring、QNetwork→WinHTTP、QJson→自写轻量 JSON，
+  兼容 Qt 版 playlist.json / state.json），无界面，控制台测试程序验证。
+- W1 窗口骨架 → W2 列表+歌词 → W3 仪表 → W4 EQ/设置面板 →
+  W5 托盘/媒体键/单实例/DPI → W6 打包发布。
+
+## 构建（Windows x64，MSVC 2022）
+
+```bat
+cmake -S . -B build -A x64
+cmake --build build --config Release
+build\Release\jt_tests.exe
+```
+
+- 无 Qt 依赖，不再需要 install-qt / windeployqt；静态 CRT（/MT）。
+- BASS / bassflac / BASS_FX / FFmpeg 构建时下载校验（同 Qt 版），DLL 不入仓；
+  FFmpeg 与 bass_fx 为 delay-load。
+- 手动播放验证：`jt_tests.exe --play <音频文件>`（播 5 秒打印状态）。
+
+## 授权
+
+BASS / BASS_FX 个人非商业免费，商用需向 Un4seen 购买授权；
+FFmpeg 为 LGPL shared 构建，动态链接分发需附 LICENSE。
+
+## 换肤
+
+所有颜色/字体/间距/圆角走 `src/ui/Theme.h` 的 token 结构，绘制代码不硬编码颜色。
+皮肤是一个 JSON 文件（模板 `skins/default.json`）+ 可选贴图（背景/面板/碟面，
+路径相对皮肤文件目录）：改颜色写 `"#RRGGBB"`，缺字段自动回退内置默认，
+皮肤损坏不影响启动。运行时换肤在 W1 界面层接入（重载 Theme 后重建缓存并重绘）。

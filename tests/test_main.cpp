@@ -1,0 +1,421 @@
+// W0 控制台测试：无框架，断言计数 + 退出码（0=全过）。
+// 不依赖音频设备（CI 无声卡）：格式路由、引擎纯逻辑、列表、歌词、
+// EQ、在线歌词解析/缓存、JSON 兼容、Theme 换肤、状态持久化。
+// 手动播放验证：jt_tests.exe --play <音频文件>（播放约 5 秒打印状态）
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app/AppController.h"
+#include "audio/EqSettings.h"
+#include "audio/FfmpegDecoder.h"
+#include "audio/FormatRoute.h"
+#include "audio/PlayerEngine.h"
+#include "lyrics/LyricsModel.h"
+#include "lyrics/OnlineLyrics.h"
+#include "platform/Json.h"
+#include "platform/Text.h"
+#include "playlist/PlaylistModel.h"
+#include "ui/Theme.h"
+#include "visual/VisualMath.h"
+
+namespace {
+int g_pass = 0;
+int g_fail = 0;
+void check(bool ok, const char *expr, int line)
+{
+    if (ok) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::printf("FAIL line %d: %s\n", line, expr);
+    }
+}
+#define CHECK(x) check(bool(x), #x, __LINE__)
+#define CHECK_NEAR(a, b, eps) check(std::abs((a) - (b)) < (eps), #a " ~= " #b, __LINE__)
+
+std::wstring tempDir()
+{
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path()
+        / ("jt-win32-test-" + std::to_string(
+               std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(base);
+    return base.wstring();
+}
+bool writeText(const std::wstring &path, const std::string &utf8)
+{
+    return text::writeFileBytes(path,
+                                std::vector<uint8_t>(utf8.begin(), utf8.end()));
+}
+
+void testFormats()
+{
+    CHECK(PlayerEngine::isSupportedFile(L"song.mp3"));
+    CHECK(PlayerEngine::isSupportedFile(L"D:/music/Track.FLAC"));
+    CHECK(PlayerEngine::isSupportedFile(L"a.m4a"));
+    CHECK(PlayerEngine::isSupportedFile(L"a.opus"));
+    CHECK(PlayerEngine::isSupportedFile(L"a.dsf"));
+    CHECK(!PlayerEngine::isSupportedFile(L"cover.jpg"));
+    CHECK(!PlayerEngine::isSupportedFile(L"noext"));
+
+    using formatroute::Route;
+    CHECK(formatroute::routeForPath(L"a.mp3") == Route::BassFirst);
+    CHECK(formatroute::routeForPath(L"a.FLAC") == Route::BassFirst);
+    CHECK(formatroute::routeForPath(L"a.m4a") == Route::FfmpegOnly);
+    CHECK(formatroute::routeForPath(L"a.wma") == Route::FfmpegOnly);
+    CHECK(formatroute::routeForPath(L"a.txt") == Route::Unsupported);
+    CHECK(formatroute::isLosslessCodec(L"flac"));
+    CHECK(formatroute::isLosslessCodec(L"pcm_s24le"));
+    CHECK(!formatroute::isLosslessCodec(L"aac"));
+    CHECK(formatroute::isLosslessExtension(L"dsf"));
+    CHECK(!formatroute::isLosslessExtension(L"m4a"));
+
+    std::map<std::wstring, std::wstring> tags = {
+        {L"title", L" 渡口 "}, {L"album_artist", L"蔡琴"}, {L"album", L"机遇"}};
+    CHECK(formatroute::pickTitle(tags) == L"渡口");
+    CHECK(formatroute::pickArtist(tags) == L"蔡琴");
+    CHECK(formatroute::pickAlbum(tags) == L"机遇");
+    CHECK(formatroute::pickTitle({}).empty());
+}
+
+void testEngineBasics()
+{
+    PlayerEngine engine;
+    CHECK(engine.state() == PlayerEngine::State::Stopped
+          || engine.state() == PlayerEngine::State::Error); // 无声卡时 Error
+    CHECK(!engine.playing());
+    CHECK(engine.position() == 0.0);
+    CHECK(engine.fileName().empty());
+    engine.setVolume(2.0);
+    CHECK(engine.volume() == 1.0);
+    engine.setVolume(-1.0);
+    CHECK(engine.volume() == 0.0);
+    engine.setVolume(0.42);
+    CHECK_NEAR(engine.volume(), 0.42, 1e-9);
+    // 无文件控制安全
+    engine.play();
+    engine.pause();
+    engine.stop();
+    engine.seek(10.0);
+    engine.tick();
+    CHECK(!engine.playing());
+    CHECK(engine.getLevels().size() == 2);
+    CHECK(engine.getFft().size() == 512);
+    CHECK(engine.getSpectrum(32).size() == 32);
+
+    // EQ 状态机
+    CHECK(!engine.eqEnabled());
+    engine.setEqPreset(eq::vocalPresetIndex());
+    CHECK(engine.eqEnabled());
+    CHECK(engine.eqGain(2) == 3.0);
+    engine.toggleVocal();
+    CHECK(!engine.eqEnabled());
+    engine.setEqGain(0, 99.0);
+    CHECK(engine.eqGain(0) == 12.0);
+    CHECK(engine.eqPreset() == eq::customPresetIndex());
+    engine.setEqState(false, 0, {});
+    CHECK(!engine.eqEnabled());
+
+    // FFmpeg 缺文件安全
+    TrackTags tags;
+    CHECK(!ffmpeg::readTags(L"D:/no/such/file.m4a", tags, true));
+    CHECK(ffmpeg::scanPeaks(L"D:/no/such/file.m4a", 16).empty());
+    FfmpegDecoder decoder;
+    std::wstring error;
+    CHECK(!decoder.open(L"D:/no/such/file.m4a", error));
+    CHECK(!error.empty());
+}
+
+void testPlaylist()
+{
+    PlaylistModel list;
+    CHECK(list.addPaths({L"D:/m/a.mp3", L"D:/m/b.flac", L"D:/m/cover.jpg"}) == 2);
+    CHECK(list.totalCount() == 2);
+    CHECK(list.addPaths({L"D:/m/a.mp3"}) == 0); // 去重
+    CHECK(list.trackAt(0).title == L"a");
+
+    list.updateTrackTags(L"D:/m/a.mp3", L"渡口", L"蔡琴", L"机遇", 227.0);
+    CHECK(list.trackAt(0).title == L"渡口");
+    CHECK(list.trackAt(0).duration == 227.0);
+
+    PlaylistModel list2;
+    list2.addPaths({L"D:/m/Alpha.mp3", L"D:/m/Beta.mp3", L"D:/m/Alphabet.mp3"});
+    list2.setCurrentIndex(2);
+    list2.setFilter(L"alpha");
+    CHECK(list2.count() == 2);
+    CHECK(list2.currentRow() == 1);
+    CHECK(list2.sourceIndexAtRow(0) == 0);
+    list2.setFilter(L"");
+    CHECK(list2.count() == 3);
+    CHECK(list2.currentRow() == 2);
+
+    // 排序 current 跟随
+    PlaylistModel list3;
+    list3.addPaths({L"D:/m/a.mp3", L"D:/m/b.mp3", L"D:/m/c.mp3"});
+    list3.setCurrentIndex(0);
+    list3.moveRow(0, 2);
+    CHECK(list3.trackAt(0).title == L"b");
+    CHECK(list3.trackAt(2).title == L"a");
+    CHECK(list3.currentIndex() == 2);
+    // 删除当前曲
+    list3.removeSourceIndices({2});
+    CHECK(list3.currentIndex() == -1);
+    list3.clear();
+    CHECK(list3.totalCount() == 0);
+
+    // 文件夹递归 + 持久化往返（Qt 版格式兼容）
+    const std::wstring dir = tempDir();
+    writeText(dir + L"/x.mp3", "x");
+    writeText(dir + L"/y.flac", "x");
+    writeText(dir + L"/note.txt", "x");
+    std::filesystem::create_directories(std::filesystem::path(dir) / L"sub");
+    writeText(dir + L"/sub/z.ogg", "x");
+    writeText(dir + L"/sub/w.m4a", "x");
+    PlaylistModel list4;
+    list4.setStoragePath(dir + L"/playlist.json");
+    CHECK(list4.addFolderPath(dir) == 4);
+    list4.setCurrentIndex(1);
+    CHECK(list4.save());
+    PlaylistModel restored;
+    restored.setStoragePath(dir + L"/playlist.json");
+    CHECK(restored.load());
+    CHECK(restored.totalCount() == 4);
+    CHECK(restored.currentIndex() == 1);
+}
+
+void testLyrics()
+{
+    LyricsModel lyrics;
+    const std::wstring lrc =
+        L"[ti:渡口]\n[ar:蔡琴]\n[al:机遇]\n[offset:+500]\n"
+        L"[00:01.00]第一行\n"
+        L"[00:05.50][00:20.00]副歌重复\n"
+        L"[00:10:25]冒号毫秒\n"
+        L"[00:30]最后一行\n"
+        L"没有时间标签的行\n";
+    CHECK(lyrics.loadFromText(lrc, L"本地歌词 · .lrc"));
+    CHECK(lyrics.title() == L"渡口");
+    CHECK(lyrics.lineCount() == 5);
+    CHECK_NEAR(lyrics.lines().at(0).time, 0.5, 1e-9);
+    CHECK(lyrics.indexAt(0.0) == -1);
+    CHECK(lyrics.indexAt(9.0) == 1);
+    lyrics.setPosition(10.0);
+    CHECK(lyrics.currentIndex() == 2);
+    CHECK(!lyrics.loadFromText(L"[ti:只有标题]\n"));
+    CHECK(!lyrics.hasLyrics());
+
+    const std::wstring dir = tempDir();
+    writeText(dir + L"/song.flac", "x");
+    writeText(dir + L"/song.lrc", "[00:02.00]同名歌词\n");
+    CHECK(lyrics.loadForTrack(dir + L"/song.flac"));
+    CHECK(lyrics.lineCount() == 1);
+    CHECK(!lyrics.loadForTrack(dir + L"/other.flac"));
+}
+
+void testOnlineLyrics()
+{
+    using namespace onlinelyrics;
+    const std::string netSearch =
+        "{\"result\":{\"songs\":["
+        "{\"id\":111,\"name\":\"渡口\",\"artists\":[{\"name\":\"别人\"}]},"
+        "{\"id\":222,\"name\":\"渡口\",\"artists\":[{\"name\":\"蔡琴\"}]}]}}";
+    CHECK(parseNeteaseSearch(netSearch, L"渡口", L"蔡琴") == L"222");
+    CHECK(parseNeteaseSearch("{}", L"x", L"").empty());
+    const std::string netLyric =
+        "{\"lrc\":{\"lyric\":\"[00:01.00]让我与你握别\\n\\n\\n"
+        "[00:05.00]再轻轻抽出我的手\"}}";
+    CHECK(parseNeteaseLyric(netLyric).find(L"握别") != std::wstring::npos);
+    const std::string qqSearch =
+        "{\"data\":{\"song\":{\"list\":[{\"songmid\":\"midA\","
+        "\"songname\":\"渡口\",\"singer\":[{\"name\":\"蔡琴\"}]}]}}}";
+    CHECK(parseQqSearch(qqSearch, L"渡口", L"蔡琴") == L"midA");
+    const std::string qqLyric =
+        "callback({\"lyric\":\"[00:01.00]让我与你握别\\n"
+        "[00:05.00]再轻轻抽出我的手\"});";
+    CHECK(parseQqLyric(qqLyric).find(L"握别") != std::wstring::npos);
+    CHECK(cacheKey(L"蔡琴", L"渡/口") == L"蔡琴___渡_口");
+    CHECK(sourceLabel(L"qq", true) == L"QQ音乐歌词 · 缓存");
+
+    // 缓存命中（异步回调，等待完成）
+    const std::wstring dir = tempDir();
+    writeText(dir + L"/蔡琴___渡口.lrc",
+              "[by:jt-online:qq]\n[00:01.00]让我与你握别\n"
+              "[00:05.00]再轻轻抽出我的手\n");
+    OnlineLyrics online;
+    online.setCacheDir(dir);
+    std::wstring gotLrc, gotLabel;
+    bool done = false;
+    OnlineLyrics::Events ev;
+    ev.onReady = [&](const std::wstring &lrc, const std::wstring &label) {
+        gotLrc = lrc;
+        gotLabel = label;
+        done = true;
+    };
+    ev.onFailed = [&] { done = true; };
+    online.setEvents(ev);
+    online.fetch(L"渡口", L"蔡琴");
+    for (int i = 0; i < 100 && !done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(done);
+    CHECK(gotLabel == L"QQ音乐歌词 · 缓存");
+    CHECK(gotLrc.find(L"握别") != std::wstring::npos);
+}
+
+void testEqAndVisual()
+{
+    CHECK(eq::kBandCount == 9);
+    CHECK(eq::bandFreqs().front() == 62.0);
+    CHECK(eq::presets().size() == 9);
+    CHECK(eq::clampGain(99.0) == 12.0);
+    const double old5[5] = {-2, 4, 6, 2, -4};
+    const auto gains = eq::migrateGains(old5, 5);
+    CHECK(gains[2] == 4.0);
+    CHECK(gains[8] == -4.0);
+
+    CHECK(visual::levelToDb(1.0) == 0.0);
+    CHECK_NEAR(visual::levelToDb(0.1), -20.0, 0.001);
+    std::vector<float> fft(512, 0.0f);
+    fft[23] = 1.0f;
+    const auto bands = visual::spectrumBands(fft, 44100.0, 32);
+    CHECK(bands.size() == 32);
+    const std::vector<float> samples = {0.5f, -0.25f, -1.0f, 0.1f,
+                                        0.2f, 0.8f, 0.0f, -0.4f};
+    const auto peaks = visual::waveformPeaks(samples, 2, 2);
+    CHECK(peaks.size() == 4);
+    CHECK_NEAR(peaks[2], 0.2, 1e-6); // float 容差（曾致 CI 静默失败）
+    visual::PeakHold hold;
+    hold.update(0.8, 2, 0.1);
+    CHECK(hold.peak == 0.8);
+    visual::Needle needle;
+    for (int i = 0; i < 300; ++i)
+        needle.step(0.7, 1.0 / 60.0);
+    CHECK_NEAR(needle.angle, 0.7, 0.01);
+}
+
+void testJsonAndTheme()
+{
+    // JSON 往返 + Qt 格式兼容（字母序、整数无小数）
+    const auto v = json::parse("{\"b\":1,\"a\":\"渡口\",\"arr\":[1,2.5,true,null]}");
+    CHECK(v.has_value());
+    CHECK(v->find(L"a")->asString() == L"渡口");
+    CHECK(v->find(L"arr")->asArray().size() == 4);
+    CHECK(!json::parse("{bad").has_value());
+    const std::string out = json::stringify(*v);
+    CHECK(out.find("\"b\": 1") != std::string::npos);
+
+    // Theme 默认值与皮肤覆盖
+    theme::Theme t = theme::defaultTheme();
+    CHECK(t.colors.accent == (theme::Color{0xD4, 0x2B, 0x3A, 255}));
+    CHECK(theme::applyJson(t, "{\"name\":\"pink\",\"colors\":{\"accent\":\"#FF88AA\","
+                              "\"bg\":\"bad\"},\"metrics\":{\"cornerRadius\":10,"
+                              "\"rowHeight\":999},\"images\":{\"background\":\"bg.png\"}}"));
+    CHECK(t.name == L"pink");
+    CHECK(t.colors.accent == (theme::Color{0xFF, 0x88, 0xAA, 255}));
+    CHECK(t.colors.bg == (theme::Color{0x09, 0x0A, 0x0C, 255})); // 坏值回退
+    CHECK(t.metrics.cornerRadius == 10.0);
+    CHECK(t.metrics.rowHeight == 42.0); // 越界回退
+    CHECK(t.images.background == L"bg.png");
+    // 导出再导入往返
+    theme::Theme t2 = theme::defaultTheme();
+    CHECK(theme::applyJson(t2, theme::toJson(t)));
+    CHECK(t2.colors.accent == t.colors.accent);
+    CHECK(!theme::applyJson(t2, "not json"));
+    // 颜色解析
+    theme::Color c;
+    CHECK(theme::parseColor(L"#80FF0000", c) && c.a == 0x80 && c.r == 0xFF);
+    CHECK(!theme::parseColor(L"#12345", c));
+}
+
+void testAppController()
+{
+    const std::wstring dir = tempDir();
+    {
+        AppController app;
+        app.setStatePath(dir + L"/state.json");
+        app.playlist()->setStoragePath(dir + L"/playlist.json");
+        app.playlist()->addPaths({L"D:/m/a.mp3", L"D:/m/b.mp3", L"D:/m/c.mp3"});
+        app.playlist()->setCurrentIndex(2);
+        CHECK(app.nextIndex(false) == 0); // 列表循环回绕
+        CHECK(app.previousIndex() == 1);
+        app.setRepeatMode(AppController::RepeatMode::RepeatOne);
+        CHECK(app.nextIndex(false) == 2);
+        CHECK(app.nextIndex(true) == 0);
+        app.setRepeatMode(AppController::RepeatMode::Shuffle);
+        for (int i = 0; i < 20; ++i) {
+            const int idx = app.nextIndex(false);
+            CHECK(idx >= 0 && idx < 3 && idx != 2);
+        }
+        app.playlist()->setCurrentIndex(1);
+        app.player()->setVolume(0.33);
+        app.setLyricsFontSize(30);
+        app.setLyricsColor(L"#D4A84B");
+        app.setLyricsOffsetMs(-500);
+        app.setOnlineLyricsEnabled(false);
+        app.saveState();
+    }
+    AppController restored;
+    restored.setStatePath(dir + L"/state.json");
+    restored.playlist()->setStoragePath(dir + L"/playlist.json");
+    restored.restoreState();
+    CHECK(restored.playlist()->totalCount() == 3);
+    CHECK(restored.playlist()->currentIndex() == 1);
+    CHECK(restored.repeatMode() == AppController::RepeatMode::Shuffle);
+    CHECK_NEAR(restored.player()->volume(), 0.33, 1e-9);
+    CHECK(restored.lyricsFontSize() == 30);
+    CHECK(restored.lyricsColor() == L"#D4A84B");
+    CHECK(restored.lyricsOffsetMs() == -500);
+    CHECK(!restored.onlineLyricsEnabled());
+}
+
+int playFile(const std::wstring &path)
+{
+    AppController app;
+    app.setOnlineLyricsEnabled(false);
+    if (!app.player()->openPath(path, true)) {
+        std::printf("open failed: %s\n",
+                    text::wideToUtf8(app.player()->errorString()).c_str());
+        return 1;
+    }
+    std::printf("playing: %s / %s  %.1fs  %dHz %dkbps\n",
+                text::wideToUtf8(app.player()->title()).c_str(),
+                text::wideToUtf8(app.player()->artist()).c_str(),
+                app.player()->duration(), app.player()->sampleRate(),
+                app.player()->bitrateKbps());
+    for (int i = 0; i < 50; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        app.tick();
+        if (i % 10 == 0)
+            std::printf("  pos %.1f  level %.2f/%.2f\n",
+                        app.player()->positionNow(),
+                        app.player()->getLevels()[0],
+                        app.player()->getLevels()[1]);
+    }
+    app.player()->stop();
+    std::printf("ok\n");
+    return 0;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t *argv[])
+{
+    if (argc >= 3 && std::wstring(argv[1]) == L"--play")
+        return playFile(argv[2]);
+
+    testFormats();
+    testEngineBasics();
+    testPlaylist();
+    testLyrics();
+    testOnlineLyrics();
+    testEqAndVisual();
+    testJsonAndTheme();
+    testAppController();
+    std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

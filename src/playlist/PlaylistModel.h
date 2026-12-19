@@ -1,73 +1,79 @@
 #pragma once
 
-#include <QAbstractListModel>
-#include <QList>
-#include <QString>
-#include <QUrl>
-#include <QVariantList>
 #include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "playlist/Track.h"
 
 // 播放列表模型：增删、文件夹递归扫描、搜索过滤、拖拽排序、JSON 持久化。
 // 内部保存全部曲目（source 索引），搜索时 row 是过滤后的可见索引；
-// currentIndex 始终指 source 索引，currentRow 是它在当前过滤下的可见行（-1 不可见）。
-class PlaylistModel : public QAbstractListModel
-{
-    Q_OBJECT
-    Q_PROPERTY(int count READ count NOTIFY countChanged)
-    Q_PROPERTY(int totalCount READ totalCount NOTIFY countChanged)
-    Q_PROPERTY(int currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
-    Q_PROPERTY(int currentRow READ currentRow NOTIFY currentIndexChanged)
-    Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
-
+// currentIndex 始终指 source 索引，currentRow 是它在当前过滤下的可见行
+// （-1 不可见）。逻辑与 Qt 版 PlaylistModel 一一对应，去掉
+// QAbstractListModel，信号改为 Events 回调。
+//
+// 线程约定（对应 Qt 版的 QueuedConnection 回填）：
+// - 除标签扫描线程外，所有方法应在 UI 线程调用；tracks() 返回的引用
+//   也只在 UI 线程安全。
+// - 后台标签线程只把结果放入待处理队列并触发 Events::onTagUpdatesPending
+//   （在扫描线程上回调！处理函数只能 PostMessage 之类投递到 UI 线程，
+//   不要直接调模型方法）。UI 线程收到通知后调 processPendingTagUpdates()
+//   真正回填并触发 onTracksChanged。
+// - 其余 Events 回调都在调用方线程（即 UI 线程）同步触发。
+class PlaylistModel {
 public:
-    enum Roles {
-        TitleRole = Qt::UserRole + 1,
-        ArtistRole,
-        PathRole,
-        DurationRole,
-        CurrentRole,
-        SourceIndexRole,
+    struct Events {
+        std::function<void()> onCountChanged;
+        std::function<void()> onCurrentChanged;
+        std::function<void()> onFilterChanged;
+        std::function<void()> onTracksChanged;
+        // 后台标签结果待回填（扫描线程回调，见上方线程约定）
+        std::function<void()> onTagUpdatesPending;
     };
-    Q_ENUM(Roles)
 
-    explicit PlaylistModel(QObject *parent = nullptr);
-    ~PlaylistModel() override;
+    PlaylistModel();
+    ~PlaylistModel();
+    PlaylistModel(const PlaylistModel &) = delete;
+    PlaylistModel &operator=(const PlaylistModel &) = delete;
 
-    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
-    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
-    QHash<int, QByteArray> roleNames() const override;
+    // 建议在添加曲目/加载之前设置；与扫描线程的回调读取做了互斥保护
+    void setEvents(Events events)
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        m_events = std::move(events);
+    }
 
     int count() const { return int(m_visible.size()); }      // 过滤后可见数
     int totalCount() const { return int(m_tracks.size()); }  // 全部曲目数
     int currentIndex() const { return m_current; }
     int currentRow() const;
-    QString filter() const { return m_filter; }
+    const std::wstring &filter() const { return m_filter; }
 
-    const QList<Track> &tracks() const { return m_tracks; }
+    const std::vector<Track> &tracks() const { return m_tracks; }
+    // 可见行 -> source 索引表（UI 绘制可直接遍历）
+    const std::vector<int> &visibleIndices() const { return m_visible; }
     Track trackAt(int sourceIndex) const;
     int sourceIndexAtRow(int row) const;
 
-    // 持久化文件路径（默认 AppDataLocation/playlist.json，测试可改临时文件）
-    void setStoragePath(const QString &path) { m_storagePath = path; }
-    QString storagePath() const { return m_storagePath; }
+    // 持久化文件路径（默认 appDataDir()/playlist.json，测试可改临时文件）
+    void setStoragePath(const std::wstring &path) { m_storagePath = path; }
+    const std::wstring &storagePath() const { return m_storagePath; }
 
-public slots:
     void setCurrentIndex(int sourceIndex);
-    void setFilter(const QString &filter);
+    void setFilter(const std::wstring &filter);
 
-    // 添加文件（去重：同路径已存在则跳过），返回新增数
-    int addFiles(const QList<QUrl> &urls);
-    int addPaths(const QStringList &paths);
+    // 添加文件（去重：同路径已存在则跳过；不支持的扩展名跳过），返回新增数
+    int addPaths(const std::vector<std::wstring> &paths);
     // 文件夹递归扫描支持的音频文件并添加，返回新增数
-    int addFolder(const QUrl &url);
-    int addFolderPath(const QString &dirPath);
+    int addFolderPath(const std::wstring &dirPath);
 
     // 按可见行删除（多选删除）；删除当前曲时 currentIndex 置 -1
-    void removeRowsAt(const QVariantList &rows);
-    void removeSourceIndices(const QList<int> &indices);
+    void removeRowsAt(const std::vector<int> &rows);
+    void removeSourceIndices(const std::vector<int> &indices);
     void clear();
 
     // 拖拽排序：可见行 from 移到 to（过滤状态下同样可用，按可见序列重排）
@@ -76,29 +82,42 @@ public slots:
     bool save() const;
     bool load();
 
-    // 后台标签扫描结果回填（按路径匹配，标题/歌手/专辑/时长）
-    void updateTrackTags(const QString &path, const QString &title,
-                         const QString &artist, const QString &album,
-                         double duration);
-
-signals:
-    void countChanged();
-    void currentIndexChanged();
-    void filterChanged();
-    void tracksChanged();
+    // 标签回填（按路径匹配，标题/歌手/专辑/时长）；有变化才发 onTracksChanged
+    void updateTrackTags(const std::wstring &path, const std::wstring &title,
+                         const std::wstring &artist,
+                         const std::wstring &album, double duration);
+    // UI 线程调用：把后台扫描队列里的标签结果全部回填
+    void processPendingTagUpdates();
 
 private:
-    void rebuildVisible();
-    void queueTagScan(const QStringList &paths);
-    bool matches(const Track &t) const;
-    static Track makeTrack(const QString &path);
+    struct PendingTags {
+        std::wstring path;
+        std::wstring title;
+        std::wstring artist;
+        std::wstring album;
+        double duration = 0.0;
+    };
 
-    QList<Track> m_tracks;
-    QList<int> m_visible; // 可见行 -> source 索引
+    void rebuildVisible();
+    void queueTagScan(const std::vector<std::wstring> &paths);
+    bool matches(const Track &t) const;
+    static Track makeTrack(const std::wstring &path);
+
+    void fireCount() const { if (m_events.onCountChanged) m_events.onCountChanged(); }
+    void fireCurrent() const { if (m_events.onCurrentChanged) m_events.onCurrentChanged(); }
+    void fireFilter() const { if (m_events.onFilterChanged) m_events.onFilterChanged(); }
+    void fireTracks() const { if (m_events.onTracksChanged) m_events.onTracksChanged(); }
+
+    std::vector<Track> m_tracks;
+    std::vector<int> m_visible; // 可见行 -> source 索引
     int m_current = -1;
-    QString m_filter;
-    QString m_storagePath;
+    std::wstring m_filter;
+    std::wstring m_storagePath;
+    Events m_events;
+
     std::thread m_tagThread;
     std::atomic<bool> m_tagStop{false};
     std::atomic<unsigned> m_tagGeneration{0};
+    std::mutex m_pendingMutex;
+    std::vector<PendingTags> m_pending;
 };
