@@ -5,6 +5,7 @@
 // 绘制颜色、字体与主要尺寸全部读取 Theme token，不硬编码颜色。
 #include <windows.h>
 #include <d2d1.h>
+#include <d2d1helper.h>
 #include <dwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>

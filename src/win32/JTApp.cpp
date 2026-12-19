@@ -2,6 +2,8 @@
 // 按低版本裁掉 D2D1CreateFactory/DWriteCreateFactory 声明。
 #include <windows.h>
 #include <d2d1.h>
+#include <d2d1helper.h> // D2D1::ColorF/RectF 等辅助函数
+#include <windowsx.h> // TrackMouseEvent 等窗口辅助声明
 #include <dwrite.h>
 #include <wincodec.h>
 
@@ -94,7 +96,7 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     wchar_t exePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+    if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
         std::wstring dir(exePath);
         const size_t slash = dir.find_last_of(L"\\/");
         if (slash != std::wstring::npos)
@@ -145,15 +147,15 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &JTApp::wndProc;
     wc.hInstance = instance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kWindowClass;
-    if (!RegisterClassExW(&wc))
+    if (!::RegisterClassExW(&wc))
         return 1;
 
     const UINT systemDpi = GetDpiForSystem();
     m_dpiScale = systemDpi > 0 ? systemDpi / 96.0f : 1.0f;
-    m_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, L"JT Player",
+    m_hwnd = ::CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, L"JT Player",
                              WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              static_cast<int>(1440 * m_dpiScale),
                              static_cast<int>(860 * m_dpiScale),
@@ -161,27 +163,27 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     if (!m_hwnd)
         return 1;
 
-    const UINT windowDpi = GetDpiForWindow(m_hwnd);
+    const UINT windowDpi = ::GetDpiForWindow(m_hwnd);
     if (windowDpi > 0)
         m_dpiScale = windowDpi / 96.0f;
 
-    m_searchEdit = CreateWindowExW(
+    m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
         0, 0, 10, 10, m_hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchEditId)),
         instance, nullptr);
     if (m_searchEdit) {
-        SetWindowLongPtrW(m_searchEdit, GWLP_USERDATA,
+        ::SetWindowLongPtrW(m_searchEdit, GWLP_USERDATA,
                           reinterpret_cast<LONG_PTR>(this));
-        m_searchEditOldProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        m_searchEditOldProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
             m_searchEdit, GWLP_WNDPROC,
             reinterpret_cast<LONG_PTR>(&JTApp::searchEditProc)));
-        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+        ::SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"搜索歌曲 / 歌手"));
     }
     layoutSearchEdit();
-    DragAcceptFiles(m_hwnd, TRUE);
+    ::DragAcceptFiles(m_hwnd, TRUE);
 
     m_controller.restoreState();
     const int currentRow = m_controller.playlist()->currentRow();
@@ -193,15 +195,15 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     }
     m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
 
-    ShowWindow(m_hwnd, showCmd);
-    UpdateWindow(m_hwnd);
-    SetFocus(m_hwnd);
-    SetTimer(m_hwnd, kTickTimerId, kTickIntervalMs, nullptr);
+    ::ShowWindow(m_hwnd, showCmd);
+    ::UpdateWindow(m_hwnd);
+    ::SetFocus(m_hwnd);
+    ::SetTimer(m_hwnd, kTickTimerId, kTickIntervalMs, nullptr);
 
     MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
     }
     if (SUCCEEDED(comHr))
         CoUninitialize();
@@ -214,34 +216,34 @@ LRESULT CALLBACK JTApp::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_NCCREATE) {
         auto *cs = reinterpret_cast<CREATESTRUCTW *>(lp);
         self = static_cast<JTApp *>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     } else {
-        self = reinterpret_cast<JTApp *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        self = reinterpret_cast<JTApp *>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
     if (self)
         return self->handleMessage(hwnd, msg, wp, lp);
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK JTApp::searchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto *self = reinterpret_cast<JTApp *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto *self = reinterpret_cast<JTApp *>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self)
         return self->handleSearchMessage(hwnd, msg, wp, lp);
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_KEYDOWN) {
         if (wp == VK_ESCAPE) {
-            SetWindowTextW(hwnd, L"");
+            ::SetWindowTextW(hwnd, L"");
             m_controller.playlist()->setFilter(L"");
             m_selectedRows.clear();
             m_focusRow = -1;
             m_anchorRow = -1;
             m_listScrollY = 0.0;
-            SetFocus(m_hwnd);
+            ::SetFocus(m_hwnd);
             invalidate();
             return 0;
         }
@@ -250,11 +252,11 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 selectRow(0, false, false);
                 m_controller.playAtRow(0);
             }
-            SetFocus(m_hwnd);
+            ::SetFocus(m_hwnd);
             return 0;
         }
         if (wp == VK_DOWN) {
-            SetFocus(m_hwnd);
+            ::SetFocus(m_hwnd);
             if (m_controller.playlist()->count() > 0)
                 selectRow(0, false, false);
             invalidate();
@@ -262,14 +264,14 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
     }
     if (m_searchEditOldProc)
-        return CallWindowProcW(m_searchEditOldProc, hwnd, msg, wp, lp);
-    return DefWindowProcW(hwnd, msg, wp, lp);
+        return ::CallWindowProcW(m_searchEditOldProc, hwnd, msg, wp, lp);
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void JTApp::invalidate() const
 {
     if (m_hwnd)
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+        ::InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void JTApp::showNotice(const std::wstring &text)
@@ -284,7 +286,7 @@ JTApp::Layout JTApp::computeLayout() const
     Layout layout;
     RECT rc = {};
     if (m_hwnd)
-        GetClientRect(m_hwnd, &rc);
+        ::GetClientRect(m_hwnd, &rc);
     const float width = static_cast<float>(rc.right - rc.left);
     const float height = static_cast<float>(rc.bottom - rc.top);
     layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
@@ -494,7 +496,7 @@ bool JTApp::createDeviceResources()
     if (m_renderTarget)
         return true;
     RECT rc = {};
-    GetClientRect(m_hwnd, &rc);
+    ::GetClientRect(m_hwnd, &rc);
     const D2D1_SIZE_U size = D2D1::SizeU(
         static_cast<UINT32>(std::max(1L, rc.right - rc.left)),
         static_cast<UINT32>(std::max(1L, rc.bottom - rc.top)));
@@ -525,7 +527,7 @@ void JTApp::layoutSearchEdit()
         return;
     m_layout = computeLayout();
     const D2D1_RECT_F r = m_layout.search;
-    MoveWindow(m_searchEdit, static_cast<int>(r.left), static_cast<int>(r.top),
+    ::MoveWindow(m_searchEdit, static_cast<int>(r.left), static_cast<int>(r.top),
                static_cast<int>(rectWidth(r)), static_cast<int>(rectHeight(r)), TRUE);
 
     if (m_searchFont)
@@ -536,7 +538,7 @@ void JTApp::layoutSearchEdit()
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, m_theme.fonts.family.c_str());
     if (m_searchFont)
-        SendMessageW(m_searchEdit, WM_SETFONT,
+        ::SendMessageW(m_searchEdit, WM_SETFONT,
                      reinterpret_cast<WPARAM>(m_searchFont), TRUE);
     if (m_searchBrush)
         DeleteObject(m_searchBrush);
@@ -559,7 +561,7 @@ void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
         m_dpiScale = dpi / 96.0f;
     m_formatsDirty = true;
     if (suggested) {
-        SetWindowPos(m_hwnd, nullptr, suggested->left, suggested->top,
+        ::SetWindowPos(m_hwnd, nullptr, suggested->left, suggested->top,
                      suggested->right - suggested->left,
                      suggested->bottom - suggested->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1402,7 +1404,7 @@ void JTApp::drawBottomBar(const Layout &layout,
 void JTApp::onPaint()
 {
     PAINTSTRUCT ps = {};
-    BeginPaint(m_hwnd, &ps);
+    ::BeginPaint(m_hwnd, &ps);
     if (createDeviceResources() && ensureTextFormats()) {
         m_layout = computeLayout();
         m_buttons = buildButtons(m_layout);
@@ -1423,7 +1425,7 @@ void JTApp::onPaint()
         if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
             discardDeviceResources();
     }
-    EndPaint(m_hwnd, &ps);
+    ::EndPaint(m_hwnd, &ps);
 }
 
 const JTApp::Button *JTApp::buttonAt(float x, float y) const
@@ -1626,15 +1628,15 @@ void JTApp::addFolderDialog()
 
 void JTApp::handleDroppedFiles(HDROP drop)
 {
-    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    const UINT count = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
     std::vector<std::wstring> files;
     int firstAdded = -1;
     for (UINT i = 0; i < count; ++i) {
-        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        const UINT len = ::DragQueryFileW(drop, i, nullptr, 0);
         if (len == 0)
             continue;
         std::vector<wchar_t> buf(len + 1, L'\0');
-        if (DragQueryFileW(drop, i, buf.data(), len + 1) == 0)
+        if (::DragQueryFileW(drop, i, buf.data(), len + 1) == 0)
             continue;
         std::wstring path(buf.data());
         const DWORD attrs = GetFileAttributesW(path.c_str());
@@ -1649,7 +1651,7 @@ void JTApp::handleDroppedFiles(HDROP drop)
             files.push_back(std::move(path));
         }
     }
-    DragFinish(drop);
+    ::DragFinish(drop);
     if (!files.empty()) {
         const int before = m_controller.playlist()->totalCount();
         m_controller.playlist()->addPaths(files);
@@ -1712,7 +1714,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             reinterpret_cast<HWND>(lp) == m_searchEdit) {
             const int len = GetWindowTextLengthW(m_searchEdit);
             std::vector<wchar_t> buf(static_cast<size_t>(len) + 1, L'\0');
-            GetWindowTextW(m_searchEdit, buf.data(), len + 1);
+            ::GetWindowTextW(m_searchEdit, buf.data(), len + 1);
             m_controller.playlist()->setFilter(buf.data());
             m_selectedRows.clear();
             m_focusRow = -1;
@@ -1740,7 +1742,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             tme.cbSize = sizeof(tme);
             tme.dwFlags = TME_LEAVE;
             tme.hwndTrack = hwnd;
-            TrackMouseEvent(&tme);
+            ::TrackMouseEvent(&tme);
             m_mouseTracking = true;
         }
         if (m_draggingVolume) {
@@ -1778,7 +1780,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         invalidate();
         return 0;
     case WM_LBUTTONDOWN: {
-        SetFocus(hwnd);
+        ::SetFocus(hwnd);
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         m_layout = computeLayout();
@@ -1786,7 +1788,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (const Button *button = buttonAt(x, y)) {
             if (button->enabled) {
                 m_pressedButton = button->id;
-                SetCapture(hwnd);
+                ::SetCapture(hwnd);
                 invalidate();
             }
             return 0;
@@ -1794,7 +1796,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         D2D1_RECT_F volumeHit = insetRect(m_layout.volumeTrack, 0.0f, -dip(12.0));
         if (contains(volumeHit, x, y)) {
             m_draggingVolume = true;
-            SetCapture(hwnd);
+            ::SetCapture(hwnd);
             setVolumeFromX(x);
             return 0;
         }
@@ -1816,8 +1818,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_scrollbarGrabOffset = y >= thumbTop && y <= thumbTop + thumbH
                 ? y - thumbTop : thumbH * 0.5f;
             m_draggingScrollbar = true;
-            SetCapture(hwnd);
-            SendMessageW(hwnd, WM_MOUSEMOVE, wp, lp);
+            ::SetCapture(hwnd);
+            ::SendMessageW(hwnd, WM_MOUSEMOVE, wp, lp);
             return 0;
         }
         const int row = listRowAt(x, y);
@@ -1862,7 +1864,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_draggingVolume || m_draggingScrollbar) {
             m_draggingVolume = false;
             m_draggingScrollbar = false;
-            ReleaseCapture();
+            ::ReleaseCapture();
             invalidate();
             return 0;
         }
@@ -1870,7 +1872,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const Button *button = buttonAt(x, y);
             const ButtonId pressed = m_pressedButton;
             m_pressedButton = ButtonId::None;
-            ReleaseCapture();
+            ::ReleaseCapture();
             if (button && button->id == pressed && button->enabled)
                 activateButton(pressed);
             invalidate();
@@ -1902,7 +1904,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEWHEEL: {
         POINT pt = {static_cast<short>(LOWORD(lp)),
                     static_cast<short>(HIWORD(lp))};
-        ScreenToClient(hwnd, &pt);
+        ::ScreenToClient(hwnd, &pt);
         const int delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (contains(m_layout.list, static_cast<float>(pt.x),
                      static_cast<float>(pt.y))) {
@@ -1921,10 +1923,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_KEYDOWN: {
-        if (GetFocus() == m_searchEdit)
+        if (::GetFocus() == m_searchEdit)
             break;
-        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const int count = m_controller.playlist()->count();
         switch (wp) {
         case VK_SPACE:
@@ -1986,24 +1988,24 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case 'F':
             if (ctrl && m_searchEdit) {
-                SetFocus(m_searchEdit);
-                SendMessageW(m_searchEdit, EM_SETSEL, 0, -1);
+                ::SetFocus(m_searchEdit);
+                ::SendMessageW(m_searchEdit, EM_SETSEL, 0, -1);
             }
             break;
         default:
-            return DefWindowProcW(hwnd, msg, wp, lp);
+            return ::DefWindowProcW(hwnd, msg, wp, lp);
         }
         invalidate();
         return 0;
     }
     case WM_DESTROY:
-        KillTimer(hwnd, kTickTimerId);
-        DragAcceptFiles(hwnd, FALSE);
+        ::KillTimer(hwnd, kTickTimerId);
+        ::DragAcceptFiles(hwnd, FALSE);
         m_controller.saveState();
-        PostQuitMessage(0);
+        ::PostQuitMessage(0);
         return 0;
     default:
         break;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
