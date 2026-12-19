@@ -37,6 +37,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "build\Release\JT Player.exe" dist\
           Copy-Item build\Release\bass.dll dist\
+          Copy-Item build\Release\avcodec-62.dll dist\
+          Copy-Item build\Release\avformat-62.dll dist\
+          Copy-Item build\Release\avutil-60.dll dist\
+          Copy-Item build\Release\swresample-6.dll dist\
+          Copy-Item build\Release\bassflac.dll dist\
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml "dist\JT Player.exe"
           Compress-Archive -Path dist\* -DestinationPath JT-Player-Qt-win-x64.zip
 
