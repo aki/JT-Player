@@ -1,0 +1,32 @@
+﻿// JT Player exe 版本资源（W6）：CMake configure_file 按 PROJECT_VERSION
+// 生成 JTPlayer.rc，改版本只改 CMakeLists.txt 的 project() 一处。
+// 常量用数值字面量，避免依赖 windows.h 的资源编译包含路径：
+// VOS_NT_WINDOWS32=0x00040004，VFT_APP=1，语言 0x0804=简体中文。
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "aki"
+            VALUE "FileDescription", "JT Player 静听（Win32 + Direct2D 本地 HiFi 音乐播放器）"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "JTPlayer"
+            VALUE "LegalCopyright", "Copyright (C) aki. 免费分发，禁止收费。"
+            VALUE "OriginalFilename", "JTPlayer.exe"
+            VALUE "ProductName", "JT Player 静听"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

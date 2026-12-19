@@ -34,6 +34,14 @@
 #include "audio/EqSettings.h"
 #include "platform/Text.h"
 
+// 版本号由 CMake 按 PROJECT_VERSION 注入（W6 定版 1.0.0），
+// 与 exe 版本资源同源，改版本只改 CMakeLists.txt 一处。
+#ifndef JT_PLAYER_VERSION
+#define JT_PLAYER_VERSION "dev"
+#endif
+#define JT_WIDEN2(x) L##x
+#define JT_WIDEN(x) JT_WIDEN2(x)
+
 namespace {
 constexpr wchar_t kWindowClass[] = L"JTPlayerWin32Main";
 constexpr UINT_PTR kTickTimerId = 1;
@@ -2852,7 +2860,8 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
              D2D1::RectF(panel.left + dip(24.0), aboutY,
                          panel.left + dip(140.0), aboutY + dip(30.0)),
              m_formats.baseLeft.Get(), m_theme.colors.ink);
-    drawText(L"JT Player 0.5.0（Win32 + Direct2D）· 免费分发",
+    drawText(L"JT Player " JT_WIDEN(JT_PLAYER_VERSION)
+             L"（Win32 + Direct2D）· 免费分发",
              D2D1::RectF(panel.left + dip(150.0), aboutY,
                          panel.right - dip(24.0), aboutY + dip(28.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(JTPlayerWin32 VERSION 0.5.0 LANGUAGES CXX)
+project(JTPlayerWin32 VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -259,15 +259,22 @@ endforeach()
 add_test(NAME jt_tests COMMAND jt_tests)
 
 # ---------------------------------------------------------------------------
-# W4 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏界面 + 仪表 +
-# 自绘标题栏 + EQ/设置浮层面板（含换肤）
+# 主程序：Win32 窗口 + Direct2D/DirectWrite 三栏界面 + 仪表 +
+# 自绘标题栏 + EQ/设置浮层面板（含换肤）+ 托盘/媒体键/单实例（W5）
 # windowscodecs=WIC 封面解码，comdlg32=添加文件对话框，
 # dwmapi=无边框窗口阴影/圆角（系统库，零第三方界面依赖）
+# W6 定版 1.0.0：exe 版本资源由 JTPlayer.rc.in 按 PROJECT_VERSION 生成，
+# 关于面板版本号走 JT_PLAYER_VERSION 宏，改版本只改 project() 一处。
 # ---------------------------------------------------------------------------
+configure_file(src/win32/JTPlayer.rc.in
+    "${CMAKE_CURRENT_BINARY_DIR}/JTPlayer.rc" @ONLY)
 add_executable(JTPlayer WIN32
     src/app_win32.cpp
     src/win32/JTApp.cpp
-    src/win32/JTApp.h)
+    src/win32/JTApp.h
+    "${CMAKE_CURRENT_BINARY_DIR}/JTPlayer.rc")
+target_compile_definitions(JTPlayer PRIVATE
+    JT_PLAYER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
     windowscodecs comdlg32 comctl32 dwmapi)
 target_link_options(JTPlayer PRIVATE "/DELAYLOAD:bass_fx.dll")

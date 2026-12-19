@@ -28,7 +28,7 @@ Qt Widgets 版在 `qt-rewrite` 分支保留可用，验证通过后再切换默�
   附 default + deepblue 深蓝示例皮肤）。FFmpeg 改手动动态加载
   （BtbN 导入库让 MSVC 忽略 /DELAYLOAD，实测启动即加载 avcodec；
   现 exe 导入表无 FFmpeg，首次真正调用才 LoadLibrary）。
-- **W5 系统集成（当前）**：系统托盘常驻（图标按 Theme 运行时光栅化，
+- **W5 系统集成**：系统托盘常驻（图标按 Theme 运行时光栅化，
   悬停显示曲名-歌手；右键菜单播放/暂停/上一首/下一首/显示主窗口/
   关闭到托盘开关/退出，双击恢复，Explorer 重启自动重建）；媒体键
   （RegisterHotKey 全局播放暂停/上下首/停止 + WM_APPCOMMAND 降级）；
@@ -38,7 +38,14 @@ Qt Widgets 版在 `qt-rewrite` 分支保留可用，验证通过后再切换默�
   最小化到托盘为可选设置（设置面板或托盘菜单开关，默认关，存
   state.json closeToTray）；多显示器 DPI 移动适配（WM_DPICHANGED
   重算布局、显示器拔掉后窗口拉回工作区）。
-- W6 打包发布。
+- **W6 打包发布（当前，定版 1.0.0）**：版本号单源（CMake
+  `project(VERSION 1.0.0)`，exe 版本资源 `JTPlayer.rc.in` 生成、关于面板
+  宏注入）；发布 README（`README.md`：功能/格式/快捷键/换肤/许可证）+
+  MIT `LICENSE`；发布包清单核对（JTPlayer.exe + 7 DLL + skins +
+  README/LICENSE，`jt_tests.exe` 不进发布包）；workflow 增加 `v*` tag
+  触发 Release（softprops/action-gh-release，单层
+  `JT-Player-Win32.zip`），workflow 文件因 App 无 workflows 权限由
+  仓库所有者手动替换后打 tag 发布。
 
 ## 构建（Windows x64，MSVC 2022）
 
