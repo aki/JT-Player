@@ -120,6 +120,9 @@ private:
     void drawTriangle(bool nav, float cx, float cy, float s, float dir);
     void onDpiChanged(UINT dpi, const RECT *suggested);
     void layoutSearchEdit();
+    // EDIT 实际窗口矩形：内缩于 layout.search，边框/衬底由父窗画，
+    // EDIT 本体区域父窗 D2D 绘制必须剪裁排除，否则盖住输入文字。
+    D2D1_RECT_F searchEditRect(const Layout &layout) const;
     Layout computeLayout() const;
     std::vector<Button> buildButtons(const Layout &layout);
 
@@ -288,6 +291,10 @@ private:
     // 单位三角形几何缓存（工厂级，跨 render target 复用，绘制时变换）
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_playTriangle;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_navTriangle;
+    // 全窗减搜索 EDIT 矩形的剪裁几何缓存（尺寸/EDIT 位置变化才重建）
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_paintClipGeometry;
+    D2D1_RECT_F m_paintClipKey{};
+    D2D1_SIZE_F m_paintClipSize{};
     // resize 拖动节流：WM_ENTERSIZEMOVE..EXITSIZEMOVE 期间限制
     // render target Resize + 全窗重绘频率，避免背缓冲反复重分配
     // 造成拖动中内存瞬时暴涨（松手后恢复）。

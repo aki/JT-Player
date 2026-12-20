@@ -250,8 +250,12 @@ int JTApp::run(HINSTANCE instance, int showCmd)
 
     const UINT systemDpi = GetDpiForSystem();
     m_dpiScale = systemDpi > 0 ? systemDpi / 96.0f : 1.0f;
+    // WS_CLIPCHILDREN：父窗绘制不进入子窗（搜索 EDIT）区域，
+    // 否则 D2D 全窗重绘会把 EDIT 文字整块涂掉且不使其失效，
+    // 输入的字符被盖住、只剩光标闪烁。
     m_hwnd = ::CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, L"JT Player",
-                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             CW_USEDEFAULT, CW_USEDEFAULT,
                              static_cast<int>(1440 * m_dpiScale),
                              static_cast<int>(860 * m_dpiScale),
                              nullptr, nullptr, instance, this);
@@ -731,12 +735,20 @@ void JTApp::discardDeviceResources()
     m_renderTarget.Reset();
 }
 
+D2D1_RECT_F JTApp::searchEditRect(const Layout &layout) const
+{
+    return D2D1::RectF(layout.search.left + dip(8.0),
+                       layout.search.top + dip(3.0),
+                       layout.search.right - dip(8.0),
+                       layout.search.bottom - dip(3.0));
+}
+
 void JTApp::layoutSearchEdit()
 {
     if (!m_hwnd || !m_searchEdit)
         return;
     m_layout = computeLayout();
-    const D2D1_RECT_F r = m_layout.search;
+    const D2D1_RECT_F r = searchEditRect(m_layout);
     const int x = static_cast<int>(r.left);
     const int y = static_cast<int>(r.top);
     const int w = static_cast<int>(rectWidth(r));
@@ -2109,6 +2121,51 @@ void JTApp::onPaint()
         m_layout = computeLayout();
         m_buttons = buildButtons(m_layout);
         m_renderTarget->BeginDraw();
+        // 搜索 EDIT 可见时，D2D 绘制剪裁排除 EDIT 矩形：HWND render
+        // target 的 Clear/填充不受 WS_CLIPCHILDREN 约束，不排除就会
+        // 把 EDIT 输入文字整块涂掉（子窗不失效、只剩光标闪）。
+        bool clipPushed = false;
+        if (m_searchEdit && ::IsWindowVisible(m_searchEdit) && m_d2dFactory) {
+            const D2D1_SIZE_F size = m_renderTarget->GetSize();
+            const D2D1_RECT_F edit = searchEditRect(m_layout);
+            if (!m_paintClipGeometry ||
+                edit.left != m_paintClipKey.left ||
+                edit.top != m_paintClipKey.top ||
+                edit.right != m_paintClipKey.right ||
+                edit.bottom != m_paintClipKey.bottom ||
+                size.width != m_paintClipSize.width ||
+                size.height != m_paintClipSize.height) {
+                Microsoft::WRL::ComPtr<ID2D1RectangleGeometry> full;
+                Microsoft::WRL::ComPtr<ID2D1RectangleGeometry> hole;
+                Microsoft::WRL::ComPtr<ID2D1PathGeometry> combined;
+                if (SUCCEEDED(m_d2dFactory->CreateRectangleGeometry(
+                        D2D1::RectF(0.0f, 0.0f, size.width, size.height),
+                        &full)) &&
+                    SUCCEEDED(m_d2dFactory->CreateRectangleGeometry(
+                        D2D1::RectF(edit.left - 1.0f, edit.top - 1.0f,
+                                    edit.right + 1.0f, edit.bottom + 1.0f),
+                        &hole)) &&
+                    SUCCEEDED(m_d2dFactory->CreatePathGeometry(&combined))) {
+                    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(combined->Open(&sink)) &&
+                        SUCCEEDED(full->CombineWithGeometry(
+                            hole.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr,
+                            sink.Get())) &&
+                        SUCCEEDED(sink->Close())) {
+                        m_paintClipGeometry = combined;
+                        m_paintClipKey = edit;
+                        m_paintClipSize = size;
+                    }
+                }
+            }
+            if (m_paintClipGeometry) {
+                m_renderTarget->PushLayer(
+                    D2D1::LayerParameters(D2D1::InfiniteRect(),
+                                          m_paintClipGeometry.Get()),
+                    nullptr);
+                clipPushed = true;
+            }
+        }
         m_renderTarget->Clear(toD2D(m_theme.colors.bg));
         drawLeftPanel(m_layout);
         drawCenterPanel(m_layout);
@@ -2124,6 +2181,8 @@ void JTApp::onPaint()
         }
         drawPanel(); // W4 浮层（EQ/设置）
         drawOverlay(); // 右键菜单/属性/删除确认压在最上层
+        if (clipPushed)
+            m_renderTarget->PopLayer();
         if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
             discardDeviceResources();
     }
@@ -4197,7 +4256,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_focusRow = -1;
             m_anchorRow = -1;
             m_listScrollY = 0.0;
-            invalidate();
+            // 输入中只刷列表区，不全窗重绘，避免反复覆盖搜索 EDIT
+            invalidateRect(m_layout.list);
+            invalidateRect(m_layout.listTitle);
             return 0;
         }
         break;
