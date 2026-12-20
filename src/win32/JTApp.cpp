@@ -1040,22 +1040,31 @@ void JTApp::ensureWaveformScan()
     invalidateRect(m_layout.waveform);
 }
 
-void JTApp::seekWaveformAt(float x, bool finalSeek)
+double JTApp::waveformRatioAt(float x) const
+{
+    const float pad = dip(m_theme.metrics.padding);
+    const float left = m_layout.waveform.left + pad;
+    const float width = std::max(1.0f, rectWidth(m_layout.waveform) - pad * 2);
+    return std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0);
+}
+
+// 拖动中只更新预览位置/时间，不 seek（避免 FFmpeg 流重建卡顿）；
+// 松手时 seekWaveformAt 落最终位置。点击在按下时直接 seek。
+void JTApp::previewWaveformAt(float x)
+{
+    if (m_controller.player()->duration() <= 0.0)
+        return;
+    m_waveHoverRatio = waveformRatioAt(x);
+    invalidateRect(m_layout.waveform);
+}
+
+void JTApp::seekWaveformAt(float x)
 {
     PlayerEngine *player = m_controller.player();
     if (player->duration() <= 0.0)
         return;
-    const float pad = dip(m_theme.metrics.padding);
-    const float left = m_layout.waveform.left + pad;
-    const float width = std::max(1.0f, rectWidth(m_layout.waveform) - pad * 2);
-    const double ratio =
-        std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0);
+    const double ratio = waveformRatioAt(x);
     m_waveHoverRatio = ratio;
-    // 拖动中节流 seek（FFmpeg 格式 seek 要重建流），松手时落最终位置
-    const ULONGLONG now = GetTickCount64();
-    if (!finalSeek && now - m_lastWaveSeekMs < 150)
-        return;
-    m_lastWaveSeekMs = now;
     player->seek(ratio * player->duration());
     invalidateRect(m_layout.waveform);
     invalidateRect(m_layout.bottomBar);
@@ -1202,7 +1211,7 @@ void JTApp::drawWaveform(const Layout &layout)
         const float playX = left + static_cast<float>(ratio) * (right - left);
         drawLine(playX, top - dip(2.0), playX, bottom + dip(2.0),
                  m_theme.colors.accent, dip(2.0));
-        if (m_waveHoverRatio >= 0.0 && !m_draggingWaveform) {
+        if (m_waveHoverRatio >= 0.0) {
             const float hoverX =
                 left + static_cast<float>(m_waveHoverRatio) * (right - left);
             drawLine(hoverX, top, hoverX, bottom, m_theme.colors.muted,
@@ -2328,14 +2337,11 @@ const wchar_t *const kLyricsColorPresets[] = {
 };
 constexpr int kLyricsColorPresetCount = 6;
 
+// 窄字符串标签是 UTF-8（/utf-8 编译，EQ 预设中文名等），必须走
+// UTF-8 解码转宽字符；逐字节 widen 会把中文拆成乱码。
 std::wstring widenLabel(const char *s)
 {
-    std::wstring out;
-    if (s) {
-        for (const char *p = s; *p; ++p)
-            out.push_back(wchar_t(static_cast<unsigned char>(*p)));
-    }
-    return out;
+    return s ? text::utf8ToWide(s) : std::wstring();
 }
 
 } // namespace
@@ -3714,7 +3720,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (m_draggingWaveform) {
-            seekWaveformAt(x, false);
+            previewWaveformAt(x); // 拖动中只预览，不 seek
             return 0;
         }
         // 波形悬停预览线 + 时间
@@ -3846,7 +3852,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_controller.player()->duration() > 0.0) {
             m_draggingWaveform = true;
             ::SetCapture(hwnd);
-            seekWaveformAt(x, true);
+            seekWaveformAt(x);
             return 0;
         }
         return 0;
@@ -3863,7 +3869,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_draggingWaveform) {
             m_draggingWaveform = false;
             ::ReleaseCapture();
-            seekWaveformAt(x, true); // 松手落最终位置
+            seekWaveformAt(x); // 松手落最终位置
             invalidate();
             return 0;
         }

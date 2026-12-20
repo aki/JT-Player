@@ -140,7 +140,9 @@ private:
     void updateMeters(double dtSeconds);
     bool metersSettled() const;
     void ensureWaveformScan();
-    void seekWaveformAt(float x, bool finalSeek);
+    double waveformRatioAt(float x) const;
+    void previewWaveformAt(float x);
+    void seekWaveformAt(float x);
     void ensureCoverBitmap();
 
     void fillRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha = 1.0f);
@@ -286,7 +288,6 @@ private:
     bool m_waveScanning = false;
     bool m_draggingWaveform = false;
     double m_waveHoverRatio = -1.0;               // -1 = 无悬停预览
-    ULONGLONG m_lastWaveSeekMs = 0;
 
     // W4 面板状态
     Panel m_panel = Panel::None;
