@@ -1,10 +1,20 @@
-node_modules/
-release/
-app.asar
-tools/
+# Win32 / CMake build output
+build/
+dist/
+_deps/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.lib
+*.ilk
+*.exp
+*.res
 *.zip
 *.log
+
+# Editor / OS
+.vs/
+*.user
 .DS_Store
 Thumbs.db
-assets/
-
