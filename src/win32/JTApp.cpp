@@ -507,8 +507,11 @@ JTApp::Layout JTApp::computeLayout() const
                                 width - rightW - spacing, bodyBottom);
 
     const float pad = dip(m_theme.metrics.padding);
-    // 左栏不再放封面卡/歌名区：列表框直接顶到标题栏下方。
-    float y = layout.left.top + pad;
+    // 左栏不再放封面卡/歌名区：保留播放列表标题行，列表在其下方。
+    float y = layout.left.top + pad * 0.5f;
+    layout.listTitle = D2D1::RectF(layout.left.left, y, layout.left.right,
+                                   y + dip(28.0));
+    y = layout.listTitle.bottom + spacing * 0.5f;
     const float searchH = dip(30.0);
     const float buttonsH = dip(38.0);
     layout.listButtons = D2D1::RectF(layout.left.left + pad,
@@ -1561,11 +1564,13 @@ void JTApp::drawLeftPanel(const Layout &layout)
     const float pad = dip(m_theme.metrics.padding);
     const float spacing = dip(m_theme.metrics.spacing);
 
+    PlaylistModel *playlist = m_controller.playlist();
+    drawPanelTitle(layout.listTitle, L"播放列表 PLAYLIST",
+                   std::to_wstring(playlist->totalCount()) + L" 首");
+
     fillRoundRect(layout.list, m_theme.colors.bg, 0.55f);
     strokeRoundRect(layout.list, m_theme.colors.line,
                     dip(m_theme.metrics.borderWidth));
-
-    PlaylistModel *playlist = m_controller.playlist();
     const float rowH = dip(m_theme.metrics.rowHeight);
     const int count = playlist->count();
     if (count == 0) {
@@ -1925,10 +1930,10 @@ void JTApp::drawBottomBar(const Layout &layout,
     drawLine(layout.bottomBar.left, layout.bottomBar.top,
              layout.bottomBar.right, layout.bottomBar.top,
              m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-    const float pad = dip(m_theme.metrics.padding);
     PlayerEngine *player = m_controller.player();
 
-    // 播放实时时间与齿轮/VOCAL/EQ 同一行，放在 EQ 与上一曲之间。
+    // 播放时间 + TRACK/码率/格式与齿轮/VOCAL/EQ 同一行，
+    // 成组放在 EQ 与上一曲之间（时间在上、标签在下），底栏最下行不再留。
     const float spacing = dip(m_theme.metrics.spacing);
     D2D1_RECT_F eqRect{};
     D2D1_RECT_F previousRect{};
@@ -1938,37 +1943,43 @@ void JTApp::drawBottomBar(const Layout &layout,
         else if (button.id == ButtonId::Previous)
             previousRect = button.rect;
     }
-    if (rectWidth(eqRect) > 0.0f && rectWidth(previousRect) > 0.0f &&
-        previousRect.left - eqRect.right > dip(90.0)) {
-        const std::wstring timeText = formatTime(player->positionNow()) +
-            L" / " + formatTime(player->duration());
-        drawText(timeText,
-                 D2D1::RectF(eqRect.right + spacing, eqRect.top,
-                             previousRect.left - spacing, eqRect.bottom),
-                 m_formats.titleCenter.Get(), m_theme.colors.signal);
-    }
+    if (rectWidth(eqRect) > 0.0f && rectWidth(previousRect) > 0.0f) {
+        const float regionLeft = eqRect.right + spacing;
+        const float regionRight = previousRect.left - spacing;
+        const float regionW = regionRight - regionLeft;
+        if (regionW > dip(90.0)) {
+            const float centerY = (eqRect.top + eqRect.bottom) * 0.5f;
+            const std::wstring timeText =
+                formatTime(player->positionNow()) + L" / " +
+                formatTime(player->duration());
+            drawText(timeText,
+                     D2D1::RectF(regionLeft, centerY - dip(26.0), regionRight,
+                                 centerY + dip(2.0)),
+                     m_formats.titleCenter.Get(), m_theme.colors.signal);
 
-    // TRACK 与码率/格式留在左下行。
-    const int current = m_controller.playlist()->currentIndex();
-    wchar_t trackBuf[64] = {};
-    swprintf_s(trackBuf, L"TRACK %02d / %02d", current >= 0 ? current + 1 : 0,
-               m_controller.playlist()->totalCount());
-    drawText(trackBuf,
-             D2D1::RectF(layout.bottomBar.left + pad,
-                         layout.bottomBar.bottom - dip(30.0),
-                         layout.bottomBar.left + dip(150.0),
-                         layout.bottomBar.bottom - dip(4.0)),
-             m_formats.monoLeft.Get(), m_theme.colors.muted);
-    std::wstring formatInfo;
-    if (player->bitrateKbps() > 0)
-        formatInfo = std::to_wstring(player->bitrateKbps()) + L" KBPS";
-    formatInfo = joinDisplay(formatInfo, upperAscii(player->formatName()), L"  ");
-    drawText(formatInfo,
-             D2D1::RectF(layout.bottomBar.left + dip(152.0),
-                         layout.bottomBar.bottom - dip(30.0),
-                         layout.bottomBar.left + dip(300.0),
-                         layout.bottomBar.bottom - dip(4.0)),
-             m_formats.monoLeft.Get(), m_theme.colors.gold);
+            const int current = m_controller.playlist()->currentIndex();
+            wchar_t trackBuf[64] = {};
+            swprintf_s(trackBuf, L"TRACK %02d / %02d",
+                       current >= 0 ? current + 1 : 0,
+                       m_controller.playlist()->totalCount());
+            std::wstring formatInfo;
+            if (player->bitrateKbps() > 0) {
+                // 窄窗口缩写单位，防与两侧按钮重叠/截断。
+                formatInfo = std::to_wstring(player->bitrateKbps()) +
+                    (regionW >= dip(210.0) ? L" KBPS" : L"K");
+            }
+            formatInfo = joinDisplay(formatInfo,
+                                     upperAscii(player->formatName()), L" ");
+            const std::wstring infoText =
+                joinDisplay(trackBuf, formatInfo, L"  ");
+            if (!infoText.empty()) {
+                drawText(infoText,
+                         D2D1::RectF(regionLeft, centerY + dip(2.0),
+                                     regionRight, centerY + dip(26.0)),
+                         m_formats.monoCenter.Get(), m_theme.colors.gold);
+            }
+        }
+    }
 
     for (const Button &button : buttons) {
         if (button.id == ButtonId::AddFiles ||
