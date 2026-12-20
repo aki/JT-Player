@@ -300,7 +300,7 @@ add_executable(JTPlayer WIN32
 target_compile_definitions(JTPlayer PRIVATE
     JT_PLAYER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
-    windowscodecs comdlg32 comctl32 dwmapi)
+    windowscodecs comdlg32 comctl32 dwmapi d3d11 dxgi dcomp)
 target_link_options(JTPlayer PRIVATE "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(JTPlayer PRIVATE delayimp)
 add_custom_command(TARGET JTPlayer POST_BUILD
@@ -317,4 +317,25 @@ foreach(_dll ${FFMPEG_DLLS})
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${FFMPEG_ROOT}/bin/${_dll}"
                 "$<TARGET_FILE_DIR:JTPlayer>/${_dll}")
+endforeach()
+
+# ---------------------------------------------------------------------------
+# P1-3 构建优化：LTO/IPO（/GL+/LTCG）+ /O2 /Gw + /OPT:REF,ICF。
+# 只作用于 Release；IPO 不可用时静默跳过，不阻断构建。
+# ---------------------------------------------------------------------------
+include(CheckIPOSupported)
+check_ipo_supported(RESULT _ipo_ok OUTPUT _ipo_msg)
+foreach(_target player_engine JTPlayer jt_tests qjs)
+    if(TARGET ${_target})
+        if(_ipo_ok)
+            set_property(TARGET ${_target} PROPERTY
+                INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endif()
+        target_compile_options(${_target} PRIVATE
+            $<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/Gw>)
+    endif()
+endforeach()
+foreach(_target JTPlayer jt_tests)
+    target_link_options(${_target} PRIVATE
+        $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endforeach()

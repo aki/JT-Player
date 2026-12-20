@@ -12,7 +12,11 @@
 // 任务栏进度条 + 缩略图按钮、关闭到托盘可选设置。
 #include <windows.h>
 #include <d2d1.h>
+#include <d2d1_1.h> // D2D 1.1 设备上下文（P1-4）
 #include <d2d1helper.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h> // DirectComposition 浮层（P2-6）
 #include <dwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -21,6 +25,7 @@
 #include <array>
 #include <cstdint>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -111,6 +116,10 @@ private:
     LRESULT handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool createDeviceResources();
+    // P1-4 现代呈现：D3D11 + DXGI 合成交换链 + D2D 1.1 设备上下文；
+    // 任一步失败回退旧 ID2D1HwndRenderTarget 路径，绝不黑屏。
+    bool createModernResources(UINT width, UINT height);
+    bool createSwapChainTargets(UINT width, UINT height);
     void discardDeviceResources();
     bool ensureTextFormats(bool force = false);
     void onPaint();
@@ -151,7 +160,9 @@ private:
     double waveformRatioAt(float x) const;
     void previewWaveformAt(float x);
     void seekWaveformAt(float x);
-    void ensureCoverBitmap();
+    void ensureCoverBitmap(); // P1-2：后台 WIC 解码，PostMessage 回 UI
+    void handleCoverReady(void *resultPtr);
+    void drawOverlayLayer(bool clearOnly = false); // P2-6 DComp 浮层
 
     void fillRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha = 1.0f);
     void strokeRect(const D2D1_RECT_F &rect, const theme::Color &color,
@@ -322,8 +333,60 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<IWICImagingFactory> m_wicFactory;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_renderTarget;
+    // 呈现目标抽象：现代路径指向设备上下文，旧路径指向 HwndRT，
+    // 全部绘制代码只用 ID2D1RenderTarget 接口，两条路径共用。
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> m_renderTarget;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brush;
+    // P1-4/P2-6 现代呈现资源（失败时全部为空，走旧路径）
+    bool m_useModern = false;
+    bool m_useDComp = false;
+    Microsoft::WRL::ComPtr<ID2D1Factory1> m_d2dFactory1;
+    Microsoft::WRL::ComPtr<ID3D11Device> m_d3dDevice;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> m_swapChain;
+    Microsoft::WRL::ComPtr<ID2D1Device> m_d2dDevice;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_deviceContext;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_targetBitmap;
+    Microsoft::WRL::ComPtr<IDCompositionDevice> m_dcompDevice;
+    Microsoft::WRL::ComPtr<IDCompositionTarget> m_dcompTarget;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> m_rootVisual;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> m_mainVisual;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> m_overlayVisual;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> m_overlaySwapChain;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_overlayContext;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_overlayBitmap;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_overlayBrush;
+    bool m_overlayShown = false; // 浮层当前是否有内容（关闭时清一次）
+    // P1-1 文本布局缓存：key=文本+格式+宽高，LRU 上限淘汰；
+    // 格式重建（DPI/换肤/字号）时整表清空。
+    struct TextLayoutKey {
+        std::wstring text;
+        const void *format = nullptr;
+        int width = 0;
+        int height = 0;
+        bool operator==(const TextLayoutKey &o) const
+        {
+            return format == o.format && width == o.width &&
+                   height == o.height && text == o.text;
+        }
+    };
+    struct TextLayoutKeyHash {
+        size_t operator()(const TextLayoutKey &k) const
+        {
+            size_t h = std::hash<std::wstring>{}(k.text);
+            h ^= std::hash<const void *>{}(k.format) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.width * 1315423911u + k.height);
+            return h;
+        }
+    };
+    struct TextLayoutEntry {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        uint64_t lastUse = 0;
+    };
+    std::unordered_map<TextLayoutKey, TextLayoutEntry, TextLayoutKeyHash>
+        m_textLayoutCache;
+    uint64_t m_textLayoutClock = 0;
+    // P1-2 封面异步解码代次：切歌后旧结果丢弃
+    int m_coverGeneration = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_coverBitmap;
     std::wstring m_coverKey;
     // 单位三角形几何缓存（工厂级，跨 render target 复用，绘制时变换）

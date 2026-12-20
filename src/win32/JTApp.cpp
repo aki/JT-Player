@@ -2,7 +2,11 @@
 // 按低版本裁掉 D2D1CreateFactory/DWriteCreateFactory 声明。
 #include <windows.h>
 #include <d2d1.h>
-#include <d2d1helper.h> // D2D1::ColorF/RectF 等辅助函数
+#include <d2d1_1.h>
+#include <d2d1helper.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h> // D2D1::ColorF/RectF 等辅助函数
 // 不要包含 windowsx.h：它的 Get/SetWindowLongPtr 等宏会污染
 // LONG_PTR/WNDPROC 转换（MSVC 报 C2632 'long' followed by 'long'、
 // C2440 LONG_PTR 与 WNDPROC 无法转换）。TrackMouseEvent 声明在
@@ -19,6 +23,7 @@
 #include <commctrl.h> // ImageList（任务栏缩略图按钮图标，W5）
 #include <cstring>
 #include <memory>
+#include <thread>
 
 // EM_SETCUEBANNER 原定义在 commctrl 头文件；本地定义以彻底去掉
 // commctrl 子类化 API 依赖，搜索框子类化改用
@@ -55,6 +60,7 @@ constexpr int kSpectrumBands = 32;
 // W5 系统集成常量
 constexpr UINT kTrayMsg = WM_APP + 2;
 constexpr UINT kOnlineEventMsg = WM_APP + 3; // 在线搜索/试听/下载后台结果
+constexpr UINT kCoverReadyMsg = WM_APP + 4; // 封面后台解码完成（P1-2）
 constexpr int kPanelEditId = 1002;
 constexpr UINT kTrayIconId = 1;
 constexpr ULONG_PTR kCopyDataMagic = 0x4A54504C; // 'JTPL' 单实例转发标记
@@ -735,6 +741,7 @@ bool JTApp::ensureTextFormats(bool force)
         return true;
     };
 
+    m_textLayoutCache.clear(); // 格式对象即将重建，旧布局全部失效
     const auto &fonts = m_theme.fonts;
     const double smallSize = std::max(10.0, fonts.baseSize - 1.0);
     const double lyrics = std::clamp(
@@ -760,20 +767,174 @@ bool JTApp::ensureTextFormats(bool force)
     return ok;
 }
 
+bool JTApp::createSwapChainTargets(UINT width, UINT height)
+{
+    // 为主/浮层交换链各建 D2D 目标位图并绑定设备上下文。
+    auto makeTarget = [&](IDXGISwapChain1 *swapChain,
+                          ID2D1DeviceContext *context,
+                          Microsoft::WRL::ComPtr<ID2D1Bitmap1> &out) {
+        Microsoft::WRL::ComPtr<IDXGISurface> surface;
+        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&surface))))
+            return false;
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED));
+        out.Reset();
+        if (FAILED(context->CreateBitmapFromDxgiSurface(surface.Get(), &props,
+                                                        &out)))
+            return false;
+        context->SetTarget(out.Get());
+        return true;
+    };
+    (void)width; (void)height;
+    if (!makeTarget(m_swapChain.Get(), m_deviceContext.Get(), m_targetBitmap))
+        return false;
+    if (m_overlaySwapChain && m_overlayContext &&
+        !makeTarget(m_overlaySwapChain.Get(), m_overlayContext.Get(),
+                    m_overlayBitmap))
+        return false;
+    return true;
+}
+
+bool JTApp::createModernResources(UINT width, UINT height)
+{
+    // P1-4 + P2-6：D3D11 设备 -> DXGI 合成交换链 -> D2D 1.1
+    // 设备上下文；DirectComposition 根视觉含主层 + 浮层两层。
+    // 任一步失败返回 false，由 createDeviceResources 回退旧路径。
+    if (!m_d2dFactory1) {
+        if (FAILED(m_d2dFactory.As(&m_d2dFactory1)) || !m_d2dFactory1)
+            return false;
+    }
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(::D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+            D3D11_SDK_VERSION, &m_d3dDevice, &featureLevel, nullptr))) {
+        // 无硬件加速（远程桌面/虚拟机）时试 WARP 软件光栅，仍走现代路径
+        if (FAILED(::D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0,
+                D3D11_SDK_VERSION, &m_d3dDevice, &featureLevel, nullptr)))
+            return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+    if (FAILED(m_d3dDevice.As(&dxgiDevice)))
+        return false;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory;
+    if (FAILED(dxgiDevice->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory))))
+        return false;
+    if (FAILED(m_d2dFactory1->CreateDevice(dxgiDevice.Get(), &m_d2dDevice)))
+        return false;
+    if (FAILED(m_d2dDevice->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_deviceContext)))
+        return false;
+
+    auto makeSwapChain = [&](DXGI_ALPHA_MODE alpha,
+                             Microsoft::WRL::ComPtr<IDXGISwapChain1> &out) {
+        DXGI_SWAP_CHAIN_DESC1 desc = {};
+        desc.Width = width;
+        desc.Height = height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = alpha;
+        return SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(
+            m_d3dDevice.Get(), &desc, nullptr, &out));
+    };
+    if (!makeSwapChain(DXGI_ALPHA_MODE_IGNORE, m_swapChain))
+        return false;
+
+    // DirectComposition：主层 + 浮层（面板/菜单独立视觉层，
+    // 打开/关闭只重绘浮层，不重绘主窗）。DComp 失败不致命：
+    // 退到交换链直绑窗口呈现（仍是 D2D 1.1 路径，无浮层分离）。
+    bool dcompOk = false;
+    if (SUCCEEDED(::DCompositionCreateDevice(
+            dxgiDevice.Get(), IID_PPV_ARGS(&m_dcompDevice))) &&
+        SUCCEEDED(m_dcompDevice->CreateTargetForHwnd(m_hwnd, TRUE,
+                                                     &m_dcompTarget)) &&
+        SUCCEEDED(m_dcompDevice->CreateVisual(&m_rootVisual)) &&
+        SUCCEEDED(m_dcompDevice->CreateVisual(&m_mainVisual)) &&
+        SUCCEEDED(m_dcompDevice->CreateVisual(&m_overlayVisual)) &&
+        makeSwapChain(DXGI_ALPHA_MODE_PREMULTIPLIED, m_overlaySwapChain) &&
+        SUCCEEDED(m_d2dDevice->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_overlayContext))) {
+        m_mainVisual->SetContent(m_swapChain.Get());
+        m_overlayVisual->SetContent(m_overlaySwapChain.Get());
+        m_rootVisual->AddVisual(m_mainVisual.Get(), FALSE, nullptr);
+        m_rootVisual->AddVisual(m_overlayVisual.Get(), TRUE, m_mainVisual.Get());
+        m_dcompTarget->SetRoot(m_rootVisual.Get());
+        dcompOk = SUCCEEDED(m_dcompDevice->Commit());
+    }
+    if (!dcompOk) {
+        // 无 DComp：主交换链改绑窗口（需重建为 ForHwnd），浮层关闭
+        m_overlaySwapChain.Reset();
+        m_overlayContext.Reset();
+        m_dcompDevice.Reset();
+        m_dcompTarget.Reset();
+        m_rootVisual.Reset();
+        m_mainVisual.Reset();
+        m_overlayVisual.Reset();
+        DXGI_SWAP_CHAIN_DESC1 desc = {};
+        desc.Width = width;
+        desc.Height = height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        m_swapChain.Reset();
+        if (FAILED(dxgiFactory->CreateSwapChainForHwnd(
+                m_d3dDevice.Get(), m_hwnd, &desc, nullptr, nullptr,
+                &m_swapChain)))
+            return false;
+        dxgiFactory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER);
+    }
+    m_useDComp = dcompOk;
+    if (!createSwapChainTargets(width, height))
+        return false;
+    m_renderTarget = m_deviceContext;
+    if (FAILED(m_renderTarget->CreateSolidColorBrush(
+            toD2D(m_theme.colors.ink), &m_brush)))
+        return false;
+    if (m_overlayContext &&
+        FAILED(m_overlayContext->CreateSolidColorBrush(
+            toD2D(m_theme.colors.ink), &m_overlayBrush))) {
+        m_useDComp = false; // 浮层不可用则面板回主层绘制
+    }
+    m_useModern = true;
+    return true;
+}
+
 bool JTApp::createDeviceResources()
 {
     if (m_renderTarget)
         return true;
     RECT rc = {};
     ::GetClientRect(m_hwnd, &rc);
-    const D2D1_SIZE_U size = D2D1::SizeU(
-        static_cast<UINT32>(std::max(1L, rc.right - rc.left)),
-        static_cast<UINT32>(std::max(1L, rc.bottom - rc.top)));
+    const UINT width =
+        static_cast<UINT>(std::max(1L, rc.right - rc.left));
+    const UINT height =
+        static_cast<UINT>(std::max(1L, rc.bottom - rc.top));
+    // 先试现代路径（D2D 1.1 + 交换链 + DComp），失败回退旧路径
+    if (createModernResources(width, height)) {
+        m_coverKey.clear();
+        m_coverBitmap.Reset();
+        return ensureTextFormats();
+    }
+    discardDeviceResources(); // 清掉现代路径的半成品
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> hwndTarget;
     if (FAILED(m_d2dFactory->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(),
-            D2D1::HwndRenderTargetProperties(m_hwnd, size),
-            &m_renderTarget)))
+            D2D1::HwndRenderTargetProperties(
+                m_hwnd, D2D1::SizeU(width, height)),
+            &hwndTarget)))
         return false;
+    m_renderTarget = hwndTarget;
     if (FAILED(m_renderTarget->CreateSolidColorBrush(
             toD2D(m_theme.colors.ink), &m_brush)))
         return false;
@@ -784,10 +945,34 @@ bool JTApp::createDeviceResources()
 
 void JTApp::discardDeviceResources()
 {
+    // 设备丢失/重建：现代与旧路径资源全清，下次绘制重走创建
+    // （现代优先，仍失败回退旧路径，不黑屏）。
     m_coverBitmap.Reset();
     m_coverKey.clear();
+    ++m_coverGeneration; // 在途封面解码结果作废
     m_brush.Reset();
+    m_overlayBrush.Reset();
+    m_targetBitmap.Reset();
+    m_overlayBitmap.Reset();
+    if (m_deviceContext)
+        m_deviceContext->SetTarget(nullptr);
+    if (m_overlayContext)
+        m_overlayContext->SetTarget(nullptr);
     m_renderTarget.Reset();
+    m_deviceContext.Reset();
+    m_overlayContext.Reset();
+    m_swapChain.Reset();
+    m_overlaySwapChain.Reset();
+    m_d2dDevice.Reset();
+    m_d3dDevice.Reset();
+    m_mainVisual.Reset();
+    m_overlayVisual.Reset();
+    m_rootVisual.Reset();
+    m_dcompTarget.Reset();
+    m_dcompDevice.Reset();
+    m_useModern = false;
+    m_useDComp = false;
+    m_overlayShown = false;
 }
 
 D2D1_RECT_F JTApp::searchEditRect(const Layout &layout) const
@@ -917,8 +1102,31 @@ void JTApp::applyResize(UINT width, UINT height)
     m_hasPendingResize = false;
     if (m_renderTarget && width > 0 && height > 0) {
         const D2D1_SIZE_U cur = m_renderTarget->GetPixelSize();
-        if (cur.width != width || cur.height != height)
-            m_renderTarget->Resize(D2D1::SizeU(width, height));
+        if (cur.width != width || cur.height != height) {
+            if (m_useModern && m_swapChain) {
+                // 交换链缩放：先解绑目标位图再 ResizeBuffers，
+                // 失败则丢弃设备资源，下次绘制重建（现代优先回退旧）
+                m_deviceContext->SetTarget(nullptr);
+                m_targetBitmap.Reset();
+                if (m_overlayContext) {
+                    m_overlayContext->SetTarget(nullptr);
+                    m_overlayBitmap.Reset();
+                }
+                bool ok = SUCCEEDED(m_swapChain->ResizeBuffers(
+                    0, width, height, DXGI_FORMAT_UNKNOWN, 0));
+                if (ok && m_overlaySwapChain)
+                    ok = SUCCEEDED(m_overlaySwapChain->ResizeBuffers(
+                        0, width, height, DXGI_FORMAT_UNKNOWN, 0));
+                if (!ok || !createSwapChainTargets(width, height))
+                    discardDeviceResources();
+                else if (m_dcompDevice)
+                    m_dcompDevice->Commit();
+            } else if (auto *hwndTarget =
+                           static_cast<ID2D1HwndRenderTarget *>(
+                               m_renderTarget.Get())) {
+                hwndTarget->Resize(D2D1::SizeU(width, height));
+            }
+        }
     }
     layoutSearchEdit();
     layoutPanelEdit();
@@ -980,6 +1188,37 @@ void trimWorkingSet()
 }
 } // namespace
 
+namespace {
+// P1-2 封面后台解码结果：工作线程 new，PostMessage 回 UI 后 delete
+struct CoverResult {
+    int generation = 0;
+    std::wstring key;
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<BYTE> pixels; // 32bpp PBGRA，行距 width*4
+};
+} // namespace
+
+void JTApp::handleCoverReady(void *resultPtr)
+{
+    std::unique_ptr<CoverResult> result(
+        static_cast<CoverResult *>(resultPtr));
+    if (!result || result->generation != m_coverGeneration ||
+        result->key != m_coverKey || !m_renderTarget ||
+        result->width == 0 || result->pixels.empty())
+        return; // 切歌/换肤后旧结果丢弃
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (SUCCEEDED(m_renderTarget->CreateBitmap(
+            D2D1::SizeU(result->width, result->height),
+            result->pixels.data(), result->width * 4, props, &bitmap))) {
+        m_coverBitmap = bitmap;
+        invalidate();
+    }
+}
+
 void JTApp::ensureCoverBitmap()
 {
     if (!m_renderTarget || !m_wicFactory)
@@ -1006,57 +1245,86 @@ void JTApp::ensureCoverBitmap()
         return;
     m_coverKey = key;
     m_coverBitmap.Reset();
-
-    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-    if (!player->coverData().empty()) {
-        Microsoft::WRL::ComPtr<IWICStream> stream;
-        if (FAILED(m_wicFactory->CreateStream(&stream)) ||
-            FAILED(stream->InitializeFromMemory(
-                const_cast<BYTE *>(player->coverData().data()),
-                static_cast<DWORD>(player->coverData().size()))))
-            return;
-        if (FAILED(m_wicFactory->CreateDecoderFromStream(
-                stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)))
-            return;
-    } else {
-        const std::wstring path = !player->coverPath().empty()
-            ? player->coverPath() : themeBackground;
-        if (path.empty())
-            return;
-        if (FAILED(m_wicFactory->CreateDecoderFromFilename(
-                path.c_str(), nullptr, GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand, &decoder)))
-            return;
-    }
-
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame)))
+    const int generation = ++m_coverGeneration;
+    // 拷贝解码输入，后台线程不碰 UI 对象；WIC 在线程内自建工厂
+    std::vector<BYTE> data = player->coverData();
+    const std::wstring path = !player->coverPath().empty()
+        ? player->coverPath() : themeBackground;
+    if (data.empty() && path.empty())
         return;
-    UINT width = 0;
-    UINT height = 0;
-    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0)
-        return;
-    const UINT maxSide = 384; // 背景压暗+右栏小图，384 足够，省 bitmap
-    if (width > maxSide || height > maxSide) {
-        const double ratio = static_cast<double>(maxSide) /
-                             static_cast<double>(std::max(width, height));
-        width = std::max(1u, static_cast<UINT>(std::llround(width * ratio)));
-        height = std::max(1u, static_cast<UINT>(std::llround(height * ratio)));
-    }
-    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(m_wicFactory->CreateBitmapScaler(&scaler)) ||
-        FAILED(scaler->Initialize(frame.Get(), width, height,
-                                  WICBitmapInterpolationModeFant)))
-        return;
-    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-    if (FAILED(m_wicFactory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(scaler.Get(),
-                                     GUID_WICPixelFormat32bppPBGRA,
-                                     WICBitmapDitherTypeNone, nullptr, 0.0,
-                                     WICBitmapPaletteTypeCustom)))
-        return;
-    m_renderTarget->CreateBitmapFromWicBitmap(converter.Get(), nullptr,
-                                              &m_coverBitmap);
+    HWND hwnd = m_hwnd;
+    std::thread([hwnd, generation, key, data = std::move(data), path] {
+        auto *result = new CoverResult();
+        result->generation = generation;
+        result->key = key;
+        const HRESULT comHr =
+            ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                         CLSCTX_INPROC_SERVER,
+                                         IID_PPV_ARGS(&wic)))) {
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+            if (!data.empty()) {
+                Microsoft::WRL::ComPtr<IWICStream> stream;
+                if (SUCCEEDED(wic->CreateStream(&stream)) &&
+                    SUCCEEDED(stream->InitializeFromMemory(
+                        const_cast<BYTE *>(data.data()),
+                        static_cast<DWORD>(data.size()))))
+                    wic->CreateDecoderFromStream(
+                        stream.Get(), nullptr,
+                        WICDecodeMetadataCacheOnDemand, &decoder);
+            } else if (!path.empty()) {
+                wic->CreateDecoderFromFilename(
+                    path.c_str(), nullptr, GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand, &decoder);
+            }
+            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+            if (decoder && SUCCEEDED(decoder->GetFrame(0, &frame))) {
+                UINT width = 0, height = 0;
+                if (SUCCEEDED(frame->GetSize(&width, &height)) &&
+                    width > 0 && height > 0) {
+                    const UINT maxSide = 384;
+                    if (width > maxSide || height > maxSide) {
+                        const double ratio =
+                            static_cast<double>(maxSide) /
+                            static_cast<double>(std::max(width, height));
+                        width = std::max(1u, static_cast<UINT>(std::llround(
+                                                 width * ratio)));
+                        height = std::max(1u, static_cast<UINT>(std::llround(
+                                                  height * ratio)));
+                    }
+                    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+                    if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+                        SUCCEEDED(scaler->Initialize(
+                            frame.Get(), width, height,
+                            WICBitmapInterpolationModeFant)) &&
+                        SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
+                        SUCCEEDED(converter->Initialize(
+                            scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone, nullptr, 0.0,
+                            WICBitmapPaletteTypeCustom))) {
+                        result->width = width;
+                        result->height = height;
+                        result->pixels.resize(
+                            static_cast<size_t>(width) * height * 4);
+                        if (FAILED(converter->CopyPixels(
+                                nullptr, width * 4,
+                                static_cast<UINT>(result->pixels.size()),
+                                result->pixels.data()))) {
+                            result->width = 0;
+                            result->pixels.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if (SUCCEEDED(comHr))
+            ::CoUninitialize();
+        if (!::PostMessageW(hwnd, kCoverReadyMsg, 0,
+                            reinterpret_cast<LPARAM>(result)))
+            delete result; // 窗口已销毁
+    }).detach();
 }
 
 void JTApp::fillRect(const D2D1_RECT_F &rect, const theme::Color &color, float alpha)
@@ -1106,6 +1374,53 @@ void JTApp::drawText(const std::wstring &text, const D2D1_RECT_F &rect,
     if (!m_renderTarget || !m_brush || !format || text.empty())
         return;
     m_brush->SetColor(toD2D(color, alpha));
+    // P1-1 文本布局缓存：列表/歌词/固定标签每帧几十段文本，
+    // 现场排版改查缓存（key=文本+格式+宽高），上限淘汰最旧。
+    const float w = rectWidth(rect);
+    const float h = rectHeight(rect);
+    if (m_dwriteFactory && w > 0.0f && h > 0.0f) {
+        TextLayoutKey key;
+        key.text = text;
+        key.format = format;
+        key.width = static_cast<int>(w * 2.0f + 0.5f);
+        key.height = static_cast<int>(h * 2.0f + 0.5f);
+        auto it = m_textLayoutCache.find(key);
+        if (it == m_textLayoutCache.end()) {
+            Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()), format,
+                    w, h, &layout)) && layout) {
+                if (m_textLayoutCache.size() >= 512) {
+                    // 淘汰最旧四分之一，避免逐条删的抖动
+                    uint64_t threshold = m_textLayoutClock;
+                    // 找第 128 旧的 lastUse 作为阈值（近似即可）
+                    uint64_t oldest = UINT64_MAX;
+                    for (const auto &kv : m_textLayoutCache)
+                        oldest = std::min(oldest, kv.second.lastUse);
+                    threshold = oldest + (m_textLayoutClock - oldest) / 4;
+                    for (auto itr = m_textLayoutCache.begin();
+                         itr != m_textLayoutCache.end();) {
+                        if (itr->second.lastUse <= threshold)
+                            itr = m_textLayoutCache.erase(itr);
+                        else
+                            ++itr;
+                    }
+                }
+                TextLayoutEntry entry;
+                entry.layout = layout;
+                entry.lastUse = ++m_textLayoutClock;
+                it = m_textLayoutCache.emplace(std::move(key),
+                                               std::move(entry)).first;
+            }
+        }
+        if (it != m_textLayoutCache.end() && it->second.layout) {
+            it->second.lastUse = ++m_textLayoutClock;
+            m_renderTarget->DrawTextLayout(
+                D2D1::Point2F(rect.left, rect.top), it->second.layout.Get(),
+                m_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            return;
+        }
+    }
     m_renderTarget->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
                               format, rect, m_brush.Get(),
                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -2340,14 +2655,66 @@ void JTApp::onPaint()
                 button.id == ButtonId::ClearPlaylist)
                 drawButton(button);
         }
-        drawPanel(); // W4 浮层（EQ/设置）
-        drawOverlay(); // 右键菜单/属性/删除确认压在最上层
+        // P2-6：DComp 可用且面板内无 EDIT 输入框时，面板/菜单
+        // 改画独立浮层（drawOverlayLayer），主层不重复画；
+        // 有 EDIT 时回主层画，保证输入框剪裁逻辑不变。
+        const bool panelOnOverlay = m_useDComp && !panelEditVisible;
+        if (!panelOnOverlay) {
+            drawPanel(); // W4 浮层（EQ/设置）
+            drawOverlay(); // 右键菜单/属性/删除确认压在最上层
+        }
         if (clipPushed)
             m_renderTarget->PopLayer();
-        if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
+        const HRESULT drawHr = m_renderTarget->EndDraw();
+        if (drawHr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
             discardDeviceResources();
+        } else if (m_useModern && m_swapChain) {
+            // 现代路径呈现：Present 失败（设备移除等）丢弃重建，
+            // 下次绘制现代优先、失败回退旧路径，不黑屏。
+            if (FAILED(m_swapChain->Present(1, 0)))
+                discardDeviceResources();
+            else if (panelOnOverlay)
+                drawOverlayLayer();
+            else if (m_overlayShown)
+                drawOverlayLayer(true); // 面板回主层时清掉浮层残影
+        }
     }
     ::EndPaint(m_hwnd, &ps);
+}
+
+void JTApp::drawOverlayLayer(bool clearOnly)
+{
+    // P2-6 DirectComposition 浮层：面板/菜单画在独立交换链上，
+    // 透明底叠在主层之上；无浮层内容时清一次后不再呈现。
+    if (!m_useDComp || !m_overlayContext || !m_overlaySwapChain)
+        return;
+    const bool hasContent = !clearOnly && (m_panel != Panel::None ||
+                            m_overlay != Overlay::None);
+    if (!hasContent && !m_overlayShown)
+        return;
+    // 临时把绘制目标/画刷切到浮层，全部 draw* 代码共用
+    auto mainTarget = m_renderTarget;
+    auto mainBrush = m_brush;
+    m_renderTarget = m_overlayContext;
+    m_brush = m_overlayBrush;
+    m_overlayContext->BeginDraw();
+    m_overlayContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    if (hasContent) {
+        drawPanel();
+        drawOverlay();
+    }
+    const HRESULT hr = m_overlayContext->EndDraw();
+    m_renderTarget = mainTarget;
+    m_brush = mainBrush;
+    if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
+        FAILED(m_overlaySwapChain->Present(1, 0))) {
+        discardDeviceResources();
+        invalidate();
+        return;
+    }
+    m_overlayShown = hasContent;
+    if (m_dcompDevice)
+        m_dcompDevice->Commit();
 }
 
 const JTApp::Button *JTApp::buttonAt(float x, float y) const
@@ -5198,6 +5565,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case kOnlineEventMsg:
         handleOnlineEvent(reinterpret_cast<void *>(lp));
+        return 0;
+    case kCoverReadyMsg:
+        handleCoverReady(reinterpret_cast<void *>(lp));
         return 0;
     case kTrayMsg:
         if (lp == WM_LBUTTONDBLCLK) {
