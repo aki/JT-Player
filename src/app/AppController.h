@@ -24,6 +24,7 @@
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
+#include "online/OnlineSearch.h"
 #include "online/SourceEngine.h"
 #include "playlist/PlaylistModel.h"
 
@@ -86,6 +87,12 @@ public:
     void setCloseToTray(bool enabled);
     void setDownloadDir(const std::wstring &dir);
     void setDownloadQuality(const std::wstring &quality); // 128k/320k/flac/flac24bit
+    // 在线试听（S2）：不入播放列表；停止/播完回到试听前的本地曲目与位置
+    bool previewActive() const { return m_previewActive; }
+    std::wstring previewPlatform() const { return m_previewPlatform; }
+    bool playPreview(const online::OnlineTrack &track,
+                     const std::wstring &url); // 直链打开失败返回 false
+    void stopPreview(); // 回到本地播放（恢复位置，原在播放则继续播）
     void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
     void playNext();
@@ -136,4 +143,18 @@ private:
     bool m_closeToTray = false;
     std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
     std::wstring m_downloadQuality = L"flac";
+    // 在线试听状态：进入时记下本地曲目/位置/播放态，停止时恢复
+    bool m_previewActive = false;
+    std::wstring m_previewPlatform;
+    std::wstring m_previewTitle;
+    std::wstring m_previewArtist;
+    std::wstring m_previewAlbum;
+    int m_savedLocalIndex = -1;
+    double m_savedLocalPosition = 0.0;
+    bool m_savedLocalPlaying = false;
+    // 试听封面后台抓取结果暂存（tick 里填入引擎，序号防串曲）
+    std::atomic<int> m_coverSeq{0};
+    std::mutex m_coverMutex;
+    std::optional<std::vector<std::uint8_t>> m_pendingCover;
+    int m_pendingCoverSeq = -1;
 };

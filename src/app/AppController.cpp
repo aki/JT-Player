@@ -74,9 +74,10 @@ AppController::AppController()
     // 引擎读到的真实标签回填列表（标题/歌手/专辑/时长），歌词跟随曲目：
     // 本地 .lrc > 内嵌歌词 > 在线搜索（网易云/QQ，带缓存）
     playerEvents.onFileChanged = [this] {
-        m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
-                                   m_player.artist(), m_player.album(),
-                                   m_player.duration());
+        if (!m_previewActive) // 试听不入列表，不回填标签
+            m_playlist.updateTrackTags(m_player.currentPath(), m_player.title(),
+                                       m_player.artist(), m_player.album(),
+                                       m_player.duration());
         loadLyricsForCurrent();
         if (m_events.onCurrentChanged)
             m_events.onCurrentChanged();
@@ -135,6 +136,21 @@ void AppController::tick()
     if (m_tagUpdatesPending.exchange(false, std::memory_order_acquire))
         m_playlist.processPendingTagUpdates(); // 后台标签结果回填
     drainPendingOnlineLyrics();
+    { // 试听封面后台结果填入（序号防串曲）
+        std::optional<std::vector<std::uint8_t>> cover;
+        {
+            std::lock_guard<std::mutex> lock(m_coverMutex);
+            if (m_pendingCover &&
+                m_pendingCoverSeq == m_coverSeq.load(std::memory_order_acquire))
+                cover = std::move(m_pendingCover);
+            m_pendingCover.reset();
+        }
+        if (cover && m_previewActive) {
+            m_player.setCoverData(std::move(*cover));
+            if (m_events.onCurrentChanged)
+                m_events.onCurrentChanged();
+        }
+    }
     applyLyricsPosition();
 
     const auto now = std::chrono::steady_clock::now();
@@ -186,6 +202,8 @@ void AppController::drainPendingOnlineLyrics()
 
 std::wstring AppController::currentTitle() const
 {
+    if (m_previewActive)
+        return m_previewTitle;
     // 优先引擎标签标题，其次列表标题（可能已回填），最后文件名
     if (!m_player.title().empty())
         return m_player.title();
@@ -196,6 +214,8 @@ std::wstring AppController::currentTitle() const
 
 std::wstring AppController::currentArtist() const
 {
+    if (m_previewActive)
+        return m_previewArtist;
     if (!m_player.artist().empty())
         return m_player.artist();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
@@ -204,6 +224,8 @@ std::wstring AppController::currentArtist() const
 
 std::wstring AppController::currentAlbum() const
 {
+    if (m_previewActive)
+        return m_previewAlbum;
     if (!m_player.album().empty())
         return m_player.album();
     const Track t = m_playlist.trackAt(m_playlist.currentIndex());
@@ -242,6 +264,17 @@ void AppController::loadLyricsForCurrent()
         std::lock_guard<std::mutex> lock(m_pendingMutex);
         m_pendingLyrics.reset();
         m_pendingFailed = false;
+    }
+    if (m_previewActive) { // 试听无本地文件：直接在线歌词
+        m_lyrics.clear();
+        if (m_onlineLyricsEnabled) {
+            m_lyrics.setStatusLabel(L"搜索歌词…");
+            m_onlineLyrics.fetch(m_previewTitle, m_previewArtist);
+        } else {
+            m_lyrics.setStatusLabel(L"在线歌词已关闭");
+        }
+        applyLyricsPosition();
+        return;
     }
     const bool local = m_lyrics.loadForTrack(m_player.currentPath());
     if (!local) {
@@ -373,11 +406,72 @@ int AppController::previousIndex() const
     return (cur - 1 + n) % n;
 }
 
+bool AppController::playPreview(const online::OnlineTrack &track,
+                                const std::wstring &url)
+{
+    if (!m_previewActive) { // 记下本地现场，停止试听时恢复
+        m_savedLocalIndex = m_playlist.currentIndex();
+        m_savedLocalPosition = m_player.positionNow();
+        m_savedLocalPlaying = m_player.playing();
+    }
+    m_previewActive = true;
+    m_previewPlatform = online::platformLabel(track.platform);
+    m_previewTitle = track.name;
+    m_previewArtist = track.singer;
+    m_previewAlbum = track.albumName;
+    const bool ok = m_player.openUrl(url, track.name, track.singer,
+                                     track.albumName, track.intervalSec);
+    if (!ok) {
+        // 打开失败：保持试听标记等上层降音质重试；上层放弃时调 stopPreview
+        return false;
+    }
+    // 封面后台抓取，tick 里填入
+    const int seq = m_coverSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!track.imgUrl.empty()) {
+        online::fetchBytesAsync(
+            track.imgUrl, 4u << 20,
+            [this, seq](bool fetched, std::vector<std::uint8_t> bytes,
+                        std::wstring) {
+                if (!fetched || bytes.empty())
+                    return;
+                std::lock_guard<std::mutex> lock(m_coverMutex);
+                m_pendingCover = std::move(bytes);
+                m_pendingCoverSeq = seq;
+            });
+    }
+    if (m_events.onCurrentChanged)
+        m_events.onCurrentChanged();
+    return true;
+}
+
+void AppController::stopPreview()
+{
+    if (!m_previewActive)
+        return;
+    m_previewActive = false;
+    m_coverSeq.fetch_add(1, std::memory_order_acq_rel);
+    const Track t = m_playlist.trackAt(m_savedLocalIndex);
+    if (!t.path.empty()) {
+        m_playlist.setCurrentIndex(m_savedLocalIndex);
+        if (m_player.openPath(t.path, m_savedLocalPlaying) &&
+            m_savedLocalPosition > 0.0 &&
+            m_savedLocalPosition < m_player.duration())
+            m_player.seek(m_savedLocalPosition);
+    } else {
+        m_player.stop();
+        m_lyrics.clear();
+    }
+    if (m_events.onCurrentChanged)
+        m_events.onCurrentChanged();
+}
+
 void AppController::playAtIndex(int sourceIndex)
 {
     const Track t = m_playlist.trackAt(sourceIndex);
     if (t.path.empty())
         return;
+    m_previewActive = false; // 手动播本地曲目即退出试听（不恢复）
+    m_coverSeq.fetch_add(1, std::memory_order_acq_rel);
     m_playlist.setCurrentIndex(sourceIndex);
     m_player.openPath(t.path, true);
 }
@@ -404,6 +498,10 @@ void AppController::playPrevious()
 
 void AppController::togglePlayPause()
 {
+    if (m_previewActive) {
+        m_player.togglePlayPause();
+        return;
+    }
     if (m_player.fileName().empty() && m_playlist.totalCount() > 0) {
         playAtIndex(m_playlist.currentIndex() >= 0 ? m_playlist.currentIndex()
                                                    : 0);
@@ -422,6 +520,11 @@ void AppController::addPathsAndPlay(const std::vector<std::wstring> &paths)
 
 void AppController::onPlaybackFinished()
 {
+    if (m_previewActive) { // 试听播完回到本地（暂停在原位置）
+        m_savedLocalPlaying = false;
+        stopPreview();
+        return;
+    }
     const int idx = nextIndex(false);
     if (idx < 0)
         return;
@@ -445,8 +548,14 @@ void AppController::saveState() const
     root.set(L"version", json::Value(1));
     root.set(L"repeatMode", json::Value(int(m_repeat)));
     root.set(L"volume", json::Value(m_player.volume()));
-    root.set(L"currentPath", json::Value(m_player.currentPath()));
-    root.set(L"position", json::Value(m_player.positionNow()));
+    // 试听中落盘本地断点，不把直链写进 state
+    const Track savedLocal = m_playlist.trackAt(m_savedLocalIndex);
+    root.set(L"currentPath",
+             json::Value(m_previewActive ? savedLocal.path
+                                         : m_player.currentPath()));
+    root.set(L"position", json::Value(m_previewActive
+                                          ? m_savedLocalPosition
+                                          : m_player.positionNow()));
     root.set(L"eqEnabled", json::Value(m_player.eqEnabled()));
     const int preset = std::clamp(m_player.eqPreset(), 0,
                                   int(eq::presets().size()) - 1);

@@ -240,6 +240,8 @@ add_library(player_engine STATIC
     src/lyrics/OnlineLyrics.h
     src/online/SourceEngine.cpp
     src/online/SourceEngine.h
+    src/online/OnlineSearch.cpp
+    src/online/OnlineSearch.h
     src/app/AppController.cpp
     src/app/AppController.h
     src/platform/Text.cpp

@@ -285,6 +285,94 @@ bool PlayerEngine::openPath(const std::wstring &path, bool autoplay)
     return true;
 }
 
+bool PlayerEngine::openUrl(const std::wstring &url,
+                           const std::wstring &title,
+                           const std::wstring &artist,
+                           const std::wstring &album, int durationSec)
+{
+    if (!m_bassReady) {
+        setError(L"音频引擎未就绪：" + m_error);
+        setState(State::Error);
+        return false;
+    }
+    releaseStream();
+    m_currentPath = url;
+    m_fileName = title;
+    m_position = 0.0;
+    m_tags = TrackTags{};
+    m_tags.title = title;
+    m_tags.artist = artist;
+    m_tags.album = album;
+    m_coverPath.clear();
+    m_duration = durationSec > 0 ? durationSec : 0.0;
+    m_bitrateKbps = 0;
+    m_sampleRate = 0;
+    m_channels = 0;
+    m_bitDepth = 0;
+    // 格式名从直链扩展名猜（去 query），猜不出留空
+    {
+        std::wstring path = url;
+        const std::size_t q = path.find(L'?');
+        if (q != std::wstring::npos)
+            path.resize(q);
+        m_formatName = toUpperW(text::extensionLower(path));
+        m_lossless = m_formatName == L"FLAC" || m_formatName == L"WAV" ||
+                     m_formatName == L"APE";
+    }
+    // BASS_STREAM_BLOCK：边下边播且可 seek 到已缓冲范围；
+    // 阻塞到拿到足够数据/失败为止（调用方在 UI 线程，取链已异步，
+    // 这里通常 1-2 秒；失败返回 false 供上层降音质重试）。
+    const HSTREAM stream = BASS_StreamCreateURL(
+        url.c_str(), 0,
+        BASS_UNICODE | BASS_SAMPLE_FLOAT | BASS_STREAM_BLOCK |
+            BASS_STREAM_STATUS,
+        nullptr, nullptr);
+    if (!stream) {
+        setError(L"在线试听打开失败（BASS 错误码 " +
+                 std::to_wstring(BASS_ErrorGetCode()) + L"）");
+        setState(State::Error);
+        fire(m_events.onFileChanged);
+        return false;
+    }
+    m_stream.store(stream);
+    m_usingFfmpeg = false;
+    const QWORD len = BASS_ChannelGetLength(stream, BASS_POS_BYTE);
+    if (len != static_cast<QWORD>(-1)) {
+        const double dur = BASS_ChannelBytes2Seconds(stream, len);
+        if (dur > 0)
+            m_duration = dur;
+    }
+    BASS_CHANNELINFO info = {};
+    if (BASS_ChannelGetInfo(stream, &info)) {
+        if (info.freq > 0)
+            m_sampleRate = int(info.freq);
+        if (info.chans > 0)
+            m_channels = int(info.chans);
+        const DWORD res =
+            info.origres & ~static_cast<DWORD>(BASS_ORIGRES_FLOAT);
+        if (res > 0 && res <= 64)
+            m_bitDepth = int(res);
+        if (m_formatName.empty()) {
+            if (info.ctype == BASS_CTYPE_STREAM_MP3)
+                m_formatName = L"MP3";
+            else if (info.ctype == BASS_CTYPE_STREAM_OGG)
+                m_formatName = L"OGG";
+            else if (info.ctype == BASS_CTYPE_STREAM_WAV)
+                m_formatName = L"WAV";
+        }
+    }
+    BASS_ChannelSetAttribute(stream, BASS_ATTRIB_VOL, float(m_volume));
+    BASS_ChannelSetSync(stream, BASS_SYNC_END, 0, &PlayerEngine::endSyncProc,
+                        this);
+    ffmpeg::releaseIfIdle();
+    applyEq();
+    setError(std::wstring());
+    fire(m_events.onFileChanged);
+    fire(m_events.onPositionChanged);
+    play();
+    return true;
+}
+
 void PlayerEngine::play()
 {
     if (!m_stream.load())

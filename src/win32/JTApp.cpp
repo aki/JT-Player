@@ -18,6 +18,7 @@
 #include <commdlg.h>
 #include <commctrl.h> // ImageList（任务栏缩略图按钮图标，W5）
 #include <cstring>
+#include <memory>
 
 // EM_SETCUEBANNER 原定义在 commctrl 头文件；本地定义以彻底去掉
 // commctrl 子类化 API 依赖，搜索框子类化改用
@@ -53,6 +54,8 @@ constexpr UINT kWaveformReadyMsg = WM_APP + 1;
 constexpr int kSpectrumBands = 32;
 // W5 系统集成常量
 constexpr UINT kTrayMsg = WM_APP + 2;
+constexpr UINT kOnlineEventMsg = WM_APP + 3; // 在线搜索/试听/下载后台结果
+constexpr int kPanelEditId = 1002;
 constexpr UINT kTrayIconId = 1;
 constexpr ULONG_PTR kCopyDataMagic = 0x4A54504C; // 'JTPL' 单实例转发标记
 constexpr wchar_t kSingleMutexName[] = L"Local\\JTPlayerWin32.SingleInstance";
@@ -77,6 +80,25 @@ enum GlyphKind {
     kGlyphPlay,
     kGlyphPause,
     kGlyphNext,
+};
+
+// 在线后台事件：工作线程 new 后 PostMessage，UI 线程处理并 delete
+struct OnlineEvent {
+    enum Kind {
+        SearchDone,
+        PreviewResolved,
+        DownloadProgress,
+        DownloadDone,
+        SourceImportDone,
+    } kind = SearchDone;
+    int generation = 0;
+    int index = -1;      // 结果序号
+    int qualityPos = 0;  // 降级链位置
+    int percent = -1;    // 下载进度
+    online::SearchResult search;
+    bool ok = false;
+    std::wstring url;    // 试听直链
+    std::wstring text;   // 错误/提示/下载完成路径
 };
 
 D2D1_COLOR_F toD2D(const theme::Color &c, float alpha = 1.0f)
@@ -289,6 +311,22 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         ::SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"搜索歌曲 / 歌手"));
     }
+    // 面板输入框：在在线搜索关键词与音源 URL 导入共用，默认隐藏
+    m_panelEdit = ::CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL, 0, 0, 10, 10,
+        m_hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPanelEditId)),
+        instance, nullptr);
+    if (m_panelEdit) {
+        ::SetWindowLongPtrW(
+            m_panelEdit, GWLP_USERDATA,
+            static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(this)));
+        ::SetWindowLongPtrW(
+            m_panelEdit, GWLP_WNDPROC,
+            static_cast<LONG_PTR>(
+                reinterpret_cast<INT_PTR>(&JTApp::searchEditProc)));
+    }
     layoutSearchEdit();
     ::DragAcceptFiles(m_hwnd, TRUE);
 
@@ -366,6 +404,20 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(oldProc)));
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return ::CallWindowProcW(oldProc, hwnd, msg, wp, lp);
+    }
+    if (msg == WM_KEYDOWN && hwnd == m_panelEdit) {
+        if (wp == VK_RETURN) {
+            if (m_panel == Panel::OnlineSearch)
+                doOnlineSearch(1);
+            else if (m_panel == Panel::Settings && m_urlImportMode)
+                importSourceFromUrl();
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            closePanel();
+            ::SetFocus(m_hwnd);
+            return 0;
+        }
     }
     if (msg == WM_KEYDOWN) {
         if (wp == VK_ESCAPE) {
@@ -782,6 +834,9 @@ void JTApp::layoutSearchEdit()
         if (font) {
             ::SendMessageW(m_searchEdit, WM_SETFONT,
                            reinterpret_cast<WPARAM>(font), TRUE);
+            if (m_panelEdit)
+                ::SendMessageW(m_panelEdit, WM_SETFONT,
+                               reinterpret_cast<WPARAM>(font), TRUE);
             if (m_searchFont)
                 DeleteObject(m_searchFont); // 已被新字体替换后再删旧的
             m_searchFont = font;
@@ -802,6 +857,60 @@ void JTApp::layoutSearchEdit()
     }
 }
 
+D2D1_RECT_F JTApp::panelEditRect() const
+{
+    const D2D1_RECT_F panel = panelRect();
+    if (m_panel == Panel::OnlineSearch) {
+        // 关键词框：平台页签下方，右侧留搜索按钮
+        return D2D1::RectF(panel.left + dip(32.0), panel.top + dip(103.0),
+                           panel.right - dip(176.0), panel.top + dip(131.0));
+    }
+    if (m_panel == Panel::Settings && m_settingsTab == 1 && m_urlImportMode) {
+        // URL 框：导入按钮行下方，右侧留「下载并导入」按钮
+        return D2D1::RectF(panel.left + dip(32.0), panel.top + dip(151.0),
+                           panel.right - dip(196.0), panel.top + dip(179.0));
+    }
+    return D2D1::RectF(0, 0, 0, 0);
+}
+
+void JTApp::layoutPanelEdit()
+{
+    if (!m_hwnd || !m_panelEdit)
+        return;
+    const D2D1_RECT_F r = panelEditRect();
+    if (rectWidth(r) <= 0.0f) {
+        ::ShowWindow(m_panelEdit, SW_HIDE);
+        return;
+    }
+    ::MoveWindow(m_panelEdit, static_cast<int>(r.left),
+                 static_cast<int>(r.top), static_cast<int>(rectWidth(r)),
+                 static_cast<int>(rectHeight(r)), FALSE);
+    ::ShowWindow(m_panelEdit, SW_SHOW);
+    ::RedrawWindow(m_panelEdit, nullptr, nullptr,
+                   RDW_INVALIDATE | RDW_UPDATENOW);
+    ::SendMessageW(m_panelEdit, EM_SETCUEBANNER, TRUE,
+                   reinterpret_cast<LPARAM>(
+                       m_panel == Panel::OnlineSearch
+                           ? L"输入歌名 / 歌手，回车搜索"
+                           : L"粘贴音源 .js 文件的 https 链接"));
+}
+
+D2D1_RECT_F JTApp::onlineListRect(const D2D1_RECT_F &panel) const
+{
+    return D2D1::RectF(panel.left + dip(24.0), panel.top + dip(182.0),
+                       panel.right - dip(24.0), panel.bottom - dip(64.0));
+}
+
+std::wstring JTApp::panelEditText() const
+{
+    if (!m_panelEdit)
+        return std::wstring();
+    const int len = ::GetWindowTextLengthW(m_panelEdit);
+    std::vector<wchar_t> buf(static_cast<size_t>(len) + 1, L'\0');
+    ::GetWindowTextW(m_panelEdit, buf.data(), len + 1);
+    return buf.data();
+}
+
 void JTApp::applyResize(UINT width, UINT height)
 {
     m_lastResizeApplyMs = GetTickCount64();
@@ -812,6 +921,7 @@ void JTApp::applyResize(UINT width, UINT height)
             m_renderTarget->Resize(D2D1::SizeU(width, height));
     }
     layoutSearchEdit();
+    layoutPanelEdit();
     clampListScroll();
     invalidate();
 }
@@ -854,6 +964,7 @@ void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
     layoutSearchEdit();
+    layoutPanelEdit();
     clampListScroll();
     invalidate();
 }
@@ -1159,6 +1270,15 @@ bool JTApp::metersSettled() const
 
 void JTApp::ensureWaveformScan()
 {
+    if (m_controller.previewActive()) { // 直链无本地波形，只画进度
+        if (!m_wavePeaks.empty() || m_waveScanning) {
+            m_wavePeaks.clear();
+            m_waveScanning = false;
+            m_wavePath.clear();
+            invalidateRect(m_layout.waveform);
+        }
+        return;
+    }
     const std::wstring path = m_controller.player()->currentPath();
     if (path == m_wavePath)
         return;
@@ -1629,7 +1749,10 @@ void JTApp::drawTopBar(const Layout &layout,
     std::wstring now = joinDisplay(m_controller.currentTitle(),
                                    m_controller.currentArtist(), L" - ");
     if (!now.empty())
-        now = L"正在播放：" + now;
+        now = (m_controller.previewActive()
+                   ? L"在线试听（" + m_controller.previewPlatform() + L"）："
+                   : L"正在播放：") +
+              now;
     // 右端留给状态文字 + 三个自绘标题栏按钮（46dip × 3）
     const float captionReserve = dip(46.0) * 3.0f;
     drawText(now,
@@ -2081,9 +2204,12 @@ void JTApp::drawBottomBar(const Layout &layout,
 
             const int current = m_controller.playlist()->currentIndex();
             wchar_t trackBuf[64] = {};
-            swprintf_s(trackBuf, L"TRACK %02d / %02d",
-                       current >= 0 ? current + 1 : 0,
-                       m_controller.playlist()->totalCount());
+            if (m_controller.previewActive())
+                swprintf_s(trackBuf, L"ONLINE 试听");
+            else
+                swprintf_s(trackBuf, L"TRACK %02d / %02d",
+                           current >= 0 ? current + 1 : 0,
+                           m_controller.playlist()->totalCount());
             std::wstring formatInfo;
             if (player->bitrateKbps() > 0) {
                 // 窄窗口缩写单位，防与两侧按钮重叠/截断。
@@ -2154,9 +2280,15 @@ void JTApp::onPaint()
         // target 的 Clear/填充不受 WS_CLIPCHILDREN 约束，不排除就会
         // 把 EDIT 输入文字整块涂掉（子窗不失效、只剩光标闪）。
         bool clipPushed = false;
-        if (m_searchEdit && ::IsWindowVisible(m_searchEdit) && m_d2dFactory) {
+        const bool panelEditVisible =
+            m_panelEdit && ::IsWindowVisible(m_panelEdit);
+        if (((m_searchEdit && ::IsWindowVisible(m_searchEdit)) ||
+             panelEditVisible) &&
+            m_d2dFactory) {
             const D2D1_SIZE_F size = m_renderTarget->GetSize();
-            const D2D1_RECT_F edit = searchEditRect(m_layout);
+            const D2D1_RECT_F edit = panelEditVisible
+                                         ? panelEditRect()
+                                         : searchEditRect(m_layout);
             if (!m_paintClipGeometry ||
                 edit.left != m_paintClipKey.left ||
                 edit.top != m_paintClipKey.top ||
@@ -3021,6 +3153,9 @@ void JTApp::openPanel(Panel panel)
         refreshSkinList();
     if (m_searchEdit)
         ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
+    layoutPanelEdit();
+    if (panel == Panel::OnlineSearch && m_panelEdit)
+        ::SetFocus(m_panelEdit); // 打开即输入关键词
     invalidate();
 }
 
@@ -3029,6 +3164,7 @@ void JTApp::closePanel()
     m_panel = Panel::None;
     m_panelDragAction = 0;
     m_panelHoverAction = 0;
+    layoutPanelEdit(); // 面板关 -> 隐藏面板输入框
     if (m_searchEdit) {
         ::ShowWindow(m_searchEdit, SW_SHOW);
         layoutSearchEdit();
@@ -3039,9 +3175,11 @@ void JTApp::closePanel()
 D2D1_RECT_F JTApp::panelRect() const
 {
     const D2D1_RECT_F client = m_layout.client;
-    const float wantW = dip(m_panel == Panel::Eq ? 680.0 : 700.0);
+    const float wantW = dip(m_panel == Panel::Eq ? 680.0
+                            : m_panel == Panel::OnlineSearch ? 880.0
+                                                             : 700.0);
     const float wantH = dip(m_panel == Panel::Eq ? 440.0
-                            : m_panel == Panel::OnlineSearch ? 420.0
+                            : m_panel == Panel::OnlineSearch ? 660.0
                                                              : 618.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
@@ -3106,11 +3244,55 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
     }
 
     if (m_panel == Panel::OnlineSearch) {
-        // S0 占位：去设置音源页导入（搜索 UI 在 S1）
-        add(D2D1::RectF(panel.left + padX, panel.bottom - dip(64.0),
-                        panel.left + padX + dip(200.0),
-                        panel.bottom - dip(30.0)),
+        // 平台页签：酷我 / 网易云 / QQ
+        for (int i = 0; i < 3; ++i) {
+            const float left = panel.left + padX + i * dip(110.0);
+            add(D2D1::RectF(left, panel.top + dip(50.0), left + dip(102.0),
+                            panel.top + dip(82.0)),
+                kPanelOnlinePlatform, i);
+        }
+        add(D2D1::RectF(panel.right - padX - dip(200.0), panel.top + dip(50.0),
+                        panel.right - padX, panel.top + dip(82.0)),
             kPanelOpenSources);
+        // 关键词框（EDIT 本体在 panelEditRect）+ 搜索按钮
+        add(D2D1::RectF(panel.right - padX - dip(120.0), panel.top + dip(96.0),
+                        panel.right - padX, panel.top + dip(138.0)),
+            kPanelOnlineSearchGo);
+        // 结果行：下载按钮先加（命中共用先匹配），再整行试听
+        const D2D1_RECT_F listRect = onlineListRect(panel);
+        const float rowH = dip(44.0);
+        const int count = static_cast<int>(m_onlineResults.size());
+        for (int i = 0; i < count; ++i) {
+            const float y = listRect.top + i * rowH -
+                            static_cast<float>(m_onlineScrollY);
+            if (y + rowH < listRect.top || y > listRect.bottom)
+                continue;
+            add(D2D1::RectF(listRect.right - dip(96.0), y + dip(6.0),
+                            listRect.right - dip(8.0), y + rowH - dip(6.0)),
+                kPanelOnlineDownload, i);
+        }
+        for (int i = 0; i < count; ++i) {
+            const float y = listRect.top + i * rowH -
+                            static_cast<float>(m_onlineScrollY);
+            if (y + rowH < listRect.top || y > listRect.bottom)
+                continue;
+            add(D2D1::RectF(listRect.left, std::max(y, listRect.top),
+                            listRect.right,
+                            std::min(y + rowH, listRect.bottom)),
+                kPanelOnlineRow, i);
+        }
+        // 底行：上一页/下一页 + 停止试听
+        const float rowY = panel.bottom - dip(52.0);
+        add(D2D1::RectF(panel.left + padX, rowY,
+                        panel.left + padX + dip(100.0), rowY + dip(36.0)),
+            kPanelOnlinePrevPage);
+        add(D2D1::RectF(panel.left + padX + dip(112.0), rowY,
+                        panel.left + padX + dip(212.0), rowY + dip(36.0)),
+            kPanelOnlineNextPage);
+        if (m_controller.previewActive())
+            add(D2D1::RectF(panel.right - padX - dip(160.0), rowY,
+                            panel.right - padX, rowY + dip(36.0)),
+                kPanelOnlineStopPreview);
         return hits;
     }
 
@@ -3127,11 +3309,21 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                         panel.left + padX + dip(180.0),
                         panel.top + dip(132.0)),
             kPanelSourceImport);
+        add(D2D1::RectF(panel.left + padX + dip(192.0), panel.top + dip(98.0),
+                        panel.left + padX + dip(372.0),
+                        panel.top + dip(132.0)),
+            kPanelSourceImportUrl);
+        const double listTop = m_urlImportMode ? 192.0 : 146.0;
+        if (m_urlImportMode)
+            add(D2D1::RectF(panel.right - padX - dip(160.0),
+                            panel.top + dip(144.0), panel.right - padX,
+                            panel.top + dip(186.0)),
+                kPanelSourceImportUrlGo);
         const int sourceCount = std::min<int>(
             static_cast<int>(m_controller.sourceEngine()->sources().size()),
             6);
         for (int i = 0; i < sourceCount; ++i) {
-            const float y = panel.top + dip(146.0 + i * 46.0);
+            const float y = panel.top + dip(listTop + i * 46.0);
             const float btnY = y + dip(2.0);
             const float right = panel.right - padX;
             add(D2D1::RectF(right - dip(288.0), btnY, right - dip(216.0),
@@ -3147,7 +3339,7 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                             btnY + dip(32.0)),
                 kPanelSourceRemove, i);
         }
-        const float dlY = panel.top + dip(146.0 + 6 * 46.0 + 10.0);
+        const float dlY = panel.top + dip(listTop + 6 * 46.0 + 10.0);
         add(D2D1::RectF(panel.left + dip(150.0), dlY,
                         panel.left + dip(310.0), dlY + dip(34.0)),
             kPanelDownloadDir);
@@ -3572,6 +3764,15 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
             drawPanelButton(hit.rect, L"导入音源文件", false,
                             hovered(hit.action, hit.arg));
             break;
+        case kPanelSourceImportUrl:
+            drawPanelButton(hit.rect, L"从 URL 导入", m_urlImportMode,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelSourceImportUrlGo:
+            drawPanelButton(hit.rect,
+                            m_urlImporting ? L"导入中…" : L"下载并导入",
+                            false, hovered(hit.action, hit.arg));
+            break;
         case kPanelSourceToggle:
             if (hit.arg < int(sources.size()))
                 drawPanelButton(
@@ -3617,20 +3818,36 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
             break;
         }
     }
-    drawText(L"支持洛雪音源 .js 文件，可导入多个；取链按列表顺序尝试",
-             D2D1::RectF(panel.left + dip(216.0), panel.top + dip(98.0),
-                         panel.right - dip(24.0), panel.top + dip(132.0)),
-             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    const double listTop = m_urlImportMode ? 192.0 : 146.0;
+    if (m_urlImportMode) {
+        // URL 输入框衬底（EDIT 本体在 panelEditRect 内缩区域）
+        fillRoundRect(D2D1::RectF(panel.left + dip(24.0), panel.top + dip(144.0),
+                                  panel.right - dip(196.0),
+                                  panel.top + dip(186.0)),
+                      m_theme.colors.panelAlt);
+        strokeRoundRect(D2D1::RectF(panel.left + dip(24.0),
+                                    panel.top + dip(144.0),
+                                    panel.right - dip(196.0),
+                                    panel.top + dip(186.0)),
+                        m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    } else {
+        drawText(L"支持洛雪音源 .js 文件，可导入多个；取链按列表顺序尝试",
+                 D2D1::RectF(panel.left + dip(408.0), panel.top + dip(98.0),
+                             panel.right - dip(24.0), panel.top + dip(132.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+    }
     if (sources.empty()) {
         drawText(L"尚未导入音源。软件不内置音源，请自行导入音源文件。",
-                 D2D1::RectF(panel.left + dip(24.0), panel.top + dip(160.0),
-                             panel.right - dip(24.0), panel.top + dip(200.0)),
+                 D2D1::RectF(panel.left + dip(24.0),
+                             panel.top + dip(listTop + 14.0),
+                             panel.right - dip(24.0),
+                             panel.top + dip(listTop + 54.0)),
                  m_formats.baseLeft.Get(), m_theme.colors.muted);
     }
     const int shown = std::min<int>(static_cast<int>(sources.size()), 6);
     for (int i = 0; i < shown; ++i) {
         const auto &source = sources[size_t(i)];
-        const float y = panel.top + dip(146.0 + i * 46.0);
+        const float y = panel.top + dip(listTop + i * 46.0);
         std::wstring title = source.name;
         if (!source.version.empty())
             title += L"  v" + source.version;
@@ -3666,12 +3883,12 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
         drawText(L"仅显示前 6 个音源（共 " +
                      std::to_wstring(sources.size()) + L" 个）",
                  D2D1::RectF(panel.left + dip(24.0),
-                             panel.top + dip(146.0 + 6 * 46.0 - 20.0),
+                             panel.top + dip(listTop + 6 * 46.0 - 20.0),
                              panel.right - dip(24.0),
-                             panel.top + dip(146.0 + 6 * 46.0)),
+                             panel.top + dip(listTop + 6 * 46.0)),
                  m_formats.smallLeft.Get(), m_theme.colors.muted);
     }
-    const float dlY = panel.top + dip(146.0 + 6 * 46.0 + 10.0);
+    const float dlY = panel.top + dip(listTop + 6 * 46.0 + 10.0);
     drawText(L"下载目录",
              D2D1::RectF(panel.left + dip(24.0), dlY, panel.left + dip(140.0),
                          dlY + dip(34.0)),
@@ -3694,26 +3911,167 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
 
 void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
 {
-    const int enabled = m_controller.sourceEngine()->enabledCount();
-    const std::wstring status =
-        enabled > 0
-            ? L"已启用 " + std::to_wstring(enabled) +
-                  L" 个音源，取链引擎就绪。"
-            : L"尚未导入音源，在线搜索需要先导入第三方音源文件。";
-    drawText(status,
-             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(70.0),
-                         panel.right - dip(24.0), panel.top + dip(110.0)),
-             m_formats.baseLeft.Get(), m_theme.colors.ink);
-    drawText(L"搜索界面（酷我 / 网易云 / QQ）将在下一阶段加入；"
-             L"试听不加入播放列表，下载目录与音质在设置「音源」页修改。",
-             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(116.0),
-                         panel.right - dip(24.0), panel.top + dip(180.0)),
-             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    auto hovered = [&](int action, int arg) {
+        return m_panelHoverAction == action && m_panelHoverArg == arg;
+    };
+    const wchar_t *platformNames[] = {L"酷我", L"网易云", L"QQ音乐"};
     for (const PanelHit &hit : m_panelHits) {
-        if (hit.action == kPanelOpenSources)
-            drawPanelButton(hit.rect, L"去导入音源", false,
-                            m_panelHoverAction == hit.action);
+        switch (hit.action) {
+        case kPanelOnlinePlatform:
+            drawPanelButton(hit.rect, platformNames[hit.arg],
+                            m_onlinePlatform == hit.arg,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelOpenSources:
+            drawPanelButton(hit.rect, L"音源管理", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelOnlineSearchGo:
+            drawPanelButton(hit.rect, m_onlineSearching ? L"搜索中…" : L"搜索",
+                            false, hovered(hit.action, hit.arg));
+            break;
+        case kPanelOnlinePrevPage:
+            drawPanelButton(hit.rect, L"上一页", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelOnlineNextPage:
+            drawPanelButton(hit.rect, L"下一页", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelOnlineStopPreview:
+            drawPanelButton(hit.rect, L"停止试听", true,
+                            hovered(hit.action, hit.arg));
+            break;
+        default:
+            break;
+        }
     }
+    // 关键词框衬底（EDIT 本体在 panelEditRect 内缩区域）
+    fillRoundRect(D2D1::RectF(panel.left + dip(24.0), panel.top + dip(96.0),
+                              panel.right - dip(176.0), panel.top + dip(138.0)),
+                  m_theme.colors.panelAlt);
+    strokeRoundRect(D2D1::RectF(panel.left + dip(24.0), panel.top + dip(96.0),
+                                panel.right - dip(176.0),
+                                panel.top + dip(138.0)),
+                    m_theme.colors.line, dip(m_theme.metrics.borderWidth));
+    // 状态行：音源数 / 搜索状态 / 下载进度
+    const int enabled = m_controller.sourceEngine()->enabledCount();
+    std::wstring status = m_onlineStatus;
+    if (status.empty()) {
+        status = enabled > 0
+            ? L"已启用 " + std::to_wstring(enabled) +
+                  L" 个音源，点击歌曲试听（不入列表），下载按设置音质保存。"
+            : L"尚未导入音源：先到「音源管理」导入第三方音源文件。";
+    }
+    if (m_downloading) {
+        status = L"下载中：" + m_downloadName +
+                 (m_downloadPercent >= 0
+                      ? L"  " + std::to_wstring(m_downloadPercent) + L"%"
+                      : L"  取链中…");
+        if (!m_downloadQueue.empty())
+            status += L"（队列 " +
+                      std::to_wstring(m_downloadQueue.size()) + L" 首）";
+    }
+    drawText(status,
+             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(144.0),
+                         panel.right - dip(24.0), panel.top + dip(178.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    // 结果列表
+    const D2D1_RECT_F listRect = onlineListRect(panel);
+    fillRoundRect(listRect, m_theme.colors.bg, 0.55f);
+    strokeRoundRect(listRect, m_theme.colors.line,
+                    dip(m_theme.metrics.borderWidth));
+    if (m_onlineResults.empty()) {
+        drawText(m_onlineSearching ? L"搜索中…"
+                                   : L"输入关键词搜索，结果显示在这里",
+                 listRect, m_formats.baseCenter.Get(), m_theme.colors.muted);
+    }
+    const float rowH = dip(44.0);
+    const int count = static_cast<int>(m_onlineResults.size());
+    m_renderTarget->PushAxisAlignedClip(listRect,
+                                       D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int i = 0; i < count; ++i) {
+        const float y = listRect.top + i * rowH -
+                        static_cast<float>(m_onlineScrollY);
+        if (y + rowH < listRect.top || y > listRect.bottom)
+            continue;
+        const auto &track = m_onlineResults[size_t(i)];
+        const D2D1_RECT_F row = D2D1::RectF(listRect.left, y, listRect.right,
+                                            y + rowH);
+        const bool isPreview = m_controller.previewActive() &&
+                               i == m_previewIndex;
+        if (isPreview)
+            fillRect(row, m_theme.colors.accent, 0.22f);
+        else if (hovered(kPanelOnlineRow, i))
+            fillRect(row, m_theme.colors.panelAlt, 0.8f);
+        drawText(std::to_wstring(i + 1),
+                 D2D1::RectF(row.left + dip(8.0), row.top,
+                             row.left + dip(44.0), row.bottom),
+                 m_formats.monoCenter.Get(), m_theme.colors.muted);
+        drawText(track.name,
+                 D2D1::RectF(row.left + dip(48.0), row.top + dip(2.0),
+                             row.right - dip(430.0), row.top + dip(24.0)),
+                 m_formats.baseLeft.Get(),
+                 isPreview ? m_theme.colors.signal : m_theme.colors.ink);
+        std::wstring sub = track.singer;
+        if (!track.albumName.empty())
+            sub += L" · " + track.albumName;
+        drawText(sub,
+                 D2D1::RectF(row.left + dip(48.0), row.top + dip(23.0),
+                             row.right - dip(430.0), row.bottom),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+        // 音质徽章（高到低，最多 4 个）
+        float badgeRight = row.right - dip(220.0);
+        for (int q = static_cast<int>(track.qualities.size()) - 1; q >= 0;
+             --q) {
+            const std::string &type = track.qualities[size_t(q)].first;
+            const std::wstring label =
+                type == "flac24bit" ? L"24bit"
+                : type == "flac"    ? L"FLAC"
+                : type == "320k"    ? L"320K"
+                                    : L"128K";
+            const float w = dip(type == "flac24bit" ? 52.0 : 46.0);
+            const D2D1_RECT_F badge = D2D1::RectF(
+                badgeRight - w, row.top + dip(11.0), badgeRight,
+                row.top + dip(33.0));
+            strokeRoundRect(badge,
+                            type == "flac" || type == "flac24bit"
+                                ? m_theme.colors.gold
+                                : m_theme.colors.line,
+                            dip(m_theme.metrics.borderWidth));
+            drawText(label, badge, m_formats.monoCenter.Get(),
+                     type == "flac" || type == "flac24bit"
+                         ? m_theme.colors.gold
+                         : m_theme.colors.muted);
+            badgeRight -= w + dip(6.0);
+        }
+        drawText(formatTime(track.intervalSec),
+                 D2D1::RectF(row.right - dip(212.0), row.top,
+                             row.right - dip(104.0), row.bottom),
+                 m_formats.monoCenter.Get(), m_theme.colors.muted);
+        const bool isDownloading = m_downloading && i == m_downloadIndex;
+        drawPanelButton(
+            D2D1::RectF(row.right - dip(96.0), y + dip(6.0),
+                        row.right - dip(8.0), y + rowH - dip(6.0)),
+            isDownloading
+                ? (m_downloadPercent >= 0
+                       ? std::to_wstring(m_downloadPercent) + L"%"
+                       : L"取链中")
+                : L"下载",
+            isDownloading, hovered(kPanelOnlineDownload, i));
+    }
+    m_renderTarget->PopAxisAlignedClip();
+    // 页码
+    const int totalPages =
+        m_onlineTotal > 0 ? (m_onlineTotal + 29) / 30 : 1;
+    drawText(L"第 " + std::to_wstring(m_onlinePage) + L" / " +
+                 std::to_wstring(std::max(1, totalPages)) + L" 页" +
+                 (m_onlineTotal > 0
+                      ? L" · 共 " + std::to_wstring(m_onlineTotal) + L" 首"
+                      : L""),
+             D2D1::RectF(panel.left + dip(240.0), panel.bottom - dip(52.0),
+                         panel.right - dip(190.0), panel.bottom - dip(16.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
 }
 
 void JTApp::importSourcesDialog()
@@ -3775,6 +4133,357 @@ void JTApp::chooseDownloadDir()
     CoTaskMemFree(pidl);
     if (ok)
         m_controller.setDownloadDir(path);
+    invalidate();
+}
+
+
+// ---- 在线搜索/试听/下载（S1-S3） ----
+namespace {
+const char *kOnlinePlatformIds[] = {"kw", "wy", "tx"};
+} // namespace
+
+void JTApp::doOnlineSearch(int page)
+{
+    std::wstring keyword = panelEditText();
+    // 去首尾空白
+    const std::size_t b = keyword.find_first_not_of(L" \t\r\n");
+    const std::size_t e = keyword.find_last_not_of(L" \t\r\n");
+    keyword = b == std::wstring::npos ? std::wstring()
+                                       : keyword.substr(b, e - b + 1);
+    if (keyword.empty() && page == 1) {
+        m_onlineStatus = L"先输入歌名或歌手再搜索。";
+        invalidate();
+        return;
+    }
+    if (!keyword.empty())
+        m_onlineKeyword = keyword;
+    if (m_onlineKeyword.empty())
+        return;
+    m_onlineSearching = true;
+    m_onlineStatus = L"正在" +
+                     online::platformLabel(kOnlinePlatformIds[m_onlinePlatform]) +
+                     L"搜索「" + m_onlineKeyword + L"」…";
+    const int generation = ++m_onlineGeneration;
+    const HWND hwnd = m_hwnd;
+    online::searchAsync(
+        kOnlinePlatformIds[m_onlinePlatform], m_onlineKeyword, page,
+        [hwnd, generation](online::SearchResult result) {
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::SearchDone;
+            event->generation = generation;
+            event->search = std::move(result);
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+    invalidate();
+}
+
+void JTApp::previewOnlineTrack(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_onlineResults.size()))
+        return;
+    if (m_controller.sourceEngine()->enabledCount() == 0) {
+        m_onlineStatus = L"尚未导入音源，先到「音源管理」导入第三方音源文件。";
+        invalidate();
+        return;
+    }
+    m_previewIndex = index;
+    const int generation = ++m_onlineGeneration;
+    m_onlineStatus = L"取链中：" + m_onlineResults[size_t(index)].name + L"…";
+    resolveAndPlay(index, 0, generation);
+    invalidate();
+}
+
+void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
+{
+    const auto &track = m_onlineResults[size_t(index)];
+    const std::string requested =
+        m_controller.downloadQuality() == L"128k" ? "128k"
+        : m_controller.downloadQuality() == L"320k" ? "320k"
+        : m_controller.downloadQuality() == L"flac24bit" ? "flac24bit"
+                                                          : "flac";
+    const std::vector<std::string> chain =
+        online::qualityFallbackChain(track, requested);
+    if (qualityPos >= static_cast<int>(chain.size())) {
+        m_onlineStatus = L"试听失败：所有音质取链都失败，换个音源试试。";
+        m_previewIndex = -1;
+        if (m_controller.previewActive())
+            m_controller.stopPreview();
+        invalidate();
+        return;
+    }
+    const HWND hwnd = m_hwnd;
+    m_controller.sourceEngine()->resolveMusicUrl(
+        track.platform, chain[size_t(qualityPos)], track.musicInfoJson,
+        [hwnd, generation, index, qualityPos](online::ResolveResult result) {
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::PreviewResolved;
+            event->generation = generation;
+            event->index = index;
+            event->qualityPos = qualityPos;
+            event->ok = result.ok;
+            event->url = result.url;
+            event->text = result.error;
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+}
+
+void JTApp::downloadOnlineTrack(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_onlineResults.size()))
+        return;
+    if (m_controller.sourceEngine()->enabledCount() == 0) {
+        m_onlineStatus = L"尚未导入音源，先到「音源管理」导入第三方音源文件。";
+        invalidate();
+        return;
+    }
+    DownloadTask task;
+    task.track = m_onlineResults[size_t(index)];
+    task.resultIndex = index;
+    const std::string requested =
+        m_controller.downloadQuality() == L"128k" ? "128k"
+        : m_controller.downloadQuality() == L"320k" ? "320k"
+        : m_controller.downloadQuality() == L"flac24bit" ? "flac24bit"
+                                                          : "flac";
+    task.chain = online::qualityFallbackChain(task.track, requested);
+    m_downloadQueue.push_back(std::move(task));
+    m_onlineStatus = L"已加入下载队列：" +
+                     m_onlineResults[size_t(index)].name;
+    startNextDownload();
+    invalidate();
+}
+
+void JTApp::startNextDownload()
+{
+    if (m_downloading || m_downloadQueue.empty())
+        return;
+    m_downloading = true;
+    m_downloadPercent = -1;
+    DownloadTask &task = m_downloadQueue.front();
+    m_downloadIndex = task.resultIndex;
+    m_downloadName = task.track.name;
+    const HWND hwnd = m_hwnd;
+    const int qualityPos = task.qualityPos;
+    m_controller.sourceEngine()->resolveMusicUrl(
+        task.track.platform, task.chain[size_t(qualityPos)],
+        task.track.musicInfoJson,
+        [hwnd, qualityPos](online::ResolveResult result) {
+            // 取链回调在工作线程：下载也在这里接力，进度/结果投递 UI
+            if (!result.ok) {
+                auto *event = new OnlineEvent();
+                event->kind = OnlineEvent::DownloadDone;
+                event->ok = false;
+                event->qualityPos = qualityPos;
+                event->text = result.error;
+                if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                    reinterpret_cast<LPARAM>(event)))
+                    delete event;
+                return;
+            }
+            // 任务数据在 UI 线程队列里，这里只带走直链；
+            // 真正下载由 UI 线程收到 DownloadDone(ok,url) 后启动，
+            // 避免跨线程碰队列。
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::DownloadDone;
+            event->ok = true;
+            event->qualityPos = qualityPos;
+            event->url = result.url;
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+}
+
+void JTApp::importSourceFromUrl()
+{
+    if (m_urlImporting)
+        return;
+    std::wstring url = panelEditText();
+    const std::size_t b = url.find_first_not_of(L" \t\r\n");
+    const std::size_t e = url.find_last_not_of(L" \t\r\n");
+    url = b == std::wstring::npos ? std::wstring() : url.substr(b, e - b + 1);
+    if (url.rfind(L"https://", 0) != 0 && url.rfind(L"http://", 0) != 0) {
+        showNotice(L"请输入 http/https 开头的音源链接");
+        return;
+    }
+    m_urlImporting = true;
+    showNotice(L"正在下载音源…");
+    const HWND hwnd = m_hwnd;
+    online::fetchBytesAsync(
+        url, 4u << 20,
+        [this, hwnd, url](bool ok, std::vector<std::uint8_t> bytes,
+                          std::wstring error) {
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::SourceImportDone;
+            event->ok = false;
+            if (!ok) {
+                event->text = L"音源下载失败：" + error;
+            } else {
+                // 保存到 appDataDir/sources/<文件名>，再走沙箱校验导入
+                std::wstring name = url;
+                const std::size_t q = name.find(L'?');
+                if (q != std::wstring::npos)
+                    name.resize(q);
+                const std::size_t slash = name.find_last_of(L'/');
+                name = slash == std::wstring::npos
+                           ? L"source.js"
+                           : name.substr(slash + 1);
+                if (name.size() < 3 ||
+                    name.substr(name.size() - 3) != L".js")
+                    name += L".js";
+                name = online::sanitizeFileName(name);
+                const std::wstring dir =
+                    text::joinPath(text::appDataDir(), L"sources");
+                text::ensureDir(dir);
+                std::wstring path = text::joinPath(dir, name);
+                for (int i = 1; text::fileExists(path); ++i) {
+                    path = text::joinPath(
+                        dir, name.substr(0, name.size() - 3) + L" (" +
+                                 std::to_wstring(i) + L").js");
+                }
+                if (!text::writeFileBytes(path, bytes)) {
+                    event->text = L"音源保存失败";
+                } else {
+                    std::wstring importError;
+                    if (m_controller.sourceEngine()->importSource(
+                            path, &importError)) {
+                        event->ok = true;
+                        event->text = L"音源导入成功";
+                    } else {
+                        ::DeleteFileW(path.c_str()); // 校验失败不留文件
+                        event->text = L"音源校验失败：" + importError;
+                    }
+                }
+            }
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+    invalidate();
+}
+
+void JTApp::handleOnlineEvent(void *eventPtr)
+{
+    std::unique_ptr<OnlineEvent> event(
+        static_cast<OnlineEvent *>(eventPtr));
+    switch (event->kind) {
+    case OnlineEvent::SearchDone: {
+        if (event->generation != m_onlineGeneration)
+            return;
+        m_onlineSearching = false;
+        if (!event->search.ok) {
+            m_onlineStatus = event->search.error;
+        } else {
+            m_onlineResults = std::move(event->search.tracks);
+            m_onlineTotal = event->search.total;
+            m_onlinePage = event->search.page;
+            m_onlineScrollY = 0.0;
+            m_previewIndex = -1;
+            m_onlineStatus =
+                m_onlineResults.empty()
+                    ? L"没有找到相关歌曲，换个关键词试试。"
+                    : online::platformLabel(
+                          kOnlinePlatformIds[m_onlinePlatform]) +
+                          L"找到 " +
+                          std::to_wstring(m_onlineResults.size()) +
+                          L" 首，点击试听，右侧按钮下载。";
+        }
+        break;
+    }
+    case OnlineEvent::PreviewResolved: {
+        if (event->generation != m_onlineGeneration)
+            return;
+        if (event->index < 0 ||
+            event->index >= static_cast<int>(m_onlineResults.size()))
+            return;
+        const auto &track = m_onlineResults[size_t(event->index)];
+        if (event->ok &&
+            m_controller.playPreview(track, event->url)) {
+            m_onlineStatus = L"在线试听：" + track.name + L" - " +
+                             track.singer + L"（不入播放列表）";
+        } else {
+            // 取链失败或直链打不开：降一档音质重试
+            resolveAndPlay(event->index, event->qualityPos + 1,
+                           event->generation);
+            return;
+        }
+        break;
+    }
+    case OnlineEvent::DownloadProgress:
+        m_downloadPercent = event->percent;
+        break;
+    case OnlineEvent::DownloadDone: {
+        if (m_downloadQueue.empty()) {
+            m_downloading = false;
+            break;
+        }
+        DownloadTask &task = m_downloadQueue.front();
+        if (!event->ok && event->url.empty()) {
+            // 取链失败：降音质重试，链尽则放弃本首
+            if (task.qualityPos + 1 < static_cast<int>(task.chain.size())) {
+                ++task.qualityPos;
+                m_downloading = false;
+                startNextDownload();
+            } else {
+                showNotice(L"下载失败：" + task.track.name +
+                           (event->text.empty() ? L"" : L"（" + event->text + L"）"));
+                m_downloadQueue.erase(m_downloadQueue.begin());
+                m_downloading = false;
+                m_downloadIndex = -1;
+                startNextDownload();
+            }
+            break;
+        }
+        if (!event->url.empty() && event->text.empty()) {
+            // 取链成功：在 UI 线程启动实际下载
+            const HWND hwnd = m_hwnd;
+            const online::OnlineTrack track = task.track;
+            online::downloadAsync(
+                track, event->url, m_controller.downloadDir(),
+                [hwnd](std::int64_t done, std::int64_t total) {
+                    auto *progress = new OnlineEvent();
+                    progress->kind = OnlineEvent::DownloadProgress;
+                    progress->percent =
+                        total > 0 ? int(done * 100 / total) : -1;
+                    if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                        reinterpret_cast<LPARAM>(progress)))
+                        delete progress;
+                },
+                [hwnd](online::DownloadResult result) {
+                    auto *done = new OnlineEvent();
+                    done->kind = OnlineEvent::DownloadDone;
+                    done->ok = result.ok;
+                    done->text = result.ok ? result.path : result.error;
+                    done->url = L"done"; // 标记下载阶段完成
+                    if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                        reinterpret_cast<LPARAM>(done)))
+                        delete done;
+                });
+            break;
+        }
+        // 下载阶段完成
+        if (event->ok) {
+            m_controller.playlist()->addPaths({event->text});
+            showNotice(L"下载完成，已加入播放列表");
+            m_onlineStatus = L"下载完成：" + event->text;
+        } else {
+            showNotice(L"下载失败：" + event->text);
+        }
+        m_downloadQueue.erase(m_downloadQueue.begin());
+        m_downloading = false;
+        m_downloadIndex = -1;
+        m_downloadPercent = -1;
+        startNextDownload();
+        break;
+    }
+    case OnlineEvent::SourceImportDone:
+        m_urlImporting = false;
+        showNotice(event->text);
+        break;
+    }
     invalidate();
 }
 
@@ -3882,6 +4591,7 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelSettingsTab:
         m_settingsTab = hit.arg;
+        layoutPanelEdit();
         break;
     case kPanelSourceImport:
         importSourcesDialog();
@@ -3915,6 +4625,45 @@ void JTApp::activatePanelHit(const PanelHit &hit)
     case kPanelOpenSources:
         m_settingsTab = 1;
         openPanel(Panel::Settings);
+        break;
+    case kPanelSourceImportUrl:
+        m_urlImportMode = !m_urlImportMode;
+        layoutPanelEdit();
+        if (m_urlImportMode && m_panelEdit)
+            ::SetFocus(m_panelEdit);
+        break;
+    case kPanelSourceImportUrlGo:
+        importSourceFromUrl();
+        break;
+    case kPanelOnlinePlatform:
+        if (m_onlinePlatform != hit.arg) {
+            m_onlinePlatform = hit.arg;
+            if (!m_onlineKeyword.empty())
+                doOnlineSearch(1);
+        }
+        break;
+    case kPanelOnlineSearchGo:
+        doOnlineSearch(1);
+        break;
+    case kPanelOnlineRow:
+        previewOnlineTrack(hit.arg);
+        break;
+    case kPanelOnlineDownload:
+        downloadOnlineTrack(hit.arg);
+        break;
+    case kPanelOnlinePrevPage:
+        if (m_onlinePage > 1)
+            doOnlineSearch(m_onlinePage - 1);
+        break;
+    case kPanelOnlineNextPage:
+        if (m_onlineTotal == 0 || m_onlinePage * 30 < m_onlineTotal)
+            doOnlineSearch(m_onlinePage + 1);
+        break;
+    case kPanelOnlineStopPreview:
+        ++m_onlineGeneration;
+        m_previewIndex = -1;
+        m_controller.stopPreview();
+        m_onlineStatus = L"已停止试听，回到本地播放。";
         break;
     default:
         break;
@@ -4202,7 +4951,13 @@ void JTApp::handleMediaCommand(int command)
         m_controller.playNext();
         break;
     case 3:
-        m_controller.player()->stop();
+        if (m_controller.previewActive()) {
+            ++m_onlineGeneration;
+            m_previewIndex = -1;
+            m_controller.stopPreview();
+        } else {
+            m_controller.player()->stop();
+        }
         break;
     default:
         return;
@@ -4420,6 +5175,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             invalidateRect(m_layout.waveform);
         }
         return 0;
+    case kOnlineEventMsg:
+        handleOnlineEvent(reinterpret_cast<void *>(lp));
+        return 0;
     case kTrayMsg:
         if (lp == WM_LBUTTONDBLCLK) {
             restoreFromTray();
@@ -4628,7 +5386,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_CTLCOLOREDIT:
-        if (reinterpret_cast<HWND>(lp) == m_searchEdit) {
+        if (reinterpret_cast<HWND>(lp) == m_searchEdit ||
+            reinterpret_cast<HWND>(lp) == m_panelEdit) {
             HDC dc = reinterpret_cast<HDC>(wp);
             const theme::Color ink = m_theme.colors.ink;
             const theme::Color bg = m_theme.colors.panelAlt;
@@ -4894,6 +5653,19 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        if (m_panel == Panel::OnlineSearch) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            const D2D1_RECT_F listRect = onlineListRect(panelRect());
+            const double contentH =
+                m_onlineResults.size() * static_cast<double>(dip(44.0));
+            const double maxScroll =
+                std::max(0.0, contentH - rectHeight(listRect));
+            m_onlineScrollY = std::clamp(
+                m_onlineScrollY - delta / 120.0 * dip(44.0) * 3.0, 0.0,
+                maxScroll);
+            invalidateRect(panelRect());
+            return 0;
+        }
         if (m_panel != Panel::None || m_overlay != Overlay::None)
             return 0;
         POINT pt = {static_cast<short>(LOWORD(lp)),

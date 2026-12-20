@@ -18,6 +18,7 @@
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
+#include "online/OnlineSearch.h"
 #include "online/SourceEngine.h"
 #include "platform/Json.h"
 #include "platform/Text.h"
@@ -477,6 +478,76 @@ int playFile(const std::wstring &path)
     return 0;
 }
 
+
+void testOnlineSearch()
+{
+    // 酷我解析（字段形态同真实接口）
+    const std::string kw =
+        "{\"TOTAL\":\"2\",\"abslist\":[{"
+        "\"SONGNAME\":\"晴天\",\"ARTIST\":\"周杰伦\",\"ALBUM\":\"叶惠美\","
+        "\"ALBUMID\":\"1293\",\"MUSICRID\":\"MUSIC_228908\","
+        "\"DURATION\":\"269\",\"web_albumpic_short\":\"120/a/b.jpg\","
+        "\"N_MINFO\":\"level:ff,bitrate:2000,format:flac,size:30Mb;"
+        "level:p,bitrate:320,format:mp3,size:10Mb;"
+        "level:h,bitrate:128,format:mp3,size:4Mb\"}]}";
+    auto kwr = online::parseKuwoSearch(kw, 1);
+    CHECK(kwr.ok && kwr.total == 2 && kwr.tracks.size() == 1);
+    CHECK(kwr.tracks[0].songmid == L"228908");
+    CHECK(kwr.tracks[0].intervalSec == 269);
+    CHECK(kwr.tracks[0].qualities.size() == 3);
+    CHECK(kwr.tracks[0].musicInfoJson.find("\"songmid\":228908") !=
+          std::string::npos);
+    // 网易云 cloudsearch 解析
+    const std::string wy =
+        "{\"result\":{\"songCount\":1,\"songs\":[{"
+        "\"id\":347208,\"name\":\"晴天\",\"dt\":269000,"
+        "\"ar\":[{\"name\":\"周杰伦\"}],"
+        "\"al\":{\"id\":34209,\"name\":\"叶惠美\","
+        "\"picUrl\":\"https://p1.music.126.net/x.jpg\"},"
+        "\"l\":{\"br\":128000,\"size\":4000000},"
+        "\"h\":{\"br\":320000,\"size\":10000000},"
+        "\"sq\":{\"br\":900000,\"size\":28000000}}]}}";
+    auto wyr = online::parseNeteaseSearch(wy, 1);
+    CHECK(wyr.ok && wyr.tracks.size() == 1);
+    CHECK(wyr.tracks[0].singer == L"周杰伦");
+    CHECK(wyr.tracks[0].qualities.size() == 3);
+    // QQ client_search_cp 解析
+    const std::string tx =
+        "{\"code\":0,\"data\":{\"song\":{\"totalnum\":1,\"list\":[{"
+        "\"mid\":\"0039MnYb0qxYhV\",\"name\":\"晴天\","
+        "\"singer\":[{\"name\":\"周杰伦\"}],"
+        "\"album\":{\"name\":\"叶惠美\",\"mid\":\"000MkMni19ClKG\"},"
+        "\"interval\":269,\"file\":{\"media_mid\":\"004Z8Ihr0JIu5s\","
+        "\"size_128mp3\":4310000,\"size_320mp3\":10780000,"
+        "\"size_flac\":28700000,\"size_hires\":0}}]}}}";
+    auto txr = online::parseQqSearch(tx, 1);
+    CHECK(txr.ok && txr.tracks.size() == 1);
+    CHECK(txr.tracks[0].strMediaMid == L"004Z8Ihr0JIu5s");
+    CHECK(txr.tracks[0].musicInfoJson.find("strMediaMid") !=
+          std::string::npos);
+    // 音质降级链：从 flac 起只含可用档
+    auto chain = online::qualityFallbackChain(txr.tracks[0], "flac");
+    CHECK(chain.size() == 3 && chain[0] == "flac" && chain[2] == "128k");
+    CHECK(online::sanitizeFileName(L"a/b:c") == L"a_b_c");
+    CHECK(online::guessExtension(L"https://x/y.flac?sig=1", L"") == L"flac");
+    CHECK(online::guessExtension(L"https://x/y", L"audio/mpeg") == L"mp3");
+    // 写标签：mp3 ID3v2 + flac Vorbis Comment
+    const std::wstring dir = tempDir();
+    const std::wstring mp3 = text::joinPath(dir, L"t.mp3");
+    text::writeFileBytes(mp3, std::vector<uint8_t>(2000, 0xFF));
+    CHECK(online::writeTags(mp3, L"晴天", L"周杰伦", L"叶惠美",
+                            {0xFF, 0xD8, 1, 2}));
+    std::vector<uint8_t> bytes;
+    CHECK(text::readFileBytes(mp3, bytes) && bytes.size() > 2000 &&
+          bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3');
+    const std::wstring flac = text::joinPath(dir, L"t.flac");
+    std::vector<uint8_t> flacData = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
+    flacData.resize(4 + 4 + 34 + 100, 0);
+    text::writeFileBytes(flac, flacData);
+    CHECK(online::writeTags(flac, L"晴天", L"周杰伦", L"叶惠美", {}));
+    CHECK(text::readFileBytes(flac, bytes) && bytes.size() > flacData.size());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t *argv[])
@@ -493,6 +564,7 @@ int wmain(int argc, wchar_t *argv[])
     testJsonAndTheme();
     testAppController();
     testSourceEngine();
+    testOnlineSearch();
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

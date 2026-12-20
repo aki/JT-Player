@@ -199,7 +199,16 @@ private:
         kPanelSourceRemove,
         kPanelDownloadDir,
         kPanelDownloadQuality, // arg: 0..3
-        kPanelOpenSources,     // 在线搜索占位面板 -> 设置音源页
+        kPanelOpenSources,     // 在线搜索面板 -> 设置音源页
+        kPanelSourceImportUrl, // 音源页：展开/收起 URL 导入行
+        kPanelSourceImportUrlGo, // 执行 URL 导入
+        kPanelOnlinePlatform,  // arg: 0 酷我 / 1 网易云 / 2 QQ
+        kPanelOnlineSearchGo,  // 执行搜索
+        kPanelOnlineRow,       // arg: 结果序号（点击试听）
+        kPanelOnlineDownload,  // arg: 结果序号
+        kPanelOnlinePrevPage,
+        kPanelOnlineNextPage,
+        kPanelOnlineStopPreview,
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -212,6 +221,19 @@ private:
     void drawSourcesTab(const D2D1_RECT_F &panel);
     void drawOnlineSearchPanel(const D2D1_RECT_F &panel);
     void importSourcesDialog();
+    // 面板内输入框（在线搜索关键词 / 音源 URL 共用一个 EDIT）
+    void layoutPanelEdit();
+    D2D1_RECT_F panelEditRect() const;
+    D2D1_RECT_F onlineListRect(const D2D1_RECT_F &panel) const;
+    std::wstring panelEditText() const;
+    // 在线搜索/试听/下载（S1-S3）：后台结果经 WM_APP 消息回 UI 线程
+    void doOnlineSearch(int page);
+    void previewOnlineTrack(int index);
+    void resolveAndPlay(int index, int qualityPos, int generation);
+    void downloadOnlineTrack(int index);
+    void startNextDownload();
+    void importSourceFromUrl();
+    void handleOnlineEvent(void *eventPtr);
     void chooseDownloadDir();
     void drawPanelButton(const D2D1_RECT_F &rect, const std::wstring &label,
                          bool active, bool hover);
@@ -285,6 +307,7 @@ private:
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
     HWND m_searchEdit = nullptr;
+    HWND m_panelEdit = nullptr; // 在线关键词 / 音源 URL 输入
     WNDPROC m_searchEditOldProc = nullptr;
     HFONT m_searchFont = nullptr;
     HBRUSH m_searchBrush = nullptr;
@@ -359,6 +382,30 @@ private:
     int m_panelDragArg = -1;
     std::vector<std::wstring> m_skinStems; // skins/*.json 文件名主干
     int m_settingsTab = 0; // 设置面板页签：0 通用 / 1 音源
+    bool m_urlImportMode = false; // 音源页 URL 导入行展开
+    bool m_urlImporting = false;
+    // 在线搜索状态（S1-S3）
+    int m_onlinePlatform = 0; // 0 kw / 1 wy / 2 tx
+    std::wstring m_onlineKeyword;
+    std::vector<online::OnlineTrack> m_onlineResults;
+    int m_onlinePage = 1;
+    int m_onlineTotal = 0;
+    bool m_onlineSearching = false;
+    std::wstring m_onlineStatus;
+    double m_onlineScrollY = 0.0;
+    int m_onlineGeneration = 0; // 搜索/试听代次，旧结果丢弃
+    int m_previewIndex = -1;    // 正在试听的结果序号（-1 无）
+    struct DownloadTask {
+        online::OnlineTrack track;
+        int resultIndex = -1;
+        int qualityPos = 0;
+        std::vector<std::string> chain;
+    };
+    std::vector<DownloadTask> m_downloadQueue;
+    bool m_downloading = false;
+    int m_downloadIndex = -1;   // 正在下载的结果序号
+    int m_downloadPercent = -1; // -1 未知/取链中
+    std::wstring m_downloadName;
 
     // W5 状态
     HANDLE m_singleMutex = nullptr;

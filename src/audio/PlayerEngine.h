@@ -80,6 +80,15 @@ public:
     static std::vector<std::wstring> supportedExtensions();
 
     bool openPath(const std::wstring &path, bool autoplay = true);
+    // 在线试听：BASS 直链播放（不入播放列表）。标题/歌手/专辑由调用方
+    // 给定（搜索结果元信息），封面随后 setCoverData 补上。
+    bool openUrl(const std::wstring &url, const std::wstring &title,
+                 const std::wstring &artist, const std::wstring &album,
+                 int durationSec);
+    void setCoverData(std::vector<std::uint8_t> data)
+    {
+        m_tags.coverData = std::move(data);
+    }
     void play();
     void pause();
     void togglePlayPause();
