@@ -604,6 +604,9 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
     bottomButton(ButtonId::Gear, x, dip(42.0), L"⚙",
                  m_panel == Panel::Settings);
     x += dip(42.0) + spacing;
+    bottomButton(ButtonId::OnlineSearch, x, dip(42.0), L"在线搜索",
+                 m_panel == Panel::OnlineSearch);
+    x += dip(42.0) + spacing;
     const bool vocalActive = m_controller.player()->eqEnabled() &&
         eq::presets()[std::clamp(m_controller.player()->eqPreset(), 0,
                                  static_cast<int>(eq::presets().size()) - 1)].name ==
@@ -1558,6 +1561,21 @@ void JTApp::drawButton(const Button &button)
     if (button.id == ButtonId::Gear) {
         drawText(button.label, button.rect, m_formats.iconCenter.Get(),
                  hover ? m_theme.colors.signal : textColor);
+        return;
+    }
+    if (button.id == ButtonId::OnlineSearch) {
+        // 自绘放大镜图标（Theme token 配色）
+        const theme::Color glyph =
+            hover || button.active ? m_theme.colors.signal : textColor;
+        const float cx = (button.rect.left + button.rect.right) * 0.5f - dip(2.0);
+        const float cy = (button.rect.top + button.rect.bottom) * 0.5f - dip(2.0);
+        const float r = dip(7.0);
+        m_brush->SetColor(toD2D(glyph));
+        m_renderTarget->DrawEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), m_brush.Get(),
+            std::max(1.0f, dip(2.0)));
+        drawLine(cx + r * 0.72f, cy + r * 0.72f, cx + r * 1.55f,
+                 cy + r * 1.55f, glyph, std::max(1.0f, dip(2.4)));
         return;
     }
     if (button.id == ButtonId::PlayPause) {
@@ -2780,6 +2798,9 @@ void JTApp::activateButton(ButtonId id)
     case ButtonId::Gear:
         openPanel(Panel::Settings);
         break;
+    case ButtonId::OnlineSearch:
+        openPanel(Panel::OnlineSearch);
+        break;
     case ButtonId::Vocal:
         m_controller.player()->toggleVocal();
         break;
@@ -3019,7 +3040,9 @@ D2D1_RECT_F JTApp::panelRect() const
 {
     const D2D1_RECT_F client = m_layout.client;
     const float wantW = dip(m_panel == Panel::Eq ? 680.0 : 700.0);
-    const float wantH = dip(m_panel == Panel::Eq ? 440.0 : 582.0);
+    const float wantH = dip(m_panel == Panel::Eq ? 440.0
+                            : m_panel == Panel::OnlineSearch ? 420.0
+                                                             : 618.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
     const float height = std::min(wantH, std::max(dip(320.0),
@@ -3082,8 +3105,63 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
         return hits;
     }
 
-    // 设置面板：每行 42dip，标签列 24..140，控件从 150 起
-    auto rowY = [&](int row) { return panel.top + dip(58.0 + row * 42.0); };
+    if (m_panel == Panel::OnlineSearch) {
+        // S0 占位：去设置音源页导入（搜索 UI 在 S1）
+        add(D2D1::RectF(panel.left + padX, panel.bottom - dip(64.0),
+                        panel.left + padX + dip(200.0),
+                        panel.bottom - dip(30.0)),
+            kPanelOpenSources);
+        return hits;
+    }
+
+    // 设置面板页签：通用 / 音源
+    for (int i = 0; i < 2; ++i) {
+        const float left = panel.left + padX + i * dip(110.0);
+        add(D2D1::RectF(left, panel.top + dip(50.0), left + dip(102.0),
+                        panel.top + dip(82.0)),
+            kPanelSettingsTab, i);
+    }
+    if (m_settingsTab == 1) {
+        // 音源页：导入按钮 + 音源列表（最多显示 6 个）+ 下载设置
+        add(D2D1::RectF(panel.left + padX, panel.top + dip(98.0),
+                        panel.left + padX + dip(180.0),
+                        panel.top + dip(132.0)),
+            kPanelSourceImport);
+        const int sourceCount = std::min<int>(
+            static_cast<int>(m_controller.sourceEngine()->sources().size()),
+            6);
+        for (int i = 0; i < sourceCount; ++i) {
+            const float y = panel.top + dip(146.0 + i * 46.0);
+            const float btnY = y + dip(2.0);
+            const float right = panel.right - padX;
+            add(D2D1::RectF(right - dip(288.0), btnY, right - dip(216.0),
+                            btnY + dip(32.0)),
+                kPanelSourceToggle, i);
+            add(D2D1::RectF(right - dip(208.0), btnY, right - dip(160.0),
+                            btnY + dip(32.0)),
+                kPanelSourceUp, i);
+            add(D2D1::RectF(right - dip(152.0), btnY, right - dip(104.0),
+                            btnY + dip(32.0)),
+                kPanelSourceDown, i);
+            add(D2D1::RectF(right - dip(96.0), btnY, right,
+                            btnY + dip(32.0)),
+                kPanelSourceRemove, i);
+        }
+        const float dlY = panel.top + dip(146.0 + 6 * 46.0 + 10.0);
+        add(D2D1::RectF(panel.left + dip(150.0), dlY,
+                        panel.left + dip(310.0), dlY + dip(34.0)),
+            kPanelDownloadDir);
+        for (int i = 0; i < 4; ++i) {
+            const float left = panel.left + dip(150.0) + i * dip(122.0);
+            add(D2D1::RectF(left, dlY + dip(46.0), left + dip(114.0),
+                            dlY + dip(80.0)),
+                kPanelDownloadQuality, i);
+        }
+        return hits;
+    }
+
+    // 设置面板（通用页）：每行 42dip，标签列 24..140，控件从 150 起
+    auto rowY = [&](int row) { return panel.top + dip(94.0 + row * 42.0); };
     const float ctrlX = panel.left + dip(150.0);
     const float sliderRight = panel.left + dip(500.0);
     auto sliderHit = [&](int row, int action) {
@@ -3178,7 +3256,9 @@ void JTApp::drawPanel()
     fillRoundRect(panel, m_theme.colors.panel);
     strokeRoundRect(panel, m_theme.colors.line,
                     std::max(1.0f, dip(m_theme.metrics.borderWidth)));
-    drawText(m_panel == Panel::Eq ? L"均衡器 EQ" : L"设置",
+    drawText(m_panel == Panel::Eq ? L"均衡器 EQ"
+             : m_panel == Panel::OnlineSearch ? L"在线搜索"
+                                              : L"设置",
              D2D1::RectF(panel.left + dip(24.0), panel.top + dip(6.0),
                          panel.right - dip(60.0), panel.top + dip(42.0)),
              m_formats.titleLeft.Get(), m_theme.colors.ink);
@@ -3201,6 +3281,8 @@ void JTApp::drawPanel()
     }
     if (m_panel == Panel::Eq)
         drawEqPanel(panel);
+    else if (m_panel == Panel::OnlineSearch)
+        drawOnlineSearchPanel(panel);
     else
         drawSettingsPanel(panel);
 }
@@ -3311,6 +3393,19 @@ void JTApp::drawEqPanel(const D2D1_RECT_F &panel)
 
 void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
 {
+    // 页签：通用 / 音源
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action != kPanelSettingsTab)
+            continue;
+        drawPanelButton(hit.rect, hit.arg == 0 ? L"通用" : L"音源",
+                        m_settingsTab == hit.arg,
+                        m_panelHoverAction == hit.action &&
+                            m_panelHoverArg == hit.arg);
+    }
+    if (m_settingsTab == 1) {
+        drawSourcesTab(panel);
+        return;
+    }
     PlayerEngine *player = m_controller.player();
     auto hovered = [&](int action, int arg) {
         return m_panelHoverAction == action && m_panelHoverArg == arg;
@@ -3321,7 +3416,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         L"关闭到托盘",
     };
     for (int row = 0; row < 9; ++row) {
-        const float y = panel.top + dip(58.0 + row * 42.0);
+        const float y = panel.top + dip(94.0 + row * 42.0);
         drawText(rowLabels[row],
                  D2D1::RectF(panel.left + dip(24.0), y,
                              panel.left + dip(140.0), y + dip(34.0)),
@@ -3441,7 +3536,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         }
     }
     // 关于
-    const float aboutY = panel.top + dip(58.0 + 9 * 42.0 + 6.0);
+    const float aboutY = panel.top + dip(94.0 + 9 * 42.0 + 6.0);
     drawLine(panel.left + dip(24.0), aboutY - dip(8.0),
              panel.right - dip(24.0), aboutY - dip(8.0),
              m_theme.colors.line, dip(m_theme.metrics.borderWidth));
@@ -3462,6 +3557,225 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
              D2D1::RectF(panel.left + dip(150.0), aboutY + dip(56.0),
                          panel.right - dip(24.0), aboutY + dip(84.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
+}
+
+
+void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
+{
+    auto hovered = [&](int action, int arg) {
+        return m_panelHoverAction == action && m_panelHoverArg == arg;
+    };
+    const auto sources = m_controller.sourceEngine()->sources();
+    for (const PanelHit &hit : m_panelHits) {
+        switch (hit.action) {
+        case kPanelSourceImport:
+            drawPanelButton(hit.rect, L"导入音源文件", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelSourceToggle:
+            if (hit.arg < int(sources.size()))
+                drawPanelButton(
+                    hit.rect, sources[size_t(hit.arg)].enabled ? L"已启用" : L"已禁用",
+                    sources[size_t(hit.arg)].enabled,
+                    hovered(hit.action, hit.arg));
+            break;
+        case kPanelSourceUp:
+            drawPanelButton(hit.rect, L"上移", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelSourceDown:
+            drawPanelButton(hit.rect, L"下移", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelSourceRemove: {
+            // 删除红色高亮（同播放列表右键菜单）
+            fillRoundRect(hit.rect, m_theme.colors.panelAlt);
+            strokeRoundRect(hit.rect,
+                            hovered(hit.action, hit.arg)
+                                ? m_theme.colors.accent
+                                : m_theme.colors.line,
+                            dip(m_theme.metrics.borderWidth));
+            drawText(L"删除", hit.rect, m_formats.smallCenter.Get(),
+                     m_theme.colors.accent);
+            break;
+        }
+        case kPanelDownloadDir:
+            drawPanelButton(hit.rect, L"选择下载目录", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelDownloadQuality: {
+            const wchar_t *const labels[] = {L"128K", L"320K", L"FLAC",
+                                             L"FLAC 24bit"};
+            const wchar_t *const values[] = {L"128k", L"320k", L"flac",
+                                             L"flac24bit"};
+            drawPanelButton(hit.rect, labels[hit.arg],
+                            m_controller.downloadQuality() == values[hit.arg],
+                            hovered(hit.action, hit.arg));
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    drawText(L"支持洛雪音源 .js 文件，可导入多个；取链按列表顺序尝试",
+             D2D1::RectF(panel.left + dip(216.0), panel.top + dip(98.0),
+                         panel.right - dip(24.0), panel.top + dip(132.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    if (sources.empty()) {
+        drawText(L"尚未导入音源。软件不内置音源，请自行导入音源文件。",
+                 D2D1::RectF(panel.left + dip(24.0), panel.top + dip(160.0),
+                             panel.right - dip(24.0), panel.top + dip(200.0)),
+                 m_formats.baseLeft.Get(), m_theme.colors.muted);
+    }
+    const int shown = std::min<int>(static_cast<int>(sources.size()), 6);
+    for (int i = 0; i < shown; ++i) {
+        const auto &source = sources[size_t(i)];
+        const float y = panel.top + dip(146.0 + i * 46.0);
+        std::wstring title = source.name;
+        if (!source.version.empty())
+            title += L"  v" + source.version;
+        if (!source.author.empty())
+            title += L"  · " + source.author;
+        drawText(title,
+                 D2D1::RectF(panel.left + dip(24.0), y,
+                             panel.right - dip(312.0), y + dip(24.0)),
+                 m_formats.baseLeft.Get(),
+                 source.enabled ? m_theme.colors.ink : m_theme.colors.muted);
+        std::wstring sub;
+        if (!source.error.empty()) {
+            sub = source.error;
+        } else if (!source.platforms.empty()) {
+            sub = L"平台：";
+            for (size_t k = 0; k < source.platforms.size(); ++k) {
+                if (k)
+                    sub += L" / ";
+                sub += std::wstring(source.platforms[k].begin(),
+                                    source.platforms[k].end());
+            }
+        } else {
+            sub = source.path;
+        }
+        drawText(sub,
+                 D2D1::RectF(panel.left + dip(24.0), y + dip(22.0),
+                             panel.right - dip(312.0), y + dip(42.0)),
+                 m_formats.smallLeft.Get(),
+                 source.error.empty() ? m_theme.colors.muted
+                                      : m_theme.colors.accent);
+    }
+    if (int(sources.size()) > shown) {
+        drawText(L"仅显示前 6 个音源（共 " +
+                     std::to_wstring(sources.size()) + L" 个）",
+                 D2D1::RectF(panel.left + dip(24.0),
+                             panel.top + dip(146.0 + 6 * 46.0 - 20.0),
+                             panel.right - dip(24.0),
+                             panel.top + dip(146.0 + 6 * 46.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+    }
+    const float dlY = panel.top + dip(146.0 + 6 * 46.0 + 10.0);
+    drawText(L"下载目录",
+             D2D1::RectF(panel.left + dip(24.0), dlY, panel.left + dip(140.0),
+                         dlY + dip(34.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    drawText(m_controller.downloadDir().empty()
+                 ? L"默认（音乐 / JT Player）"
+                 : m_controller.downloadDir(),
+             D2D1::RectF(panel.left + dip(322.0), dlY,
+                         panel.right - dip(24.0), dlY + dip(34.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    drawText(L"默认音质",
+             D2D1::RectF(panel.left + dip(24.0), dlY + dip(46.0),
+                         panel.left + dip(140.0), dlY + dip(80.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    drawText(L"音源脚本在沙箱中运行，仅可发网络请求；请遵守当地版权法规。",
+             D2D1::RectF(panel.left + dip(24.0), panel.bottom - dip(36.0),
+                         panel.right - dip(24.0), panel.bottom - dip(8.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+}
+
+void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
+{
+    const int enabled = m_controller.sourceEngine()->enabledCount();
+    const std::wstring status =
+        enabled > 0
+            ? L"已启用 " + std::to_wstring(enabled) +
+                  L" 个音源，取链引擎就绪。"
+            : L"尚未导入音源，在线搜索需要先导入第三方音源文件。";
+    drawText(status,
+             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(70.0),
+                         panel.right - dip(24.0), panel.top + dip(110.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    drawText(L"搜索界面（酷我 / 网易云 / QQ）将在下一阶段加入；"
+             L"试听不加入播放列表，下载目录与音质在设置「音源」页修改。",
+             D2D1::RectF(panel.left + dip(24.0), panel.top + dip(116.0),
+                         panel.right - dip(24.0), panel.top + dip(180.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action == kPanelOpenSources)
+            drawPanelButton(hit.rect, L"去导入音源", false,
+                            m_panelHoverAction == hit.action);
+    }
+}
+
+void JTApp::importSourcesDialog()
+{
+    std::vector<wchar_t> buffer(65536, L'\0');
+    static const wchar_t filter[] =
+        L"音源文件 (*.js)\0*.js\0所有文件\0*.*\0";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(buffer.size());
+    ofn.lpstrTitle = L"导入音源文件";
+    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST |
+                OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn))
+        return;
+    std::vector<std::wstring> paths;
+    const wchar_t *p = buffer.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        paths.push_back(first);
+    } else {
+        while (*p != L'\0') {
+            std::wstring name(p);
+            paths.push_back(first + L"\\" + name);
+            p += name.size() + 1;
+        }
+    }
+    int imported = 0;
+    std::wstring lastError;
+    for (const std::wstring &path : paths) {
+        std::wstring error;
+        if (m_controller.sourceEngine()->importSource(path, &error))
+            ++imported;
+        else
+            lastError = error;
+    }
+    if (imported > 0)
+        showNotice(L"已导入 " + std::to_wstring(imported) + L" 个音源");
+    else if (!lastError.empty())
+        showNotice(lastError);
+    invalidate();
+}
+
+void JTApp::chooseDownloadDir()
+{
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = m_hwnd;
+    bi.lpszTitle = L"选择下载目录";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl)
+        return;
+    wchar_t path[MAX_PATH] = {};
+    const bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (ok)
+        m_controller.setDownloadDir(path);
+    invalidate();
 }
 
 bool JTApp::panelMouseDown(float x, float y)
@@ -3565,6 +3879,42 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelCloseToTrayToggle:
         m_controller.setCloseToTray(!m_controller.closeToTray());
+        break;
+    case kPanelSettingsTab:
+        m_settingsTab = hit.arg;
+        break;
+    case kPanelSourceImport:
+        importSourcesDialog();
+        break;
+    case kPanelSourceToggle: {
+        const auto sources = m_controller.sourceEngine()->sources();
+        if (hit.arg >= 0 && hit.arg < int(sources.size()))
+            m_controller.sourceEngine()->setEnabled(
+                hit.arg, !sources[size_t(hit.arg)].enabled);
+        break;
+    }
+    case kPanelSourceUp:
+        m_controller.sourceEngine()->moveSource(hit.arg, -1);
+        break;
+    case kPanelSourceDown:
+        m_controller.sourceEngine()->moveSource(hit.arg, 1);
+        break;
+    case kPanelSourceRemove:
+        m_controller.sourceEngine()->removeSource(hit.arg);
+        break;
+    case kPanelDownloadDir:
+        chooseDownloadDir();
+        break;
+    case kPanelDownloadQuality: {
+        const wchar_t *const values[] = {L"128k", L"320k", L"flac",
+                                         L"flac24bit"};
+        if (hit.arg >= 0 && hit.arg < 4)
+            m_controller.setDownloadQuality(values[hit.arg]);
+        break;
+    }
+    case kPanelOpenSources:
+        m_settingsTab = 1;
+        openPanel(Panel::Settings);
         break;
     default:
         break;

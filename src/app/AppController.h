@@ -24,6 +24,7 @@
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
+#include "online/SourceEngine.h"
 #include "playlist/PlaylistModel.h"
 
 class AppController
@@ -58,6 +59,12 @@ public:
     std::wstring skinName() const { return m_skinName; }
     // W5：关闭按钮最小化到托盘（默认关，state.json closeToTray）
     bool closeToTray() const { return m_closeToTray; }
+    // S0 在线音源引擎（第三方音源脚本管理与取链，不内置音源）
+    online::SourceEngine *sourceEngine() { return &m_sourceEngine; }
+    const online::SourceEngine *sourceEngine() const { return &m_sourceEngine; }
+    // 下载设置（S3 下载用，设置「音源」页可改）：目录与默认音质
+    std::wstring downloadDir() const { return m_downloadDir; }
+    std::wstring downloadQuality() const { return m_downloadQuality; }
     std::wstring currentTitle() const;
     std::wstring currentArtist() const;
     std::wstring currentAlbum() const;
@@ -77,6 +84,8 @@ public:
     void setOnlineLyricsEnabled(bool enabled);
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void setCloseToTray(bool enabled);
+    void setDownloadDir(const std::wstring &dir);
+    void setDownloadQuality(const std::wstring &quality); // 128k/320k/flac/flac24bit
     void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
     void playNext();
@@ -114,6 +123,7 @@ private:
     PlaylistModel m_playlist;
     LyricsModel m_lyrics;
     OnlineLyrics m_onlineLyrics; // 声明在 lyrics 之后：析构先 join 其线程
+    online::SourceEngine m_sourceEngine;
     Events m_events;
     RepeatMode m_repeat = RepeatMode::ListLoop;
     std::wstring m_statePath;
@@ -124,4 +134,6 @@ private:
     bool m_onlineLyricsEnabled = true;
     std::wstring m_skinName = L"default";
     bool m_closeToTray = false;
+    std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
+    std::wstring m_downloadQuality = L"flac";
 };

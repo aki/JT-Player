@@ -18,6 +18,7 @@
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
+#include "online/SourceEngine.h"
 #include "platform/Json.h"
 #include "platform/Text.h"
 #include "playlist/PlaylistModel.h"
@@ -373,6 +374,81 @@ void testAppController()
     CHECK(!restored.onlineLyricsEnabled());
 }
 
+void testSourceEngine()
+{
+    const std::wstring dir = tempDir();
+    // 自写测试音源（非第三方脚本）：校验 lx 兼容层与取链回退顺序
+    const std::wstring badPath = dir + L"/bad.js";
+    writeText(badPath,
+              "/*\n * @name 测试坏源\n * @version 0.1\n */\n"
+              "lx.on('request', async () => { throw new Error('nope'); });\n"
+              "lx.send('inited', { sources: { kw: { type: 'music' } } });\n");
+    const std::wstring goodPath = dir + L"/good.js";
+    writeText(goodPath,
+              "/*\n * @name 测试音源\n * @version 1.2\n * @author jt\n */\n"
+              "const { utils } = lx;\n"
+              "lx.on('request', ({ action, source, info }) => {\n"
+              "  if (action !== 'musicUrl') return Promise.reject(new Error('bad action'));\n"
+              "  const digest = utils.crypto.md5('abc');\n"
+              "  const b64 = utils.buffer.bufToString(\n"
+              "    utils.buffer.from('hello', 'utf-8'), 'base64');\n"
+              "  return new Promise((resolve, reject) => {\n"
+              "    utils.zlib.inflate(\n"
+              "      utils.buffer.from('eJzLSM3JyVfIKlEoyEmsTC1SyEDlAwC4rwuf', 'base64'),\n"
+              "      (err, buf) => {\n"
+              "        if (err) return reject(err);\n"
+              "        const text = utils.buffer.bufToString(buf, 'utf-8');\n"
+              "        resolve('https://example.com/' + source + '/' + info.type +\n"
+              "          '/' + info.musicInfo.songmid + '?md5=' + digest +\n"
+              "          '&b64=' + b64 + '&z=' + encodeURIComponent(text));\n"
+              "      });\n"
+              "  });\n"
+              "});\n"
+              "lx.send('inited', { sources: { kw: { type: 'music' },\n"
+              "                                wy: { type: 'music' } } });\n");
+
+    online::SourceEngine engine;
+    // 无音源时给出导入提示
+    auto none = engine.resolveMusicUrlSync("kw", "320k", "{}");
+    CHECK(!none.ok);
+    CHECK(none.error.find(L"导入") != std::wstring::npos);
+
+    std::wstring error;
+    CHECK(engine.importSource(badPath, &error));
+    CHECK(engine.importSource(goodPath, &error));
+    CHECK(engine.sources().size() == 2);
+    CHECK(engine.sources()[1].name == L"测试音源");
+    CHECK(engine.sources()[1].version == L"1.2");
+    CHECK(engine.sources()[1].platforms.size() == 2);
+
+    // 坏源在前：失败后自动换下一个
+    auto result = engine.resolveMusicUrlSync(
+        "kw", "flac", "{\"songmid\":\"abc123\"}");
+    CHECK(result.ok);
+    CHECK(result.url.find(L"https://example.com/kw/flac/abc123") == 0);
+    CHECK(result.url.find(L"md5=900150983cd24fb0d6963f7d28e17f72") !=
+          std::wstring::npos);
+    CHECK(result.url.find(L"b64=aGVsbG8=") != std::wstring::npos);
+    CHECK(result.url.find(L"hello%20jt%20player") != std::wstring::npos);
+    CHECK(result.sourceName == L"测试音源");
+
+    // 禁用好源后只剩坏源 -> 失败；上移/删除管理接口
+    engine.setEnabled(1, false);
+    CHECK(!engine.resolveMusicUrlSync("kw", "320k", "{}").ok);
+    engine.setEnabled(1, true);
+    engine.moveSource(1, -1);
+    CHECK(engine.sources()[0].name == L"测试音源");
+    engine.removeSource(1);
+    CHECK(engine.sources().size() == 1);
+
+    // 无效脚本导入被拒
+    const std::wstring junkPath = dir + L"/junk.js";
+    writeText(junkPath, "this is not a source script");
+    CHECK(!engine.importSource(junkPath, &error));
+    CHECK(!error.empty());
+}
+
+
 int playFile(const std::wstring &path)
 {
     AppController app;
@@ -416,6 +492,7 @@ int wmain(int argc, wchar_t *argv[])
     testEqAndVisual();
     testJsonAndTheme();
     testAppController();
+    testSourceEngine();
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -117,6 +117,9 @@ AppController::AppController()
         m_pendingFailed = true;
     };
     m_onlineLyrics.setEvents(std::move(onlineEvents));
+
+    // 音源列表变化（导入/启停/排序/删除）落盘
+    m_sourceEngine.setChangedCallback([this] { saveState(); });
 }
 
 AppController::~AppController()
@@ -320,6 +323,25 @@ void AppController::setCloseToTray(bool enabled)
     saveState();
 }
 
+void AppController::setDownloadDir(const std::wstring &dir)
+{
+    if (dir.empty() || m_downloadDir == dir)
+        return;
+    m_downloadDir = dir;
+    saveState();
+}
+
+void AppController::setDownloadQuality(const std::wstring &quality)
+{
+    if (quality != L"128k" && quality != L"320k" && quality != L"flac" &&
+        quality != L"flac24bit")
+        return;
+    if (m_downloadQuality == quality)
+        return;
+    m_downloadQuality = quality;
+    saveState();
+}
+
 int AppController::nextIndex(bool manual) const
 {
     const int n = m_playlist.totalCount();
@@ -439,6 +461,17 @@ void AppController::saveState() const
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
     root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
+    // S0 在线音源（路径+启用状态，顺序即取链顺序）与下载设置
+    json::Value sources = json::Value::array();
+    for (const auto &source : m_sourceEngine.sources()) {
+        json::Value item = json::Value::object();
+        item.set(L"path", json::Value(source.path));
+        item.set(L"enabled", json::Value(source.enabled));
+        sources.push(item);
+    }
+    root.set(L"sources", sources);
+    root.set(L"downloadDir", json::Value(m_downloadDir));
+    root.set(L"downloadQuality", json::Value(m_downloadQuality));
 
     // writeFileBytes 自动建父目录
     text::writeFileBytes(m_statePath, json::stringify(root));
@@ -501,6 +534,40 @@ void AppController::restoreState()
             m_skinName = skin;
     }
     m_closeToTray = boolField(root, L"closeToTray", false);
+    {
+        std::vector<online::SourceInfo> restored;
+        if (const json::Value *arr = root.find(L"sources")) {
+            for (const json::Value &item : arr->asArray()) {
+                const std::wstring path = stringField(item, L"path");
+                if (path.empty())
+                    continue;
+                online::SourceInfo info;
+                info.path = path;
+                info.name = text::baseName(path);
+                info.enabled = boolField(item, L"enabled", true);
+                // 读脚本头补名称等信息（不试运行，取链时再校验）
+                std::vector<uint8_t> bytes;
+                if (text::readFileBytes(path, bytes)) {
+                    const std::string script(bytes.begin(), bytes.end());
+                    online::SourceInfo parsed =
+                        online::parseScriptHeader(path, script);
+                    parsed.enabled = info.enabled;
+                    info = parsed;
+                } else {
+                    info.error = L"文件不存在";
+                }
+                restored.push_back(info);
+            }
+        }
+        m_sourceEngine.restoreSources(std::move(restored));
+    }
+    m_downloadDir = stringField(root, L"downloadDir");
+    {
+        const std::wstring quality = stringField(root, L"downloadQuality");
+        if (quality == L"128k" || quality == L"320k" || quality == L"flac" ||
+            quality == L"flac24bit")
+            m_downloadQuality = quality;
+    }
     if (m_events.onSettingsChanged)
         m_events.onSettingsChanged();
 

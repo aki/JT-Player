@@ -28,6 +28,10 @@
   Per-Monitor V2 DPI、多显示器适配。
 - **换肤**：颜色/字体/间距全部走主题 token，皮肤是一个 JSON 文件，
   设置面板里即时切换并记住选择（随包附 `default` 与 `deepblue` 深蓝两套）。
+- **在线音源（开发中）**：设置「音源」页可导入多个第三方音源脚本
+  （洛雪音源 .js 格式），启用/禁用/排序/删除，脚本在 QuickJS 沙箱中
+  运行（仅可发网络请求）；底栏齿轮右侧为在线搜索入口，搜索界面
+  （酷我/网易云/QQ）后续阶段加入。软件不内置任何音源。
 
 ## 支持格式
 
@@ -92,7 +96,7 @@ cmake --build build --config Release
 build\Release\jt_tests.exe
 ```
 
-BASS / bassflac / BASS_FX / FFmpeg 在配置时自动下载并校验 SHA256，
+BASS / bassflac / BASS_FX / FFmpeg / QuickJS-ng 在配置时自动下载并校验 SHA256，
 DLL 不入仓。`jt_tests.exe` 是逻辑层测试程序，不进发布包。
 
 ## 许可证
@@ -102,3 +106,4 @@ DLL 不入仓。`jt_tests.exe` 是逻辑层测试程序，不进发布包。
   Un4seen 购买授权**。本包按非商业免费分发附带其 DLL。
 - **FFmpeg**：LGPL shared 构建，动态链接；随包附 `LICENSE-FFmpeg.txt`，
   DLL 可自行替换为兼容版本。FFmpeg 源码见 https://ffmpeg.org 。
+- **QuickJS-ng**：MIT，静态编译进 exe（音源脚本沙箱）。

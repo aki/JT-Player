@@ -48,6 +48,7 @@ private:
         DeleteSelected,
         ClearPlaylist,
         Gear,
+        OnlineSearch,
         Vocal,
         Eq,
         Previous,
@@ -167,7 +168,7 @@ private:
                   float alpha = 1.0f);
 
     // ---- W4 浮层面板（EQ / 设置） ----
-    enum class Panel { None, Eq, Settings };
+    enum class Panel { None, Eq, Settings, OnlineSearch };
     // 面板内可点区域：绘制与命中共用同一份几何（buildPanelHits 生成）
     struct PanelHit {
         D2D1_RECT_F rect{};
@@ -190,6 +191,15 @@ private:
         kPanelSkinChoice,
         kPanelOpenEq,
         kPanelCloseToTrayToggle,
+        kPanelSettingsTab,    // arg: 0 通用 / 1 音源
+        kPanelSourceImport,
+        kPanelSourceToggle,   // arg: 音源序号
+        kPanelSourceUp,
+        kPanelSourceDown,
+        kPanelSourceRemove,
+        kPanelDownloadDir,
+        kPanelDownloadQuality, // arg: 0..3
+        kPanelOpenSources,     // 在线搜索占位面板 -> 设置音源页
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -199,6 +209,10 @@ private:
     void drawPanel();
     void drawEqPanel(const D2D1_RECT_F &panel);
     void drawSettingsPanel(const D2D1_RECT_F &panel);
+    void drawSourcesTab(const D2D1_RECT_F &panel);
+    void drawOnlineSearchPanel(const D2D1_RECT_F &panel);
+    void importSourcesDialog();
+    void chooseDownloadDir();
     void drawPanelButton(const D2D1_RECT_F &rect, const std::wstring &label,
                          bool active, bool hover);
     void drawHSlider(const D2D1_RECT_F &track, double ratio);
@@ -344,6 +358,7 @@ private:
     int m_panelDragAction = 0; // 正在拖的滑杆动作，0=无
     int m_panelDragArg = -1;
     std::vector<std::wstring> m_skinStems; // skins/*.json 文件名主干
+    int m_settingsTab = 0; // 设置面板页签：0 通用 / 1 音源
 
     // W5 状态
     HANDLE m_singleMutex = nullptr;

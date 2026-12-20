@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(JTPlayerWin32 VERSION 1.0.0 LANGUAGES CXX)
+project(JTPlayerWin32 VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -199,6 +199,25 @@ endif()
 add_library(ffmpeg_headers INTERFACE)
 target_include_directories(ffmpeg_headers INTERFACE "${FFMPEG_ROOT}/include")
 
+# ---------------------------------------------------------------------------
+# QuickJS-ng（S0 在线音源引擎）：第三方音源脚本沙箱，静态编译进 exe。
+# 固定版本 + SHA256 校验；不用其 libc 模块（脚本无文件/进程访问），
+# 只链接核心 qjs 静态库。授权：MIT。
+# ---------------------------------------------------------------------------
+include(FetchContent)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(quickjs_ng
+    URL "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.12.1.tar.gz"
+    URL_HASH "SHA256=c2c54b76ca2f52ffea49658a61c5111449cfe0f94e62510bd3bd7a12e2e18884")
+FetchContent_MakeAvailable(quickjs_ng)
+# 其 CLI 工具不参与本项目构建
+foreach(_qjs_tool qjsc qjs_exe)
+    if(TARGET ${_qjs_tool})
+        set_target_properties(${_qjs_tool} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    endif()
+endforeach()
+
 
 # ---------------------------------------------------------------------------
 # 逻辑层静态库（W0：无 Qt，引擎/列表/歌词/控制器 + platform）
@@ -219,6 +238,8 @@ add_library(player_engine STATIC
     src/lyrics/LyricsModel.h
     src/lyrics/OnlineLyrics.cpp
     src/lyrics/OnlineLyrics.h
+    src/online/SourceEngine.cpp
+    src/online/SourceEngine.h
     src/app/AppController.cpp
     src/app/AppController.h
     src/platform/Text.cpp
@@ -230,7 +251,8 @@ add_library(player_engine STATIC
     src/ui/Theme.h)
 target_include_directories(player_engine PUBLIC src)
 target_link_libraries(player_engine PUBLIC bass bass_fx
-    winhttp shell32 ole32)
+    winhttp shell32 ole32 bcrypt)
+target_link_libraries(player_engine PRIVATE qjs)
 target_link_libraries(player_engine PRIVATE ffmpeg_headers)
 
 # ---------------------------------------------------------------------------
