@@ -204,8 +204,9 @@ private:
         kPanelSourceImportUrlGo, // 执行 URL 导入
         kPanelOnlinePlatform,  // arg: 0 酷我 / 1 网易云 / 2 QQ
         kPanelOnlineSearchGo,  // 执行搜索
-        kPanelOnlineRow,       // arg: 结果序号（点击试听）
-        kPanelOnlineDownload,  // arg: 结果序号
+        kPanelOnlineRow,       // arg: 结果序号（单击只选中，双击试听）
+        kPanelOnlinePreview,   // arg: 结果序号（行内试听按钮）
+        kPanelOnlineDownload,  // arg: 结果序号（行内下载按钮）
         kPanelOnlinePrevPage,
         kPanelOnlineNextPage,
         kPanelOnlineStopPreview,
@@ -394,7 +395,8 @@ private:
     std::wstring m_onlineStatus;
     double m_onlineScrollY = 0.0;
     int m_onlineGeneration = 0; // 搜索/试听代次，旧结果丢弃
-    int m_previewIndex = -1;    // 正在试听的结果序号（-1 无）
+    int m_onlineSelectedIndex = -1; // 搜索结果选中行（-1 无）
+    int m_previewIndex = -1;        // 正在试听的结果序号（-1 无）
     struct DownloadTask {
         online::OnlineTrack track;
         int resultIndex = -1;

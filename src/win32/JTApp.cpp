@@ -3258,7 +3258,7 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
         add(D2D1::RectF(panel.right - padX - dip(120.0), panel.top + dip(96.0),
                         panel.right - padX, panel.top + dip(138.0)),
             kPanelOnlineSearchGo);
-        // 结果行：下载按钮先加（命中共用先匹配），再整行试听
+        // 结果行：试听/下载按钮先加（命中共用先匹配），再整行选中
         const D2D1_RECT_F listRect = onlineListRect(panel);
         const float rowH = dip(44.0);
         const int count = static_cast<int>(m_onlineResults.size());
@@ -3267,7 +3267,10 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                             static_cast<float>(m_onlineScrollY);
             if (y + rowH < listRect.top || y > listRect.bottom)
                 continue;
-            add(D2D1::RectF(listRect.right - dip(96.0), y + dip(6.0),
+            add(D2D1::RectF(listRect.right - dip(168.0), y + dip(6.0),
+                            listRect.right - dip(92.0), y + rowH - dip(6.0)),
+                kPanelOnlinePreview, i);
+            add(D2D1::RectF(listRect.right - dip(84.0), y + dip(6.0),
                             listRect.right - dip(8.0), y + rowH - dip(6.0)),
                 kPanelOnlineDownload, i);
         }
@@ -3960,7 +3963,7 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
     if (status.empty()) {
         status = enabled > 0
             ? L"已启用 " + std::to_wstring(enabled) +
-                  L" 个音源，点击歌曲试听（不入列表），下载按设置音质保存。"
+                  L" 个音源，单击选中歌曲，点「试听」播放（不入列表），点「下载」按设置音质保存。"
             : L"尚未导入音源：先到「音源管理」导入第三方音源文件。";
     }
     if (m_downloading) {
@@ -4000,9 +4003,15 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                                             y + rowH);
         const bool isPreview = m_controller.previewActive() &&
                                i == m_previewIndex;
+        const bool isSelected = i == m_onlineSelectedIndex;
         if (isPreview)
             fillRect(row, m_theme.colors.accent, 0.22f);
-        else if (hovered(kPanelOnlineRow, i))
+        else if (isSelected) {
+            fillRect(row, m_theme.colors.signal, 0.16f);
+            fillRect(D2D1::RectF(row.left, row.top, row.left + dip(3.0),
+                                 row.bottom),
+                     m_theme.colors.signal);
+        } else if (hovered(kPanelOnlineRow, i))
             fillRect(row, m_theme.colors.panelAlt, 0.8f);
         drawText(std::to_wstring(i + 1),
                  D2D1::RectF(row.left + dip(8.0), row.top,
@@ -4010,18 +4019,19 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                  m_formats.monoCenter.Get(), m_theme.colors.muted);
         drawText(track.name,
                  D2D1::RectF(row.left + dip(48.0), row.top + dip(2.0),
-                             row.right - dip(430.0), row.top + dip(24.0)),
+                             row.right - dip(490.0), row.top + dip(24.0)),
                  m_formats.baseLeft.Get(),
-                 isPreview ? m_theme.colors.signal : m_theme.colors.ink);
+                 isPreview || isSelected ? m_theme.colors.signal
+                                        : m_theme.colors.ink);
         std::wstring sub = track.singer;
         if (!track.albumName.empty())
             sub += L" · " + track.albumName;
         drawText(sub,
                  D2D1::RectF(row.left + dip(48.0), row.top + dip(23.0),
-                             row.right - dip(430.0), row.bottom),
+                             row.right - dip(490.0), row.bottom),
                  m_formats.smallLeft.Get(), m_theme.colors.muted);
         // 音质徽章（高到低，最多 4 个）
-        float badgeRight = row.right - dip(220.0);
+        float badgeRight = row.right - dip(256.0);
         for (int q = static_cast<int>(track.qualities.size()) - 1; q >= 0;
              --q) {
             const std::string &type = track.qualities[size_t(q)].first;
@@ -4046,12 +4056,17 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
             badgeRight -= w + dip(6.0);
         }
         drawText(formatTime(track.intervalSec),
-                 D2D1::RectF(row.right - dip(212.0), row.top,
-                             row.right - dip(104.0), row.bottom),
+                 D2D1::RectF(row.right - dip(248.0), row.top,
+                             row.right - dip(176.0), row.bottom),
                  m_formats.monoCenter.Get(), m_theme.colors.muted);
+        drawPanelButton(
+            D2D1::RectF(row.right - dip(168.0), y + dip(6.0),
+                        row.right - dip(92.0), y + rowH - dip(6.0)),
+            isPreview ? L"试听中" : L"试听", isPreview,
+            hovered(kPanelOnlinePreview, i));
         const bool isDownloading = m_downloading && i == m_downloadIndex;
         drawPanelButton(
-            D2D1::RectF(row.right - dip(96.0), y + dip(6.0),
+            D2D1::RectF(row.right - dip(84.0), y + dip(6.0),
                         row.right - dip(8.0), y + rowH - dip(6.0)),
             isDownloading
                 ? (m_downloadPercent >= 0
@@ -4381,6 +4396,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             m_onlineTotal = event->search.total;
             m_onlinePage = event->search.page;
             m_onlineScrollY = 0.0;
+            m_onlineSelectedIndex = -1;
             m_previewIndex = -1;
             m_onlineStatus =
                 m_onlineResults.empty()
@@ -4389,7 +4405,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                           kOnlinePlatformIds[m_onlinePlatform]) +
                           L"找到 " +
                           std::to_wstring(m_onlineResults.size()) +
-                          L" 首，点击试听，右侧按钮下载。";
+                          L" 首，单击选中，点「试听」播放、「下载」保存。";
         }
         break;
     }
@@ -4646,9 +4662,14 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         doOnlineSearch(1);
         break;
     case kPanelOnlineRow:
+        m_onlineSelectedIndex = hit.arg; // 单击只选中，不直接试听
+        break;
+    case kPanelOnlinePreview:
+        m_onlineSelectedIndex = hit.arg;
         previewOnlineTrack(hit.arg);
         break;
     case kPanelOnlineDownload:
+        m_onlineSelectedIndex = hit.arg;
         downloadOnlineTrack(hit.arg);
         break;
     case kPanelOnlinePrevPage:
@@ -5621,10 +5642,22 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
-        if (m_panel != Panel::None || m_overlay != Overlay::None)
-            return 0;
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        if (m_panel == Panel::OnlineSearch &&
+            m_overlay == Overlay::None) {
+            m_layout = computeLayout();
+            m_panelHits = buildPanelHits();
+            const PanelHit *hit = panelHitAt(x, y);
+            if (hit && hit->action == kPanelOnlineRow) {
+                m_onlineSelectedIndex = hit->arg;
+                previewOnlineTrack(hit->arg); // 双击行试听
+                invalidate();
+            }
+            return 0;
+        }
+        if (m_panel != Panel::None || m_overlay != Overlay::None)
+            return 0;
         const int row = listRowAt(x, y);
         if (row >= 0) {
             selectRow(row, false, false);
