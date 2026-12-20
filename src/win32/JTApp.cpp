@@ -2311,10 +2311,10 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
         const float itemH = dip(38.0);
         float y = box.top + pad;
         add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
-            kOverlayLocate);
+            kOverlayProperties);
         y += itemH;
         add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
-            kOverlayProperties);
+            kOverlayLocate);
         y += itemH + dip(9.0); // 分隔线
         add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
             kOverlayDelete);
