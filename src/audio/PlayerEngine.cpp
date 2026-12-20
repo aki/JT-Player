@@ -271,6 +271,8 @@ bool PlayerEngine::openPath(const std::wstring &path, bool autoplay)
         BASS_ChannelSetSync(stream, BASS_SYNC_END, 0,
                             &PlayerEngine::endSyncProc, this);
     }
+    if (!m_usingFfmpeg)
+        ffmpeg::releaseIfIdle(); // BASS 原生播放：标签读完即卸载 FFmpeg
     applyEq(); // 切歌自动重挂 EQ（BASS 原生链）
     setError(std::wstring());
     fire(m_events.onFileChanged);
@@ -445,6 +447,7 @@ void PlayerEngine::releaseStream()
     ++m_ffGeneration;
     if (m_decoder)
         m_decoder->stop(); // 先停解码线程再释放流，避免回调写已释放的 stream
+    m_decoder.reset(); // 释放 FFmpeg 引用守卫与标签封面，切歌不残留
     const unsigned long old = m_stream.exchange(0);
     if (old)
         BASS_StreamFree(old);

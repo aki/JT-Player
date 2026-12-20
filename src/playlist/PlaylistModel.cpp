@@ -48,6 +48,11 @@ void PlaylistModel::queueTagScan(const std::vector<std::wstring> &paths)
     if (m_tagThread.joinable())
         m_tagThread.join(); // 上一批靠 generation 检查快速退出
     m_tagThread = std::thread([this, paths, gen] {
+        // 批次结束（正常/被新批次取代/停止）后卸载 FFmpeg 还工作集；
+        // 新批次若已在读标签，active>0 时 releaseIfIdle 自动跳过。
+        struct ReleaseOnExit {
+            ~ReleaseOnExit() { ffmpeg::releaseIfIdle(); }
+        } releaseOnExit;
         for (const std::wstring &path : paths) {
             if (m_tagStop.load() || gen != m_tagGeneration.load())
                 return;

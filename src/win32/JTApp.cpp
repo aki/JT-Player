@@ -855,6 +855,17 @@ void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
     invalidate();
 }
 
+namespace {
+// 最小化/藏到托盘时把工作集还给系统（任务管理器数字立刻降；
+// 恢复时按需页入）。SetProcessWorkingSetSize(-1,-1) 为官方回收法。
+void trimWorkingSet()
+{
+    ::SetProcessWorkingSetSize(::GetCurrentProcess(),
+                               static_cast<SIZE_T>(-1),
+                               static_cast<SIZE_T>(-1));
+}
+} // namespace
+
 void JTApp::ensureCoverBitmap()
 {
     if (!m_renderTarget || !m_wicFactory)
@@ -911,7 +922,7 @@ void JTApp::ensureCoverBitmap()
     UINT height = 0;
     if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0)
         return;
-    const UINT maxSide = 640;
+    const UINT maxSide = 384; // 背景压暗+右栏小图，384 足够，省 bitmap
     if (width > maxSide || height > maxSide) {
         const double ratio = static_cast<double>(maxSide) /
                              static_cast<double>(std::max(width, height));
@@ -2435,6 +2446,7 @@ void JTApp::openProperties(int row)
     TrackTags tags;
     const bool haveTags =
         ffmpeg::available() && ffmpeg::readTags(track.path, tags, false);
+    ffmpeg::releaseIfIdle(); // 属性读完即卸载（播放中 FFmpeg 格式不受影响）
 
     auto pick = [](const std::wstring &a, const std::wstring &b) {
         return !a.empty() ? a : (!b.empty() ? b : std::wstring(L"—"));
@@ -3774,6 +3786,7 @@ void JTApp::hideToTray()
 {
     setupTray(); // 托盘图标不在时先补上，避免窗口隐藏后无入口
     ::ShowWindow(m_hwnd, SW_HIDE);
+    trimWorkingSet();
 }
 
 void JTApp::ensureOnScreen()
@@ -4202,6 +4215,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_SIZE:
         onResize(LOWORD(lp), HIWORD(lp));
+        if (wp == SIZE_MINIMIZED)
+            trimWorkingSet();
         return 0;
     case WM_DPICHANGED:
         onDpiChanged(HIWORD(wp), reinterpret_cast<const RECT *>(lp));

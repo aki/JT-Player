@@ -182,6 +182,7 @@ void WaveformScanner::scan(const std::wstring &path)
 
     std::thread([shared, path, key, gen] {
         std::vector<double> result = scanFile(path);
+        ffmpeg::releaseIfIdle(); // FFmpeg 回退扫描用完即卸载
         Events doneEvents;
         {
             std::lock_guard<std::mutex> lock(shared->mutex);

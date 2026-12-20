@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cwctype>
 #include <map>
+#include <mutex>
 #include <utility>
 
 #include "audio/FormatRoute.h"
@@ -80,10 +81,17 @@ std::wstring toUpperW(std::wstring s)
 
 } // namespace
 
-namespace ffload { bool ensureLoaded(); }
+namespace ffload {
+struct UseGuard;
+UseGuard *acquire();          // 加载（若未加载）并 +1 引用，失败 nullptr
+void release(UseGuard *guard); // -1 引用
+void releaseIfIdle();          // active==0 时卸载四 DLL
+} // namespace ffload
 
 bool ffmpeg::available()
 {
+    // 只查文件存在，不加载：启动恢复播放列表时 queueTagScan 会先查这里，
+    // 旧实现顺带把 93MB 的 avcodec 加载进进程且永不卸载。
     static const bool ok = [] {
         const std::wstring dir = exeDir();
         if (dir.empty())
@@ -92,9 +100,14 @@ bool ffmpeg::available()
             if (!fileExists(dir + L'\\' + name))
                 return false;
         }
-        return ffload::ensureLoaded();
+        return true;
     }();
     return ok;
+}
+
+void ffmpeg::releaseIfIdle()
+{
+    ffload::releaseIfIdle();
 }
 
 
@@ -129,16 +142,28 @@ struct Api {
 
 Api api;
 
-bool load()
+// 引用计数状态：active>0（有人正在读标签/解码/持有解码器）时
+// releaseIfIdle 不卸载；归零后由调用方在批次结束时触发卸载，
+// 把 avcodec 等四 DLL 的工作集还给系统。下次 acquire 自动重载。
+std::mutex stateMutex;
+HMODULE modules[4] = {};
+bool loaded = false;
+int active = 0;
+
+bool loadLocked()
 {
     const std::wstring dir = exeDir();
     if (dir.empty())
         return false;
-    HMODULE modules[4] = {};
     for (int i = 0; i < 4; ++i) {
         modules[i] = ::LoadLibraryW((dir + L'\\' + kFfmpegDlls[i]).c_str());
-        if (!modules[i])
+        if (!modules[i]) {
+            for (int j = 0; j < i; ++j) {
+                ::FreeLibrary(modules[j]);
+                modules[j] = nullptr;
+            }
             return false;
+        }
     }
     bool ok = true;
 #define FF_API_RESOLVE(name)                                               \
@@ -154,14 +179,68 @@ bool load()
     } while (0);
     FF_API_LIST(FF_API_RESOLVE)
 #undef FF_API_RESOLVE
-    return ok;
+    if (!ok) {
+        for (HMODULE &module : modules) {
+            if (module)
+                ::FreeLibrary(module);
+            module = nullptr;
+        }
+        api = Api{};
+        return false;
+    }
+    loaded = true;
+    api.av_log_set_level(AV_LOG_QUIET); // 每次重载后都要重设
+    return true;
 }
 
-bool ensureLoaded()
+struct UseGuard {
+    bool held = true;
+};
+
+UseGuard *acquire()
 {
-    static const bool ok = load(); // 线程安全的一次性加载
-    return ok;
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (!loaded && !loadLocked())
+        return nullptr;
+    ++active;
+    return new UseGuard{};
 }
+
+void release(UseGuard *guard)
+{
+    if (!guard)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if (active > 0)
+            --active;
+    }
+    delete guard;
+}
+
+void releaseIfIdle()
+{
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (!loaded || active > 0)
+        return;
+    // 逆序卸载（依赖方先走）；函数指针表清零防误用
+    for (int i = 3; i >= 0; --i) {
+        if (modules[i])
+            ::FreeLibrary(modules[i]);
+        modules[i] = nullptr;
+    }
+    api = Api{};
+    loaded = false;
+    // 扫描/解码期间堆里留下的空闲块一并回收
+    ::HeapCompact(::GetProcessHeap(), 0);
+}
+
+// 函数作用域守卫（readTags/scanPeaks 用）
+struct ScopedUse {
+    UseGuard *guard = acquire();
+    ~ScopedUse() { release(guard); }
+    explicit operator bool() const { return guard != nullptr; }
+};
 
 } // namespace ffload
 
@@ -202,15 +281,6 @@ bool ensureLoaded()
 
 namespace {
 
-void ensureQuietLog()
-{
-    static const bool once = [] {
-        av_log_set_level(AV_LOG_QUIET);
-        return true;
-    }();
-    (void)once;
-}
-
 struct FormatCtx {
     AVFormatContext *fmt = nullptr;
     ~FormatCtx()
@@ -222,7 +292,6 @@ struct FormatCtx {
 
 bool openInput(const std::wstring &path, FormatCtx &ctx, int &audioIdx)
 {
-    ensureQuietLog();
     const std::string utf8 = text::wideToUtf8(path);
     if (avformat_open_input(&ctx.fmt, utf8.c_str(), nullptr, nullptr) < 0)
         return false;
@@ -290,7 +359,7 @@ void fillTags(AVFormatContext *fmt, int audioIdx, const std::wstring &path,
             AVStream *s = fmt->streams[i];
             if ((s->disposition & AV_DISPOSITION_ATTACHED_PIC)
                 && s->attached_pic.size > 0
-                && s->attached_pic.size <= 16 * 1024 * 1024) {
+                && s->attached_pic.size <= 4 * 1024 * 1024) {
                 out.coverData.assign(
                     s->attached_pic.data,
                     s->attached_pic.data + s->attached_pic.size);
@@ -482,7 +551,8 @@ bool decodeLoop(DecoderCore &d, double startPos,
 
 bool ffmpeg::readTags(const std::wstring &path, TrackTags &out, bool wantCover)
 {
-    if (!available())
+    ffload::ScopedUse use;
+    if (!use)
         return false;
     FormatCtx ctx;
     int audioIdx = -1;
@@ -496,7 +566,8 @@ bool ffmpeg::readTags(const std::wstring &path, TrackTags &out, bool wantCover)
 std::vector<double> ffmpeg::scanPeaks(const std::wstring &path, int buckets)
 {
     std::vector<double> result;
-    if (!available() || buckets <= 0)
+    ffload::ScopedUse use;
+    if (!use || buckets <= 0)
         return result;
     DecoderCore d;
     std::wstring error;
@@ -532,12 +603,16 @@ std::vector<double> ffmpeg::scanPeaks(const std::wstring &path, int buckets)
 FfmpegDecoder::~FfmpegDecoder()
 {
     stop();
+    ffload::release(static_cast<ffload::UseGuard *>(m_ffGuard));
+    m_ffGuard = nullptr;
 }
 
 bool FfmpegDecoder::open(const std::wstring &path, std::wstring &error)
 {
     stop();
-    if (!ffmpeg::available()) {
+    if (!m_ffGuard)
+        m_ffGuard = ffload::acquire(); // 持有到析构，播放期间不卸载
+    if (!m_ffGuard) {
         error = L"FFmpeg DLL 缺失，无法播放此格式：" + text::fileName(path);
         return false;
     }

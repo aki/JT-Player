@@ -20,7 +20,7 @@
 class WaveformScanner {
 public:
     static constexpr int kBuckets = 900;
-    static constexpr int kMaxCacheEntries = 8;
+    static constexpr int kMaxCacheEntries = 4;
 
     struct Events {
         std::function<void()> onPeaksChanged;

@@ -30,8 +30,15 @@ struct TrackTags {
 
 namespace ffmpeg {
 
-// FFmpeg 四个 DLL 是否都在 exe 目录（delay-load 前置检查）
+// FFmpeg 四个 DLL 是否都在 exe 目录。只查文件存在，不加载 DLL；
+// 真正读标签/解码时才 LoadLibrary（见 cpp 的 ffload 引用计数）。
 bool available();
+
+// 无人使用 FFmpeg 时卸载四 DLL 并回收堆（avcodec 文件 93MB，
+// 常驻工作集几十 MB，是内存占用的大头）。标签扫描结束、BASS
+// 原生格式开播后、波形扫描后调用；FFmpeg 格式播放中调用无副作用
+// （解码器持有引用，active>0 时不卸载）。下次使用自动重载。
+void releaseIfIdle();
 
 // 读标签（标题/歌手/专辑/内嵌封面/时长/采样率/码率等）。
 // wantCover=false 时不取封面字节与内嵌歌词（列表批量扫描省内存）。
@@ -73,6 +80,9 @@ public:
     bool running() const { return m_running.load(); }
 
 private:
+    // FFmpeg DLL 引用守卫（ffload::UseGuard 的不透明句柄）：open 成功后
+    // 持有到析构，保证解码线程运行期间 DLL 不被 releaseIfIdle 卸载。
+    void *m_ffGuard = nullptr;
     void threadMain(double startPos, PcmCallback onPcm, FinishedCallback onFinished);
 
     std::wstring m_path;
