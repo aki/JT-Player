@@ -737,32 +737,94 @@ void JTApp::layoutSearchEdit()
         return;
     m_layout = computeLayout();
     const D2D1_RECT_F r = m_layout.search;
-    ::MoveWindow(m_searchEdit, static_cast<int>(r.left), static_cast<int>(r.top),
-               static_cast<int>(rectWidth(r)), static_cast<int>(rectHeight(r)), TRUE);
+    const int x = static_cast<int>(r.left);
+    const int y = static_cast<int>(r.top);
+    const int w = static_cast<int>(rectWidth(r));
+    const int h = static_cast<int>(rectHeight(r));
+    RECT cur = {};
+    ::GetWindowRect(m_searchEdit, &cur);
+    ::MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT *>(&cur), 2);
+    if (cur.left != x || cur.top != y || cur.right - cur.left != w ||
+        cur.bottom - cur.top != h) {
+        // 不带 TRUE 重绘：父窗随后全窗 invalidate，子窗单独 Redraw
+        ::MoveWindow(m_searchEdit, x, y, w, h, FALSE);
+        ::RedrawWindow(m_searchEdit, nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_UPDATENOW);
+    }
 
-    if (m_searchFont)
-        DeleteObject(m_searchFont);
-    m_searchFont = CreateFontW(
-        -static_cast<int>(std::llround(m_theme.fonts.baseSize * m_dpiScale)),
-        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, m_theme.fonts.family.c_str());
-    if (m_searchFont)
-        ::SendMessageW(m_searchEdit, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(m_searchFont), TRUE);
-    if (m_searchBrush)
-        DeleteObject(m_searchBrush);
+    // 字体/画刷只在字号/字体族/颜色变化时重建。旧实现每次 WM_SIZE
+    // 都 DeleteObject+Create，拖动缩放时每秒上百次 GDI 对象 churn，
+    // 且旧字体还被编辑框引用，删除可能失败造成句柄堆积。
+    const int fontPx =
+        static_cast<int>(std::llround(m_theme.fonts.baseSize * m_dpiScale));
+    if (!m_searchFont || fontPx != m_searchFontPx ||
+        m_theme.fonts.family != m_searchFontFamily) {
+        HFONT font = CreateFontW(
+            -fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            m_theme.fonts.family.c_str());
+        if (font) {
+            ::SendMessageW(m_searchEdit, WM_SETFONT,
+                           reinterpret_cast<WPARAM>(font), TRUE);
+            if (m_searchFont)
+                DeleteObject(m_searchFont); // 已被新字体替换后再删旧的
+            m_searchFont = font;
+            m_searchFontPx = fontPx;
+            m_searchFontFamily = m_theme.fonts.family;
+        }
+    }
     const theme::Color c = m_theme.colors.panelAlt;
-    m_searchBrush = CreateSolidBrush(RGB(c.r, c.g, c.b));
+    const COLORREF brushColor = RGB(c.r, c.g, c.b);
+    if (!m_searchBrush || brushColor != m_searchBrushColor) {
+        HBRUSH brush = CreateSolidBrush(brushColor);
+        if (brush) {
+            if (m_searchBrush)
+                DeleteObject(m_searchBrush);
+            m_searchBrush = brush;
+            m_searchBrushColor = brushColor;
+        }
+    }
+}
+
+void JTApp::applyResize(UINT width, UINT height)
+{
+    m_lastResizeApplyMs = GetTickCount64();
+    m_hasPendingResize = false;
+    if (m_renderTarget && width > 0 && height > 0) {
+        const D2D1_SIZE_U cur = m_renderTarget->GetPixelSize();
+        if (cur.width != width || cur.height != height)
+            m_renderTarget->Resize(D2D1::SizeU(width, height));
+    }
+    layoutSearchEdit();
+    clampListScroll();
+    invalidate();
+}
+
+void JTApp::applyPendingResize()
+{
+    if (m_hasPendingResize)
+        applyResize(m_pendingResizeW, m_pendingResizeH);
 }
 
 void JTApp::onResize(UINT width, UINT height)
 {
-    if (m_renderTarget && width > 0 && height > 0)
-        m_renderTarget->Resize(D2D1::SizeU(width, height));
-    layoutSearchEdit();
-    clampListScroll();
-    invalidate();
+    // 拖动缩放期间 WM_SIZE 以鼠标移动频率连发：每次都 Resize
+    // render target（背缓冲整块重分配）+ 全窗重绘（歌词/列表
+    // 文本布局、仪表几何全量重建），驱动与堆缓存来不及回收，
+    // 内存从几十 M 瞬时涨到几百 M，松手后才回落。拖动中节流到
+    // 约 30fps 应用尺寸，其余只记最新尺寸，由 50ms tick 或
+    // WM_EXITSIZEMOVE 补上最终尺寸；非拖动（最大化/还原）立即应用。
+    if (m_inSizeMove) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - m_lastResizeApplyMs < 33) {
+            m_pendingResizeW = width;
+            m_pendingResizeH = height;
+            m_hasPendingResize = true;
+            return;
+        }
+    }
+    applyResize(width, height);
 }
 
 void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
@@ -920,6 +982,48 @@ void JTApp::drawLine(float x1, float y1, float x2, float y2,
     m_brush->SetColor(toD2D(color, alpha));
     m_renderTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2),
                              m_brush.Get(), width);
+}
+
+bool JTApp::ensureTriangleGeometries()
+{
+    if (m_playTriangle && m_navTriangle)
+        return true;
+    if (!m_d2dFactory)
+        return false;
+    // 单位坐标三角形，绘制时用 SetTransform 缩放/平移/镜像，
+    // 避免每次重绘（拖动缩放时每帧）新建 PathGeometry。
+    auto make = [&](Microsoft::WRL::ComPtr<ID2D1PathGeometry> &out,
+                    float x0, float x1) {
+        if (out)
+            return true;
+        if (FAILED(m_d2dFactory->CreatePathGeometry(&out)))
+            return false;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(out->Open(&sink))) {
+            out.Reset();
+            return false;
+        }
+        sink->BeginFigure(D2D1::Point2F(x0, -1.0f), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1::Point2F(x1, 0.0f));
+        sink->AddLine(D2D1::Point2F(x0, 1.0f));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        return true;
+    };
+    return make(m_playTriangle, -0.65f, 1.0f) &&
+           make(m_navTriangle, -1.0f, 0.55f);
+}
+
+void JTApp::drawTriangle(bool nav, float cx, float cy, float s, float dir)
+{
+    if (!ensureTriangleGeometries())
+        return;
+    ID2D1PathGeometry *geometry =
+        nav ? m_navTriangle.Get() : m_playTriangle.Get();
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Scale(dir * s, s) *
+                                 D2D1::Matrix3x2F::Translation(cx, cy));
+    m_renderTarget->FillGeometry(geometry, m_brush.Get());
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
 void JTApp::drawCover(const D2D1_RECT_F &rect, bool darkened)
@@ -1446,19 +1550,7 @@ void JTApp::drawButton(const Button &button)
                 D2D1::RectF(cx + s * 0.2f, cy - s, cx + s * 0.75f, cy + s),
                 m_brush.Get());
         } else {
-            Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
-            if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geometry))) {
-                Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(geometry->Open(&sink))) {
-                    sink->BeginFigure(D2D1::Point2F(cx - s * 0.65f, cy - s),
-                                      D2D1_FIGURE_BEGIN_FILLED);
-                    sink->AddLine(D2D1::Point2F(cx + s, cy));
-                    sink->AddLine(D2D1::Point2F(cx - s * 0.65f, cy + s));
-                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink->Close();
-                    m_renderTarget->FillGeometry(geometry.Get(), m_brush.Get());
-                }
-            }
+            drawTriangle(false, cx, cy, s, 1.0f);
         }
         return;
     }
@@ -1472,19 +1564,7 @@ void JTApp::drawButton(const Button &button)
             D2D1::RectF(cx + dir * s - dip(1.5), cy - s,
                         cx + dir * s + dip(1.5), cy + s),
             m_brush.Get());
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
-        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geometry))) {
-            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(geometry->Open(&sink))) {
-                sink->BeginFigure(D2D1::Point2F(cx - dir * s, cy - s),
-                                  D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(cx + dir * s * 0.55f, cy));
-                sink->AddLine(D2D1::Point2F(cx - dir * s, cy + s));
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                m_renderTarget->FillGeometry(geometry.Get(), m_brush.Get());
-            }
-        }
+        drawTriangle(true, cx, cy, s, dir);
         return;
     }
     drawText(button.label, insetRect(button.rect, dip(4.0), 0.0f),
@@ -3868,6 +3948,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ? static_cast<double>(nowMs - m_lastTickMs) / 1000.0
                 : 0.05;
             m_lastTickMs = nowMs;
+            // 拖动缩放节流期间尺寸停住时，由 tick 补上待应用尺寸
+            if (m_hasPendingResize &&
+                nowMs - m_lastResizeApplyMs >= 33)
+                applyPendingResize();
             m_controller.tick();
             ensureWaveformScan();
             updateTrayTip();   // 曲名变化才真正发 NIM_MODIFY
@@ -3886,7 +3970,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // 隐藏/最小化时停刷省 CPU，控制器 tick 不受影响（切歌照常）。
             const bool visible = ::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
             const bool playing = m_controller.player()->playing();
-            if (visible && (playing || !metersSettled())) {
+            // 拖动缩放中暂停仪表局部刷新，避免与 resize 全窗重绘叠加
+            if (visible && !m_inSizeMove && (playing || !metersSettled())) {
                 updateMeters(dt);
                 m_layout = computeLayout();
                 invalidateRect(m_layout.vuMeters);
@@ -4048,6 +4133,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DWMCOMPOSITIONCHANGED:
         applyFrameStyle();
         invalidate();
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        m_inSizeMove = true;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        m_inSizeMove = false;
+        applyPendingResize(); // 松手立即落到最终尺寸并全窗重绘
         return 0;
     case WM_SIZE:
         onResize(LOWORD(lp), HIWORD(lp));

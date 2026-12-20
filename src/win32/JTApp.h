@@ -114,6 +114,10 @@ private:
     bool ensureTextFormats(bool force = false);
     void onPaint();
     void onResize(UINT width, UINT height);
+    void applyResize(UINT width, UINT height);
+    void applyPendingResize(); // 拖动节流后补上最终尺寸
+    bool ensureTriangleGeometries();
+    void drawTriangle(bool nav, float cx, float cy, float s, float dir);
     void onDpiChanged(UINT dpi, const RECT *suggested);
     void layoutSearchEdit();
     Layout computeLayout() const;
@@ -281,6 +285,21 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brush;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_coverBitmap;
     std::wstring m_coverKey;
+    // 单位三角形几何缓存（工厂级，跨 render target 复用，绘制时变换）
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_playTriangle;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_navTriangle;
+    // resize 拖动节流：WM_ENTERSIZEMOVE..EXITSIZEMOVE 期间限制
+    // render target Resize + 全窗重绘频率，避免背缓冲反复重分配
+    // 造成拖动中内存瞬时暴涨（松手后恢复）。
+    bool m_inSizeMove = false;
+    bool m_hasPendingResize = false;
+    UINT m_pendingResizeW = 0;
+    UINT m_pendingResizeH = 0;
+    ULONGLONG m_lastResizeApplyMs = 0;
+    // 搜索框字体/画刷缓存键：不变就不重建 GDI 对象
+    int m_searchFontPx = 0;
+    std::wstring m_searchFontFamily;
+    COLORREF m_searchBrushColor = CLR_INVALID;
     TextFormats m_formats;
     bool m_formatsDirty = true;
 
