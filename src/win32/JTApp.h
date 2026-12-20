@@ -73,8 +73,6 @@ private:
         D2D1_RECT_F center{};
         D2D1_RECT_F right{};
         D2D1_RECT_F bottomBar{};
-        D2D1_RECT_F coverCard{};
-        D2D1_RECT_F listHeader{};
         D2D1_RECT_F list{};
         D2D1_RECT_F search{};
         D2D1_RECT_F listButtons{};

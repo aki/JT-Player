@@ -507,13 +507,8 @@ JTApp::Layout JTApp::computeLayout() const
                                 width - rightW - spacing, bodyBottom);
 
     const float pad = dip(m_theme.metrics.padding);
+    // 左栏不再放封面卡/歌名区：列表框直接顶到标题栏下方。
     float y = layout.left.top + pad;
-    layout.coverCard = D2D1::RectF(layout.left.left + pad, y,
-                                   layout.left.right - pad, y + dip(92.0));
-    y = layout.coverCard.bottom + spacing;
-    layout.listHeader = D2D1::RectF(layout.left.left + pad, y,
-                                    layout.left.right - pad, y + dip(26.0));
-    y = layout.listHeader.bottom;
     const float searchH = dip(30.0);
     const float buttonsH = dip(38.0);
     layout.listButtons = D2D1::RectF(layout.left.left + pad,
@@ -1565,57 +1560,6 @@ void JTApp::drawLeftPanel(const Layout &layout)
              m_theme.colors.line, dip(m_theme.metrics.borderWidth));
     const float pad = dip(m_theme.metrics.padding);
     const float spacing = dip(m_theme.metrics.spacing);
-    PlayerEngine *player = m_controller.player();
-
-    fillRoundRect(layout.coverCard, m_theme.colors.panelAlt);
-    strokeRoundRect(layout.coverCard, m_theme.colors.line,
-                    dip(m_theme.metrics.borderWidth));
-    const float thumb = rectHeight(layout.coverCard) - pad;
-    D2D1_RECT_F coverRect = D2D1::RectF(
-        layout.coverCard.left + pad * 0.5f,
-        layout.coverCard.top + pad * 0.5f,
-        layout.coverCard.left + pad * 0.5f + thumb,
-        layout.coverCard.bottom - pad * 0.5f);
-    drawCover(coverRect, false);
-    strokeRect(coverRect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-
-    const float textLeft = coverRect.right + spacing;
-    std::wstring title = m_controller.currentTitle();
-    if (title.empty())
-        title = L"未选择歌曲";
-    drawText(title,
-             D2D1::RectF(textLeft, layout.coverCard.top + dip(8.0),
-                         layout.coverCard.right - pad,
-                         layout.coverCard.top + dip(36.0)),
-             m_formats.titleLeft.Get(), m_theme.colors.signal);
-    drawText(m_controller.currentArtist(),
-             D2D1::RectF(textLeft, layout.coverCard.top + dip(36.0),
-                         layout.coverCard.right - pad,
-                         layout.coverCard.top + dip(58.0)),
-             m_formats.smallLeft.Get(), m_theme.colors.muted);
-    std::wstring badges;
-    if (player->lossless())
-        badges = L"HI-FI  无损";
-    if (!player->formatName().empty())
-        badges = joinDisplay(badges, upperAscii(player->formatName()), L"  ");
-    if (player->sampleRate() > 0) {
-        wchar_t buf[32] = {};
-        swprintf_s(buf, L"%.1f kHz", player->sampleRate() / 1000.0);
-        badges = joinDisplay(badges, buf, L"  ");
-    }
-    drawText(badges,
-             D2D1::RectF(textLeft, layout.coverCard.bottom - dip(28.0),
-                         layout.coverCard.right - pad,
-                         layout.coverCard.bottom - dip(4.0)),
-             m_formats.monoLeft.Get(), m_theme.colors.gold);
-
-    drawText(L"播放列表  PLAYLIST", layout.listHeader,
-             m_formats.monoLeft.Get(), m_theme.colors.muted);
-    wchar_t countBuf[64] = {};
-    swprintf_s(countBuf, L"%d / %d 首", m_controller.playlist()->count(),
-               m_controller.playlist()->totalCount());
-    drawText(countBuf, layout.listHeader, m_formats.monoRight.Get(),
-             m_theme.colors.muted);
 
     fillRoundRect(layout.list, m_theme.colors.bg, 0.55f);
     strokeRoundRect(layout.list, m_theme.colors.line,
@@ -1984,7 +1928,27 @@ void JTApp::drawBottomBar(const Layout &layout,
     const float pad = dip(m_theme.metrics.padding);
     PlayerEngine *player = m_controller.player();
 
-    // 左侧信息放在齿轮/VOCAL/EQ 下方，避免挤压居中的播放键。
+    // 播放实时时间与齿轮/VOCAL/EQ 同一行，放在 EQ 与上一曲之间。
+    const float spacing = dip(m_theme.metrics.spacing);
+    D2D1_RECT_F eqRect{};
+    D2D1_RECT_F previousRect{};
+    for (const Button &button : buttons) {
+        if (button.id == ButtonId::Eq)
+            eqRect = button.rect;
+        else if (button.id == ButtonId::Previous)
+            previousRect = button.rect;
+    }
+    if (rectWidth(eqRect) > 0.0f && rectWidth(previousRect) > 0.0f &&
+        previousRect.left - eqRect.right > dip(90.0)) {
+        const std::wstring timeText = formatTime(player->positionNow()) +
+            L" / " + formatTime(player->duration());
+        drawText(timeText,
+                 D2D1::RectF(eqRect.right + spacing, eqRect.top,
+                             previousRect.left - spacing, eqRect.bottom),
+                 m_formats.titleCenter.Get(), m_theme.colors.signal);
+    }
+
+    // TRACK 与码率/格式留在左下行。
     const int current = m_controller.playlist()->currentIndex();
     wchar_t trackBuf[64] = {};
     swprintf_s(trackBuf, L"TRACK %02d / %02d", current >= 0 ? current + 1 : 0,
@@ -1995,20 +1959,14 @@ void JTApp::drawBottomBar(const Layout &layout,
                          layout.bottomBar.left + dip(150.0),
                          layout.bottomBar.bottom - dip(4.0)),
              m_formats.monoLeft.Get(), m_theme.colors.muted);
-    drawText(formatTime(player->positionNow()),
-             D2D1::RectF(layout.bottomBar.left + dip(150.0),
-                         layout.bottomBar.bottom - dip(34.0),
-                         layout.bottomBar.left + dip(230.0),
-                         layout.bottomBar.bottom - dip(2.0)),
-             m_formats.titleLeft.Get(), m_theme.colors.signal);
     std::wstring formatInfo;
     if (player->bitrateKbps() > 0)
         formatInfo = std::to_wstring(player->bitrateKbps()) + L" KBPS";
     formatInfo = joinDisplay(formatInfo, upperAscii(player->formatName()), L"  ");
     drawText(formatInfo,
-             D2D1::RectF(layout.bottomBar.left + dip(232.0),
+             D2D1::RectF(layout.bottomBar.left + dip(152.0),
                          layout.bottomBar.bottom - dip(30.0),
-                         layout.bottomBar.left + dip(360.0),
+                         layout.bottomBar.left + dip(300.0),
                          layout.bottomBar.bottom - dip(4.0)),
              m_formats.monoLeft.Get(), m_theme.colors.gold);
 
