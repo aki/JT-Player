@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "app/AppController.h"
@@ -203,6 +204,27 @@ private:
     void refreshSkinList();
     void applySkin(const std::wstring &skinStem, bool persist);
 
+    // ---- 播放列表右键菜单 / 属性 / 删除确认浮层 ----
+    enum class Overlay { None, ContextMenu, Properties, ConfirmDelete };
+    enum OverlayAction {
+        kOverlayLocate = 101,
+        kOverlayProperties,
+        kOverlayDelete,
+        kOverlayClose,
+        kOverlayConfirmDelete,
+        kOverlayCancel,
+    };
+    void openContextMenu(int row, float x, float y);
+    void openProperties(int row);
+    void requestDeleteSelected(); // 弹确认，确认后才删（按钮/Delete/右键共用）
+    void closeOverlay();
+    D2D1_RECT_F overlayRect() const;
+    std::vector<PanelHit> buildOverlayHits() const;
+    bool overlayMouseDown(float x, float y);
+    void drawOverlay();
+    void locateTrackFile(int row);
+    void confirmDelete();
+
     const Button *buttonAt(float x, float y) const;
     int listRowAt(float x, float y);
     void activateButton(ButtonId id);
@@ -312,6 +334,17 @@ private:
     int m_thumbPlayState = -1; // 缩略图播放按钮当前图标：0 播放 1 暂停
     int m_taskbarPercent = -1;
     bool m_taskbarPaused = false;
+
+    // 右键菜单/属性/删除确认状态
+    Overlay m_overlay = Overlay::None;
+    int m_overlayRow = -1; // 菜单/属性针对的可见行
+    float m_menuX = 0.0f;
+    float m_menuY = 0.0f;
+    int m_overlayHover = 0;
+    std::vector<PanelHit> m_overlayHits;
+    std::vector<int> m_pendingDeleteRows;
+    std::wstring m_propertyTitle;
+    std::vector<std::pair<std::wstring, std::wstring>> m_propertyRows;
 
     std::set<int> m_selectedRows;
     int m_anchorRow = -1;

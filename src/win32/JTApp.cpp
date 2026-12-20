@@ -32,6 +32,7 @@
 #include <utility>
 
 #include "audio/EqSettings.h"
+#include "audio/FfmpegDecoder.h" // 属性面板读标签
 #include "platform/Text.h"
 
 // 版本号由 CMake 按 PROJECT_VERSION 注入（W6 定版 1.0.0），
@@ -2041,7 +2042,8 @@ void JTApp::onPaint()
                 button.id == ButtonId::ClearPlaylist)
                 drawButton(button);
         }
-        drawPanel(); // W4 浮层（EQ/设置）压在最上层
+        drawPanel(); // W4 浮层（EQ/设置）
+        drawOverlay(); // 右键菜单/属性/删除确认压在最上层
         if (m_renderTarget->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET))
             discardDeviceResources();
     }
@@ -2122,15 +2124,476 @@ void JTApp::selectRow(int row, bool ctrl, bool shift, bool ensureVisible)
 
 void JTApp::deleteSelectedRows()
 {
+    requestDeleteSelected(); // 先弹确认，确认后才删
+}
+
+// ---- 播放列表右键菜单 / 属性 / 删除确认 ----
+// 三者共用自绘浮层：菜单贴光标弹出，属性与删除确认居中模态。
+// 删除只移除列表项，不动磁盘文件；所有删除入口（右键/下方按钮/
+// Delete 键）都先弹确认，多选时写明首数。
+
+namespace {
+// 列表存盘路径是 '/' 分隔，喂给 Shell/显示时换回 '\\'
+std::wstring nativePath(std::wstring path)
+{
+    for (wchar_t &c : path) {
+        if (c == L'/')
+            c = L'\\';
+    }
+    return path;
+}
+
+std::wstring formatFileSize(unsigned long long bytes)
+{
+    wchar_t buf[64] = {};
+    if (bytes >= 1024ull * 1024 * 1024)
+        swprintf_s(buf, L"%.2f GB", bytes / 1073741824.0);
+    else if (bytes >= 1024ull * 1024)
+        swprintf_s(buf, L"%.2f MB", bytes / 1048576.0);
+    else if (bytes >= 1024ull)
+        swprintf_s(buf, L"%.1f KB", bytes / 1024.0);
+    else
+        swprintf_s(buf, L"%llu B", bytes);
+    return buf;
+}
+} // namespace
+
+void JTApp::openContextMenu(int row, float x, float y)
+{
+    m_overlay = Overlay::ContextMenu;
+    m_overlayRow = row;
+    m_menuX = x;
+    m_menuY = y;
+    m_overlayHover = 0;
+    if (m_searchEdit)
+        ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在菜单上
+    invalidate();
+}
+
+void JTApp::closeOverlay()
+{
+    m_overlay = Overlay::None;
+    m_overlayRow = -1;
+    m_overlayHover = 0;
+    m_pendingDeleteRows.clear();
+    if (m_searchEdit && m_panel == Panel::None) {
+        ::ShowWindow(m_searchEdit, SW_SHOW);
+        layoutSearchEdit();
+    }
+    invalidate();
+}
+
+D2D1_RECT_F JTApp::overlayRect() const
+{
+    const D2D1_RECT_F client = m_layout.client;
+    if (m_overlay == Overlay::ContextMenu) {
+        const float width = dip(232.0);
+        const float height = dip(6.0) * 2 + dip(38.0) * 3 + dip(9.0);
+        float left = m_menuX;
+        float top = m_menuY;
+        left = std::min(left, client.right - width - dip(8.0));
+        top = std::min(top, client.bottom - height - dip(8.0));
+        left = std::max(left, client.left + dip(8.0));
+        top = std::max(top, client.top + dip(8.0));
+        return D2D1::RectF(left, top, left + width, top + height);
+    }
+    float wantW = dip(460.0);
+    float wantH = dip(216.0);
+    if (m_overlay == Overlay::Properties) {
+        wantW = dip(660.0);
+        wantH = dip(56.0) + dip(30.0) *
+                    static_cast<float>(std::max<size_t>(m_propertyRows.size(), 1)) +
+                dip(58.0);
+    }
+    const float width = std::min(
+        wantW, std::max(dip(320.0), rectWidth(client) - dip(32.0)));
+    const float height = std::min(
+        wantH, std::max(dip(200.0), rectHeight(client) - dip(32.0)));
+    const float left = client.left + (rectWidth(client) - width) * 0.5f;
+    const float top = client.top + (rectHeight(client) - height) * 0.5f;
+    return D2D1::RectF(left, top, left + width, top + height);
+}
+
+std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
+{
+    std::vector<PanelHit> hits;
+    if (m_overlay == Overlay::None)
+        return hits;
+    const D2D1_RECT_F box = overlayRect();
+    auto add = [&](D2D1_RECT_F rect, int action) {
+        PanelHit hit;
+        hit.rect = rect;
+        hit.action = action;
+        hits.push_back(hit);
+    };
+    if (m_overlay == Overlay::ContextMenu) {
+        const float pad = dip(6.0);
+        const float itemH = dip(38.0);
+        float y = box.top + pad;
+        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
+            kOverlayLocate);
+        y += itemH;
+        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
+            kOverlayProperties);
+        y += itemH + dip(9.0); // 分隔线
+        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
+            kOverlayDelete);
+        return hits;
+    }
+    // 属性/确认：右上角关闭 ×
+    add(D2D1::RectF(box.right - dip(48.0), box.top + dip(6.0),
+                    box.right - dip(12.0), box.top + dip(42.0)),
+        kOverlayClose);
+    if (m_overlay == Overlay::Properties) {
+        add(D2D1::RectF(box.right - dip(24.0) - dip(96.0),
+                        box.bottom - dip(48.0), box.right - dip(24.0),
+                        box.bottom - dip(14.0)),
+            kOverlayClose);
+    } else { // ConfirmDelete：取消 / 删除
+        const float rowY = box.bottom - dip(52.0);
+        add(D2D1::RectF(box.right - dip(24.0) - dip(216.0), rowY,
+                        box.right - dip(24.0) - dip(112.0), rowY + dip(36.0)),
+            kOverlayCancel);
+        add(D2D1::RectF(box.right - dip(24.0) - dip(100.0), rowY,
+                        box.right - dip(24.0), rowY + dip(36.0)),
+            kOverlayConfirmDelete);
+    }
+    return hits;
+}
+
+void JTApp::locateTrackFile(int row)
+{
+    PlaylistModel *playlist = m_controller.playlist();
+    const int source = playlist->sourceIndexAtRow(row);
+    if (source < 0)
+        return;
+    const std::wstring path = nativePath(playlist->trackAt(source).path);
+    if (::GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        showNotice(L"文件不存在，无法定位");
+        invalidate();
+        return;
+    }
+    // 打开所在文件夹并选定该文件
+    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(path.c_str());
+    if (pidl) {
+        ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+        ::ILFree(pidl);
+    } else {
+        showNotice(L"定位失败");
+        invalidate();
+    }
+}
+
+void JTApp::openProperties(int row)
+{
+    PlaylistModel *playlist = m_controller.playlist();
+    const int source = playlist->sourceIndexAtRow(row);
+    if (source < 0)
+        return;
+    const Track track = playlist->trackAt(source);
+    const std::wstring path = nativePath(track.path);
+
+    TrackTags tags;
+    const bool haveTags =
+        ffmpeg::available() && ffmpeg::readTags(track.path, tags, false);
+
+    auto pick = [](const std::wstring &a, const std::wstring &b) {
+        return !a.empty() ? a : (!b.empty() ? b : std::wstring(L"—"));
+    };
+    std::wstring format = haveTags ? upperAscii(tags.formatName) : L"";
+    if (format.empty()) {
+        const size_t dot = track.path.find_last_of(L'.');
+        if (dot != std::wstring::npos)
+            format = upperAscii(track.path.substr(dot + 1));
+    }
+    const double duration = track.duration > 0.0 ? track.duration
+                            : haveTags           ? tags.duration
+                                                 : 0.0;
+
+    std::wstring fileSize = L"—";
+    std::wstring modified = L"—";
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+        const unsigned long long bytes =
+            (static_cast<unsigned long long>(attr.nFileSizeHigh) << 32) |
+            attr.nFileSizeLow;
+        fileSize = formatFileSize(bytes);
+        FILETIME local = {};
+        SYSTEMTIME st = {};
+        if (::FileTimeToLocalFileTime(&attr.ftLastWriteTime, &local) &&
+            ::FileTimeToSystemTime(&local, &st)) {
+            wchar_t buf[64] = {};
+            swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth,
+                       st.wDay, st.wHour, st.wMinute);
+            modified = buf;
+        }
+    } else {
+        fileSize = L"文件不存在";
+    }
+
+    std::wstring channels = L"—";
+    if (haveTags && tags.channels == 2)
+        channels = L"立体声 STEREO";
+    else if (haveTags && tags.channels == 1)
+        channels = L"单声道 MONO";
+    else if (haveTags && tags.channels > 0)
+        channels = std::to_wstring(tags.channels) + L" 声道";
+
+    m_propertyTitle = pick(track.title, tags.title);
+    m_propertyRows = {
+        {L"曲目名称", pick(track.title, tags.title)},
+        {L"主要歌手", pick(track.artist, tags.artist)},
+        {L"所属专辑", pick(track.album, tags.album)},
+        {L"文件路径", path},
+        {L"音频格式", format.empty() ? std::wstring(L"—") : format},
+        {L"音频编码", haveTags && !tags.codecName.empty() ? tags.codecName
+                                                           : std::wstring(L"—")},
+        {L"时长", duration > 0.0 ? formatTime(duration) : std::wstring(L"—")},
+        {L"文件大小", fileSize},
+        {L"码率", haveTags && tags.bitrateKbps > 0
+                       ? std::to_wstring(tags.bitrateKbps) + L" kbps"
+                       : std::wstring(L"—")},
+        {L"采样频率", haveTags && tags.sampleRate > 0
+                           ? std::to_wstring(tags.sampleRate) + L" Hz"
+                           : std::wstring(L"—")},
+        {L"位深", haveTags && tags.bitDepth > 0
+                       ? std::to_wstring(tags.bitDepth) + L"-bit"
+                       : std::wstring(L"—")},
+        {L"声道", channels},
+        {L"无损状态", haveTags ? (tags.lossless ? L"无损 LOSSLESS" : L"有损")
+                                : std::wstring(L"—")},
+        {L"修改时间", modified},
+    };
+    m_overlay = Overlay::Properties;
+    m_overlayRow = row;
+    m_overlayHover = 0;
+    if (m_searchEdit)
+        ::ShowWindow(m_searchEdit, SW_HIDE);
+    invalidate();
+}
+
+void JTApp::requestDeleteSelected()
+{
     if (m_selectedRows.empty())
         return;
-    std::vector<int> rows(m_selectedRows.begin(), m_selectedRows.end());
-    m_controller.playlist()->removeRowsAt(rows);
-    m_selectedRows.clear();
-    m_focusRow = -1;
-    m_anchorRow = -1;
-    clampListScroll();
+    m_pendingDeleteRows.assign(m_selectedRows.begin(), m_selectedRows.end());
+    m_overlay = Overlay::ConfirmDelete;
+    m_overlayHover = 0;
+    if (m_searchEdit)
+        ::ShowWindow(m_searchEdit, SW_HIDE);
     invalidate();
+}
+
+void JTApp::confirmDelete()
+{
+    if (!m_pendingDeleteRows.empty()) {
+        m_controller.playlist()->removeRowsAt(m_pendingDeleteRows);
+        m_selectedRows.clear();
+        m_focusRow = -1;
+        m_anchorRow = -1;
+        clampListScroll();
+    }
+    closeOverlay();
+}
+
+bool JTApp::overlayMouseDown(float x, float y)
+{
+    m_layout = computeLayout();
+    m_overlayHits = buildOverlayHits();
+    const D2D1_RECT_F box = overlayRect();
+    for (const PanelHit &hit : m_overlayHits) {
+        if (!contains(hit.rect, x, y))
+            continue;
+        const int row = m_overlayRow;
+        switch (hit.action) {
+        case kOverlayLocate:
+            closeOverlay();
+            locateTrackFile(row);
+            break;
+        case kOverlayProperties:
+            openProperties(row);
+            break;
+        case kOverlayDelete:
+            // 右键行已在选中集里（未选中时右键已单选），按选中集确认
+            requestDeleteSelected();
+            break;
+        case kOverlayConfirmDelete:
+            confirmDelete();
+            break;
+        case kOverlayClose:
+        case kOverlayCancel:
+            closeOverlay();
+            break;
+        default:
+            break;
+        }
+        invalidate();
+        return true;
+    }
+    if (!contains(box, x, y))
+        closeOverlay(); // 点浮层外关闭（确认框点外 = 取消）
+    invalidate();
+    return true; // 浮层打开时吞掉所有点击
+}
+
+void JTApp::drawOverlay()
+{
+    if (m_overlay == Overlay::None)
+        return;
+    m_overlayHits = buildOverlayHits();
+    const D2D1_RECT_F box = overlayRect();
+
+    if (m_overlay != Overlay::ContextMenu)
+        fillRect(m_layout.client, m_theme.colors.bg, 0.62f); // 模态遮罩
+    // 阴影 + 机架面板底
+    D2D1_RECT_F shadow = box;
+    shadow.left += dip(4.0);
+    shadow.right += dip(4.0);
+    shadow.top += dip(5.0);
+    shadow.bottom += dip(5.0);
+    fillRoundRect(shadow, m_theme.colors.bg, 0.55f);
+    fillRoundRect(box, m_theme.colors.panel);
+    strokeRoundRect(box, m_theme.colors.line,
+                    std::max(1.0f, dip(m_theme.metrics.borderWidth)));
+
+    if (m_overlay == Overlay::ContextMenu) {
+        const int selected = static_cast<int>(m_selectedRows.size());
+        for (const PanelHit &hit : m_overlayHits) {
+            const bool hover = m_overlayHover == hit.action;
+            const bool danger = hit.action == kOverlayDelete;
+            if (hover)
+                fillRoundRect(hit.rect,
+                              danger ? m_theme.colors.accent
+                                     : m_theme.colors.panelAlt);
+            std::wstring label;
+            std::wstring hint;
+            if (hit.action == kOverlayLocate) {
+                label = L"定位文件";
+                hint = L"LOCATE";
+            } else if (hit.action == kOverlayProperties) {
+                label = L"属性";
+                hint = L"INFO";
+            } else {
+                label = selected > 1
+                    ? L"删除（" + std::to_wstring(selected) + L" 首）"
+                    : L"删除";
+                hint = L"DELETE";
+            }
+            // 删除项红色高亮：常态红字，悬停红底白字
+            const theme::Color textColor =
+                danger && !hover ? m_theme.colors.accent : m_theme.colors.ink;
+            drawText(label,
+                     D2D1::RectF(hit.rect.left + dip(14.0), hit.rect.top,
+                                 hit.rect.right - dip(64.0), hit.rect.bottom),
+                     m_formats.baseLeft.Get(), textColor);
+            drawText(hint,
+                     D2D1::RectF(hit.rect.right - dip(62.0), hit.rect.top,
+                                 hit.rect.right - dip(12.0), hit.rect.bottom),
+                     m_formats.monoRight.Get(),
+                     hover ? m_theme.colors.ink : m_theme.colors.muted,
+                     hover ? 0.75f : 1.0f);
+        }
+        // 删除项上方分隔线
+        for (const PanelHit &hit : m_overlayHits) {
+            if (hit.action == kOverlayDelete) {
+                drawLine(box.left + dip(10.0), hit.rect.top - dip(4.5),
+                         box.right - dip(10.0), hit.rect.top - dip(4.5),
+                         m_theme.colors.line,
+                         dip(m_theme.metrics.borderWidth));
+            }
+        }
+        return;
+    }
+
+    // 属性 / 删除确认：标题 + 关闭 ×
+    drawText(m_overlay == Overlay::Properties ? L"属性" : L"删除歌曲",
+             D2D1::RectF(box.left + dip(24.0), box.top + dip(6.0),
+                         box.right - dip(60.0), box.top + dip(42.0)),
+             m_formats.titleLeft.Get(),
+             m_overlay == Overlay::ConfirmDelete ? m_theme.colors.accent
+                                                 : m_theme.colors.ink);
+    for (const PanelHit &hit : m_overlayHits) {
+        if (hit.action != kOverlayClose || hit.rect.top > box.top + dip(48.0))
+            continue;
+        if (m_overlayHover == kOverlayClose)
+            fillRoundRect(hit.rect, m_theme.colors.accent);
+        const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+        const float cy = (hit.rect.top + hit.rect.bottom) * 0.5f;
+        const float g = dip(6.0);
+        const float stroke = std::max(1.0f, dip(1.4));
+        drawLine(cx - g, cy - g, cx + g, cy + g, m_theme.colors.ink, stroke);
+        drawLine(cx - g, cy + g, cx + g, cy - g, m_theme.colors.ink, stroke);
+    }
+
+    if (m_overlay == Overlay::Properties) {
+        const float rowsTop = box.top + dip(52.0);
+        const float rowsBottom = box.bottom - dip(56.0);
+        const int count = static_cast<int>(m_propertyRows.size());
+        const float rowH = count > 0
+            ? std::min(dip(30.0), (rowsBottom - rowsTop) / count)
+            : dip(30.0);
+        for (int i = 0; i < count; ++i) {
+            const float y = rowsTop + rowH * i;
+            D2D1_RECT_F rowRect = D2D1::RectF(box.left + dip(16.0), y,
+                                              box.right - dip(16.0), y + rowH);
+            if (i % 2 == 0)
+                fillRoundRect(rowRect, m_theme.colors.panelAlt, 0.55f);
+            drawText(m_propertyRows[i].first,
+                     D2D1::RectF(box.left + dip(24.0), y,
+                                 box.left + dip(116.0), y + rowH),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            drawText(m_propertyRows[i].second,
+                     D2D1::RectF(box.left + dip(124.0), y,
+                                 box.right - dip(24.0), y + rowH),
+                     m_formats.smallLeft.Get(), m_theme.colors.ink);
+        }
+        for (const PanelHit &hit : m_overlayHits) {
+            if (hit.action == kOverlayClose &&
+                hit.rect.top > box.top + dip(48.0)) {
+                drawPanelButton(hit.rect, L"关闭", false,
+                                m_overlayHover == kOverlayClose);
+            }
+        }
+        return;
+    }
+
+    // 删除确认正文
+    const int count = static_cast<int>(m_pendingDeleteRows.size());
+    std::wstring headline;
+    if (count == 1) {
+        PlaylistModel *playlist = m_controller.playlist();
+        const int source = playlist->sourceIndexAtRow(m_pendingDeleteRows[0]);
+        const std::wstring title =
+            source >= 0 ? playlist->trackAt(source).title : L"";
+        headline = L"确定从播放列表删除《" + title + L"》吗？";
+    } else {
+        headline = L"确定从播放列表删除选中的 " + std::to_wstring(count) +
+                   L" 首歌曲吗？";
+    }
+    drawText(headline,
+             D2D1::RectF(box.left + dip(24.0), box.top + dip(58.0),
+                         box.right - dip(24.0), box.top + dip(92.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    drawText(L"仅从播放列表移除，不会删除磁盘上的文件。",
+             D2D1::RectF(box.left + dip(24.0), box.top + dip(94.0),
+                         box.right - dip(24.0), box.top + dip(124.0)),
+             m_formats.smallLeft.Get(), m_theme.colors.muted);
+    for (const PanelHit &hit : m_overlayHits) {
+        if (hit.action == kOverlayCancel) {
+            drawPanelButton(hit.rect, L"取消", false,
+                            m_overlayHover == kOverlayCancel);
+        } else if (hit.action == kOverlayConfirmDelete) {
+            // 删除按钮红色
+            fillRoundRect(hit.rect, m_theme.colors.accent);
+            strokeRoundRect(hit.rect,
+                            m_overlayHover == kOverlayConfirmDelete
+                                ? m_theme.colors.buttonHover
+                                : m_theme.colors.accent,
+                            dip(m_theme.metrics.borderWidth));
+            drawText(L"删除", hit.rect, m_formats.smallCenter.Get(),
+                     m_theme.colors.ink);
+        }
+    }
 }
 
 void JTApp::setVolumeFromX(float x)
@@ -3667,6 +4130,19 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ::TrackMouseEvent(&tme);
             m_mouseTracking = true;
         }
+        if (m_overlay != Overlay::None) {
+            m_overlayHits = buildOverlayHits();
+            int hover = 0;
+            for (const PanelHit &hit : m_overlayHits) {
+                if (contains(hit.rect, x, y))
+                    hover = hit.action;
+            }
+            if (hover != m_overlayHover) {
+                m_overlayHover = hover;
+                invalidateRect(overlayRect());
+            }
+            return 0;
+        }
         if (m_panelDragAction != 0) {
             panelDragTo(x, y);
             return 0;
@@ -3737,6 +4213,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         m_mouseTracking = false;
         m_hoverButton = ButtonId::None;
+        m_overlayHover = 0;
         m_panelHoverAction = 0;
         m_panelHoverArg = -1;
         if (m_waveHoverRatio >= 0.0) {
@@ -3747,6 +4224,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_LBUTTONDOWN: {
         ::SetFocus(hwnd);
+        if (m_overlay != Overlay::None) {
+            overlayMouseDown(static_cast<float>(static_cast<short>(LOWORD(lp))),
+                             static_cast<float>(static_cast<short>(HIWORD(lp))));
+            return 0;
+        }
         if (m_panel != Panel::None) {
             const float px = static_cast<float>(static_cast<short>(LOWORD(lp)));
             const float py = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -3862,7 +4344,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
-        if (m_panel != Panel::None)
+        if (m_panel != Panel::None || m_overlay != Overlay::None)
             return 0;
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -3877,17 +4359,24 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_RBUTTONDOWN: {
         if (m_panel != Panel::None)
             return 0;
+        if (m_overlay == Overlay::Properties ||
+            m_overlay == Overlay::ConfirmDelete)
+            return 0; // 模态浮层打开时右键不响应
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         const int row = listRowAt(x, y);
-        if (row >= 0 && m_selectedRows.count(row) == 0) {
-            selectRow(row, false, false);
-            invalidate();
+        if (row < 0) {
+            if (m_overlay != Overlay::None)
+                closeOverlay();
+            return 0;
         }
+        if (m_selectedRows.count(row) == 0)
+            selectRow(row, false, false); // 右键未选中行先单选它
+        openContextMenu(row, x, y);
         return 0;
     }
     case WM_MOUSEWHEEL: {
-        if (m_panel != Panel::None)
+        if (m_panel != Panel::None || m_overlay != Overlay::None)
             return 0;
         POINT pt = {static_cast<short>(LOWORD(lp)),
                     static_cast<short>(HIWORD(lp))};
@@ -3910,6 +4399,14 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_KEYDOWN: {
+        if (m_overlay != Overlay::None) {
+            if (wp == VK_ESCAPE)
+                closeOverlay(); // Esc 关闭菜单/属性，确认框等于取消
+            else if (wp == VK_RETURN &&
+                     m_overlay == Overlay::ConfirmDelete)
+                confirmDelete();
+            return 0;
+        }
         if (m_panel != Panel::None) {
             if (wp == VK_ESCAPE)
                 closePanel();
