@@ -4995,11 +4995,27 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
             drawText(updater::repoUrl(), hit.rect,
                      m_formats.smallLeft.Get(), m_theme.colors.signal,
                      hover ? 1.0f : 0.85f);
-            if (hover) // 悬停下划线
+            if (hover) { // 悬停下划线：与文字实测宽度等宽
+                float textWidth = rectWidth(hit.rect);
+                Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+                if (m_dwriteFactory &&
+                    SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                        updater::repoUrl(),
+                        static_cast<UINT32>(
+                            std::char_traits<wchar_t>::length(
+                                updater::repoUrl())),
+                        m_formats.smallLeft.Get(), rectWidth(hit.rect),
+                        rectHeight(hit.rect), &layout)) &&
+                    layout) {
+                    DWRITE_TEXT_METRICS metrics{};
+                    if (SUCCEEDED(layout->GetMetrics(&metrics)))
+                        textWidth = std::min(metrics.width, textWidth);
+                }
                 drawLine(hit.rect.left, hit.rect.bottom - dip(6.0),
-                         hit.rect.left + dip(252.0),
+                         hit.rect.left + textWidth,
                          hit.rect.bottom - dip(6.0), m_theme.colors.signal,
                          dip(m_theme.metrics.borderWidth));
+            }
         } else if (hit.action == kPanelCheckUpdate) {
             const bool hover = hovered(hit.action, hit.arg);
             fillRoundRect(hit.rect, m_theme.colors.panelAlt);
@@ -5007,8 +5023,11 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                             hover ? m_theme.colors.buttonHover
                                   : m_theme.colors.line,
                             dip(m_theme.metrics.borderWidth));
-            // 更新图标：270° 圆弧 + 箭头（自绘，不依赖字体字形）
-            const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+            // 更新图标：270° 圆弧 + 箭头（自绘，不依赖字体字形）。
+            // 箭头向右探出弧外 dip(5)，圆心左移一半探出量，
+            // 使图标整体包围盒在按钮内居中，不偏右。
+            const float cx =
+                (hit.rect.left + hit.rect.right) * 0.5f - dip(2.5);
             const float cy = (hit.rect.top + hit.rect.bottom) * 0.5f;
             const float r = dip(8.0);
             const theme::Color iconColor =
