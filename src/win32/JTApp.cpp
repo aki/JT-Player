@@ -857,26 +857,26 @@ JTApp::Layout JTApp::computeLayout() const
         layout.center.left, layout.center.top, layout.center.right,
         layout.vuMeters.top - spacing);
 
-    // 右栏高度动态分配：封面/元数据随窗高缩放并设上限，其下
-    // 上下叠放 L/R 双宽幅功率表（左声道上、右声道下），再下
-    // 最右下角纵向频谱。指针表按栏宽定高（每只高≈宽×0.42，
-    // 保持宽幅比例），不再吃掉全部剩余高度被拉高；剩余空间
+    // 右栏高度动态分配：封面/元数据随窗高缩放并设上限（高度收低，
+    // 给指针表让高），其下上下叠放 L/R 双宽幅功率表（左声道上、
+    // 右声道下），再下最右下角纵向频谱。指针表按栏宽定高
+    // （每只高≈宽×0.56），不再吃掉全部剩余高度被拉高；剩余空间
     // 给频谱，频谱到上限后再补封面/元数据。左栏播放列表和
     // 中间歌词区是弹性区，窗口变大主要长在它们身上。
     const float rightAvail = rectHeight(layout.right) - pad * 2.0f - spacing * 3.0f;
-    float coverH = std::clamp(rightAvail * 0.23f, dip(112.0), dip(190.0));
-    float metaH = std::clamp(rightAvail * 0.29f, dip(132.0), dip(230.0));
+    float coverH = std::clamp(rightAvail * 0.18f, dip(96.0), dip(150.0));
+    float metaH = std::clamp(rightAvail * 0.24f, dip(116.0), dip(185.0));
     const float restH = std::max(0.0f, rightAvail - coverH - metaH);
     const float rightInnerW = std::max(0.0f, rightW - pad * 2.0f);
-    float spectrumH = restH - rightInnerW * 0.86f;
+    float spectrumH = restH - rightInnerW * 1.12f;
     if (spectrumH < dip(64.0))
         spectrumH = std::min(restH * 0.4f, dip(64.0)); // 窗矮时表让高保频谱
     if (spectrumH > dip(240.0)) {
         float extra = spectrumH - dip(240.0);
         spectrumH = dip(240.0);
-        const float coverAdd = std::min(extra, dip(230.0) - coverH);
+        const float coverAdd = std::min(extra, dip(170.0) - coverH);
         if (coverAdd > 0.0f) { coverH += coverAdd; extra -= coverAdd; }
-        const float metaAdd = std::min(extra, dip(270.0) - metaH);
+        const float metaAdd = std::min(extra, dip(215.0) - metaH);
         if (metaAdd > 0.0f) { metaH += metaAdd; extra -= metaAdd; }
         spectrumH += extra; // 仍有剩余只能给频谱（超大窗口）
     }
@@ -2191,12 +2191,13 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         return scaleLeft + static_cast<float>(std::clamp(norm, -0.03, 1.03)) *
                                (scaleRight - scaleLeft);
     };
-    // 纵向布局（按表高比例，经典矮表与猫形眼表都适配）
-    const float numberY = rect.top + h * 0.20f;      // 数字行中心
-    const float stripTop = rect.top + h * 0.34f;     // 金色横条
-    const float stripH = std::max(dip(6.0), h * 0.09f);
+    // 纵向布局（按表高比例，经典矮表与猫形眼表都适配）。
+    // 数字行与刻度带拉开间距：数字完整在刻度上方，不落在带上。
+    const float numberY = rect.top + h * 0.15f;      // 数字行中心
+    const float stripTop = rect.top + h * 0.40f;     // 金色横条
+    const float stripH = std::max(dip(6.0), h * 0.08f);
     const float stripBottom = stripTop + stripH;
-    const float powerY = stripBottom + h * 0.12f;    // 功率刻度行中心
+    const float powerY = stripBottom + h * 0.11f;    // 功率刻度行中心
     const float dbY = rect.top + h * 0.74f;          // dB 大字中心
     const float englishY = rect.top + h * 0.90f;     // 英文行中心
     // 枢轴在表盘下方（照片式）：指针近竖直、略带倾角
@@ -2241,7 +2242,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     // 主刻度线（斜向：沿枢轴放射方向）+ 数字（横条上方）
     // 顺序按照片：- 60 40 30 20 10 5 0 3 +
     const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
-    const float tickLen = std::max(dip(10.0), h * 0.13f);
+    const float tickLen = std::max(dip(9.0), h * 0.11f);
     for (int i = 0; i < 8; ++i) {
         const int db = tickDb[i];
         const float x = scaleX(visual::powerMeterDbToNormalized(db));
