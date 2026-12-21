@@ -1,3 +1,8 @@
+# JT Player Win32 构建 + 发布 + 截图冒烟 workflow
+# 用法：把本文件全文替换到 win32-d2d 分支的 .github/workflows/build.yml。
+# - push 到 win32-d2d：构建 + 测试 + artifact（JT-Player-Win32）
+#   + 冒烟截图 artifact（JT-Player-Smoke，smoke.png）
+# - push v* tag（如 v1.0.0）：同上，并发布 Release（单层 zip）
 name: Build (Win32)
 
 on:
@@ -74,6 +79,22 @@ jobs:
           name: JT-Player-Win32
           path: dist/*
           if-no-files-found: error
+
+      # 冒烟：真 Windows 上启动 JTPlayer 截图。continue-on-error 不阻塞
+      # 打包/发布（runner 桌面环境偶发问题不应卡 Release），但失败会在
+      # 日志里标红，截图无论成败都上传供人工看界面。
+      - name: Smoke test (launch + screenshot)
+        continue-on-error: true
+        shell: pwsh
+        run: pwsh tools/ci-smoke.ps1
+
+      - name: Upload smoke screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JT-Player-Smoke
+          path: smoke.png
+          if-no-files-found: warn
 
       - name: Make release zip
         if: startsWith(github.ref, 'refs/tags/v')
