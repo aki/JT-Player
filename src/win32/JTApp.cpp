@@ -22,6 +22,7 @@
 #include <commdlg.h>
 #include <commctrl.h> // ImageList（任务栏缩略图按钮图标，W5）
 #include <cstring>
+#include <map>
 #include <memory>
 #include <thread>
 
@@ -2206,6 +2207,49 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     // 枢轴在表盘下方（照片式）：指针近竖直、略带倾角
     const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 0.85f);
 
+    // 表盘字号按表宽自适应（原图比例下右端刻度密，固定字号会叠字：
+    // 10/5 挨成 105、功率行 0.01/0.1 与 1000/2000 重叠）。
+    // 数字行最密间距 10->5 仅 6.3% 表宽，字号取表宽 4.2% 保证不重叠；
+    // 格式按量化字号缓存，避免 20fps 每帧重建。
+    auto meterFormat = [&](float px, bool bold, bool mono)
+        -> IDWriteTextFormat * {
+        static std::map<int, Microsoft::WRL::ComPtr<IDWriteTextFormat>> cache;
+        const int key = static_cast<int>(px * 2.0f + 0.5f) * 4 +
+                        (bold ? 2 : 0) + (mono ? 1 : 0);
+        auto it = cache.find(key);
+        if (it != cache.end())
+            return it->second.Get();
+        Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
+        if (!m_dwriteFactory ||
+            FAILED(m_dwriteFactory->CreateTextFormat(
+                mono ? m_theme.fonts.monoFamily.c_str()
+                     : m_theme.fonts.family.c_str(),
+                nullptr,
+                bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD
+                     : DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px,
+                L"zh-cn", &fmt)) ||
+            !fmt)
+            return m_formats.titleCenter.Get();
+        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (cache.size() > 64)
+            cache.clear();
+        return cache.emplace(key, fmt).first->second.Get();
+    };
+    const float numberFontPx =
+        std::clamp(w * 0.042f, dip(9.0), dip(18.0));
+    const float powerFontPx = std::clamp(w * 0.027f, dip(7.5), dip(12.0));
+    const float dbFontPx = std::clamp(w * 0.052f, dip(12.0), dip(22.0));
+    const float englishFontPx =
+        std::clamp(w * 0.031f, dip(8.0), dip(13.0));
+    IDWriteTextFormat *numberFormat = meterFormat(numberFontPx, true, false);
+    IDWriteTextFormat *powerFormat = meterFormat(powerFontPx, false, true);
+    IDWriteTextFormat *dbFormat = meterFormat(dbFontPx, false, false);
+    IDWriteTextFormat *englishFormat =
+        meterFormat(englishFontPx, false, false);
+
     // 横条背后的暖光晕
     fillRect(D2D1::RectF(rect.left + dip(10.0), stripTop - h * 0.10f,
                          rect.right - dip(10.0), stripBottom + h * 0.10f),
@@ -2241,6 +2285,10 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
     const float tickLen = std::max(dip(9.0), h * 0.11f);
     const float tickSlant = tickLen * 0.55f; // 原图刻度线倾角
+    // 数字中心对齐刻度线延长线在数字行高度处的位置（刻度线斜向，
+    // 延长到数字行继续左移），不再与刻度线顶端错位
+    const float numberShift =
+        tickSlant * (stripTop - numberY) / tickLen;
     auto drawTick = [&](float x, float len, const theme::Color &color,
                         float width, float alpha = 1.0f) {
         drawLine(x, stripTop, x - tickSlant * (len / tickLen),
@@ -2261,19 +2309,25 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         wchar_t buf[16] = {};
         swprintf_s(buf, L"%d", db < 0 ? -db : db);
         drawText(buf,
-                 D2D1::RectF(x - dip(19.0), numberY - dip(11.0),
-                             x + dip(19.0), numberY + dip(11.0)),
-                 m_formats.titleCenter.Get(), color);
+                 D2D1::RectF(x - numberShift - dip(19.0),
+                             numberY - dip(11.0),
+                             x - numberShift + dip(19.0),
+                             numberY + dip(11.0)),
+                 numberFormat, color);
     }
     // 两端符号 - / +（原图占比 11.5% / 87.4%，与数字同行）
     drawText(L"-",
-             D2D1::RectF(fracX(0.115f) - dip(14.0), numberY - dip(11.0),
-                         fracX(0.115f) + dip(14.0), numberY + dip(11.0)),
-             m_formats.titleCenter.Get(), m_theme.colors.gold);
+             D2D1::RectF(fracX(0.115f) - numberShift - dip(14.0),
+                         numberY - dip(11.0),
+                         fracX(0.115f) - numberShift + dip(14.0),
+                         numberY + dip(11.0)),
+             numberFormat, m_theme.colors.gold);
     drawText(L"+",
-             D2D1::RectF(fracX(0.874f) - dip(14.0), numberY - dip(11.0),
-                         fracX(0.874f) + dip(14.0), numberY + dip(11.0)),
-             m_formats.titleCenter.Get(), m_theme.colors.meterHigh);
+             D2D1::RectF(fracX(0.874f) - numberShift - dip(14.0),
+                         numberY - dip(11.0),
+                         fracX(0.874f) - numberShift + dip(14.0),
+                         numberY + dip(11.0)),
+             numberFormat, m_theme.colors.meterHigh);
     // 小刻度（主刻度之间，短斜线；原图 -35/-25/-15 附近各一道）
     const double minorDb[] = {-35, -25, -15};
     for (double db : minorDb) {
@@ -2294,13 +2348,17 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                                    0.590f, 0.698f, 0.745f};
         for (int i = 0; i < 7; ++i) {
             const float x = fracX(powerFrac[i]);
+            // 相邻标签上下错开一行：0.01/0.1、1000/2000 间距仅
+            // 6.2%/4.7% 表宽，同行必叠字；小点仍在真实刻度位
+            const float labelY = powerY + ((i % 2 == 0) ? -dip(6.5)
+                                                        : dip(6.5));
             drawText(powerLabel[i],
-                     D2D1::RectF(x - dip(21.0), powerY - dip(8.0),
-                                 x + dip(21.0), powerY + dip(8.0)),
-                     m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
+                     D2D1::RectF(x - dip(21.0), labelY - dip(8.0),
+                                 x + dip(21.0), labelY + dip(8.0)),
+                     powerFormat, m_theme.colors.gold, 0.8f);
             m_brush->SetColor(toD2D(m_theme.colors.gold, 0.8f));
             m_renderTarget->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(x, powerY + dip(10.0)),
+                D2D1::Ellipse(D2D1::Point2F(x, powerY + dip(16.0)),
                               dip(1.6), dip(1.6)),
                 m_brush.Get());
         }
@@ -2308,7 +2366,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         const float dotFrac[] = {0.335f, 0.405f, 0.483f, 0.555f, 0.640f};
         for (float f : dotFrac) {
             m_renderTarget->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(fracX(f), powerY + dip(10.0)),
+                D2D1::Ellipse(D2D1::Point2F(fracX(f), powerY + dip(16.0)),
                               dip(1.4), dip(1.4)),
                 m_brush.Get());
         }
@@ -2323,11 +2381,11 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     drawText(L"dB",
              D2D1::RectF(cx - dip(40.0), dbY - dip(13.0),
                          cx + dip(40.0), dbY + dip(13.0)),
-             m_formats.iconCenter.Get(), m_theme.colors.gold);
+             dbFormat, m_theme.colors.gold);
     drawText(L"PEAK POWER/WATTS 2 OHMS",
              D2D1::RectF(cx - w * 0.42f, englishY - dip(9.0),
                          cx + w * 0.42f, englishY + dip(9.0)),
-             m_formats.smallCenter.Get(), m_theme.colors.gold, 0.85f);
+             englishFormat, m_theme.colors.gold, 0.85f);
 
     // 峰值保持点（横条上方，针色）
     if (m_vuPeak[channel].peak > 0.01) {
@@ -2358,8 +2416,9 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         D2D1_POINT_2F tip = D2D1::Point2F(needleXAt(tipY), tipY);
         tip.x = std::clamp(tip.x, rect.left + dip(10.0),
                            rect.right - dip(10.0));
-        // 针尾只画到下框内侧（底边上 7dip），不伸出下框
-        const float baseY = rect.bottom - dip(7.0);
+        // 针尾止于英文行上方，避开 PEAK POWER/WATTS 2 OHMS，
+        // 不再穿过底部英文（也不伸出下框）
+        const float baseY = englishY - dip(15.0);
         const D2D1_POINT_2F base =
             D2D1::Point2F(needleXAt(baseY), baseY);
         m_renderTarget->PushAxisAlignedClip(
