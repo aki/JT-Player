@@ -1540,9 +1540,10 @@ void JTApp::updateMeters(double dtSeconds)
         }
         m_vuPeak[ch].update(m_vuLevel[ch], playing ? 30 : 0,
                             playing ? 0.008 : 0.05);
+        // 功率表量程 -50..+3 dB 非线性刻度（与绘制端同一映射）
         const double needleTarget = playing
-            ? visual::dbToNormalized(visual::levelToDb(levels[ch], -30.0),
-                                     -30.0, 0.0)
+            ? visual::powerMeterDbToNormalized(
+                  visual::levelToDb(levels[ch], -50.0))
             : 0.0;
         m_needle[ch].step(needleTarget, dt);
     }
@@ -1793,80 +1794,170 @@ void JTApp::drawWaveform(const Layout &layout)
              m_formats.monoRight.Get(), m_theme.colors.muted);
 }
 
-void JTApp::drawAnalogDial(const D2D1_RECT_F &rect, int channel,
-                           const std::wstring &title)
+void JTApp::drawPowerMeter(const D2D1_RECT_F &rect)
 {
-    fillRoundRect(rect, m_theme.colors.panelAlt);
+    // Accuphase 金嗓子式宽幅功率表：黑玻璃表窗 + 琥珀背光 + 金色刻度，
+    // L 金针 / R 白针同枢轴，刻度 -50..+3 dB 非线性（右端密）。
+    fillRoundRect(rect, m_theme.colors.bg);
+    // 琥珀背光：自下而上的暗金渐变（分带填充，避免每帧建渐变画刷）
+    const int bands = 20;
+    const float bandH = rectHeight(rect) / bands;
+    for (int i = 0; i < bands; ++i) {
+        const float t = static_cast<float>(i) / (bands - 1); // 0 顶 -> 1 底
+        fillRect(D2D1::RectF(rect.left, rect.top + i * bandH, rect.right,
+                             rect.top + (i + 1) * bandH + 1.0f),
+                 m_theme.colors.gold, 0.02f + 0.13f * t * t);
+    }
     strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-    drawPanelTitle(rect, title);
+    // 内框细线（表窗玻璃边缘）
+    strokeRect(D2D1::RectF(rect.left + dip(5.0), rect.top + dip(5.0),
+                           rect.right - dip(5.0), rect.bottom - dip(5.0)),
+               m_theme.colors.gold, dip(1.0), 0.35f);
 
     const float cx = (rect.left + rect.right) * 0.5f;
-    const float cy = rect.bottom - dip(20.0);
-    const float radius = std::min(rectWidth(rect) * 0.5f - dip(14.0),
-                                  rectHeight(rect) - dip(54.0));
-    if (radius < dip(18.0))
+    const float cy = rect.bottom - dip(16.0); // 枢轴（底部中心）
+    // 针长：横向不超出表窗、纵向刻度弧留出数字行
+    const float radius = std::min((rectWidth(rect) * 0.5f - dip(26.0)) / 0.788f,
+                                  cy - rect.top - dip(30.0));
+    if (radius < dip(36.0))
         return;
-    // 归一化 0..1 -> 135°..405°（屏幕坐标顺时针：左下 -> 顶 -> 右下）
-    auto dialPoint = [&](double norm, float r) {
-        const double theta = (135.0 + 270.0 * norm) * 3.141592653589793 / 180.0;
-        return D2D1::Point2F(cx + r * static_cast<float>(std::cos(theta)),
-                             cy + r * static_cast<float>(std::sin(theta)));
+    // 归一化 0..1 -> 相对竖直 -52°..+52°
+    auto meterPoint = [&](double norm, float r) {
+        const double theta =
+            (-52.0 + 104.0 * std::clamp(norm, -0.03, 1.03)) *
+            3.141592653589793 / 180.0;
+        return D2D1::Point2F(cx + r * static_cast<float>(std::sin(theta)),
+                             cy - r * static_cast<float>(std::cos(theta)));
     };
-    const double redStart = visual::dbToNormalized(-3.0, -30.0, 0.0);
+    const double redStart = visual::powerMeterDbToNormalized(0.0);
 
-    // 刻度弧（分段折线，红区单独着色）
-    const int arcSegments = 72;
+    // 刻度弧基线（金色，0..+3 红色区段加粗）
+    const int arcSegments = 80;
     for (int i = 0; i < arcSegments; ++i) {
         const double n0 = static_cast<double>(i) / arcSegments;
         const double n1 = static_cast<double>(i + 1) / arcSegments;
-        const D2D1_POINT_2F p0 = dialPoint(n0, radius);
-        const D2D1_POINT_2F p1 = dialPoint(n1, radius);
+        const D2D1_POINT_2F p0 = meterPoint(n0, radius);
+        const D2D1_POINT_2F p1 = meterPoint(n1, radius);
+        const bool red = n0 >= redStart;
         drawLine(p0.x, p0.y, p1.x, p1.y,
-                 n0 >= redStart ? m_theme.colors.accent : m_theme.colors.line,
-                 dip(2.0));
+                 red ? m_theme.colors.meterHigh : m_theme.colors.gold,
+                 dip(red ? 3.0 : 2.0), red ? 1.0f : 0.85f);
     }
-    const int tickDb[] = {-30, -20, -10, -6, -3, 0};
-    for (int db : tickDb) {
-        const double norm = visual::dbToNormalized(db, -30.0, 0.0);
-        const D2D1_POINT_2F inner = dialPoint(norm, radius - dip(7.0));
-        const D2D1_POINT_2F outer = dialPoint(norm, radius);
-        const bool red = db >= -3;
-        drawLine(inner.x, inner.y, outer.x, outer.y,
-                 red ? m_theme.colors.accent : m_theme.colors.muted,
-                 dip(m_theme.metrics.borderWidth));
-        const D2D1_POINT_2F labelPos = dialPoint(norm, radius - dip(17.0));
+    // 主刻度 + 数字（上）+ 功率标（下，仿图 0..200W）
+    const int tickDb[] = {-50, -40, -30, -20, -10, -5, 0, 3};
+    const wchar_t *powerLabel[] = {L"0",    L"0.001", L"0.01", L"0.1",
+                                   L"1",    L"10",    L"100",  L"200"};
+    for (int i = 0; i < 8; ++i) {
+        const int db = tickDb[i];
+        const double norm = visual::powerMeterDbToNormalized(db);
+        const bool red = db >= 0;
+        const theme::Color color =
+            red ? m_theme.colors.meterHigh : m_theme.colors.gold;
+        const D2D1_POINT_2F inner = meterPoint(norm, radius - dip(8.0));
+        const D2D1_POINT_2F outer = meterPoint(norm, radius + dip(2.0));
+        drawLine(inner.x, inner.y, outer.x, outer.y, color, dip(1.6));
         wchar_t buf[16] = {};
-        swprintf_s(buf, L"%d", db);
+        if (db > 0)
+            swprintf_s(buf, L"+%d", db);
+        else
+            swprintf_s(buf, L"%d", -db); // 仿图只标绝对值，左端为 -50
+        const D2D1_POINT_2F labelPos = meterPoint(norm, radius + dip(13.0));
         drawText(buf,
-                 D2D1::RectF(labelPos.x - dip(14.0), labelPos.y - dip(8.0),
-                             labelPos.x + dip(14.0), labelPos.y + dip(8.0)),
-                 m_formats.monoCenter.Get(),
-                 red ? m_theme.colors.accent : m_theme.colors.muted);
+                 D2D1::RectF(labelPos.x - dip(16.0), labelPos.y - dip(9.0),
+                             labelPos.x + dip(16.0), labelPos.y + dip(9.0)),
+                 m_formats.monoCenter.Get(), color);
+        const D2D1_POINT_2F powerPos = meterPoint(norm, radius - dip(19.0));
+        drawText(powerLabel[i],
+                 D2D1::RectF(powerPos.x - dip(18.0), powerPos.y - dip(7.0),
+                             powerPos.x + dip(18.0), powerPos.y + dip(7.0)),
+                 m_formats.monoCenter.Get(), m_theme.colors.gold, 0.75f);
     }
+    // 小刻度（主刻度之间）
+    const double minorDb[] = {-45, -35, -25, -15, -7.5, -2.5, 1.5};
+    for (double db : minorDb) {
+        const double norm = visual::powerMeterDbToNormalized(db);
+        const D2D1_POINT_2F inner = meterPoint(norm, radius - dip(5.0));
+        const D2D1_POINT_2F outer = meterPoint(norm, radius);
+        drawLine(inner.x, inner.y, outer.x, outer.y, m_theme.colors.gold,
+                 dip(1.0), 0.7f);
+    }
+    drawText(L"W", D2D1::RectF(rect.right - dip(34.0), rect.top + dip(24.0),
+                               rect.right - dip(12.0), rect.top + dip(40.0)),
+             m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
 
-    // 峰值标记点（金点落在弧上）
-    if (m_vuPeak[channel].peak > 0.01) {
-        const double peakDb = -40.0 + m_vuPeak[channel].peak * 40.0;
-        const double norm = visual::dbToNormalized(peakDb, -30.0, 0.0);
-        const D2D1_POINT_2F pos = dialPoint(norm, radius + dip(5.0));
-        m_brush->SetColor(toD2D(m_theme.colors.gold));
+    // 中下部字样（仿图）
+    drawText(L"dB", D2D1::RectF(cx - dip(30.0), cy - dip(46.0),
+                                cx + dip(30.0), cy - dip(28.0)),
+             m_formats.titleCenter.Get(), m_theme.colors.gold);
+    drawText(L"PEAK POWER LEVEL",
+             D2D1::RectF(cx - dip(80.0), cy - dip(28.0), cx + dip(80.0),
+                         cy - dip(14.0)),
+             m_formats.monoCenter.Get(), m_theme.colors.gold, 0.85f);
+    drawText(L"0dB 180WATTS AT 8OHMS",
+             D2D1::RectF(rect.right - dip(150.0), rect.bottom - dip(20.0),
+                         rect.right - dip(10.0), rect.bottom - dip(6.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted, 0.8f);
+
+    // 峰值保持金点（L/R 各一，落在弧外侧）
+    for (int ch = 0; ch < 2; ++ch) {
+        if (m_vuPeak[ch].peak <= 0.01)
+            continue;
+        const double peakDb = -40.0 + m_vuPeak[ch].peak * 40.0;
+        const double norm = visual::powerMeterDbToNormalized(peakDb);
+        const D2D1_POINT_2F pos = meterPoint(norm, radius + dip(6.0));
+        m_brush->SetColor(toD2D(ch == 0 ? m_theme.colors.gold
+                                        : m_theme.colors.ink));
         m_renderTarget->FillEllipse(
             D2D1::Ellipse(pos, dip(2.5), dip(2.5)), m_brush.Get());
     }
 
-    // 表针（阻尼弹簧驱动，带短尾）
-    const double needleNorm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
-    const D2D1_POINT_2F tip = dialPoint(needleNorm, radius - dip(4.0));
-    const D2D1_POINT_2F tail = dialPoint(needleNorm + 0.5, dip(10.0));
-    drawLine(tail.x, tail.y, tip.x, tip.y, m_theme.colors.ink, dip(2.0));
+    // 双针：L 金、R 白，带细影与短尾
+    const theme::Color needleColor[2] = {m_theme.colors.gold,
+                                         m_theme.colors.ink};
+    for (int ch = 0; ch < 2; ++ch) {
+        const double norm = std::clamp(m_needle[ch].angle, -0.02, 1.02);
+        const D2D1_POINT_2F tip = meterPoint(norm, radius - dip(3.0));
+        const D2D1_POINT_2F tail = meterPoint(norm, -dip(9.0));
+        drawLine(tail.x + dip(1.5), tail.y + dip(1.5), tip.x + dip(1.5),
+                 tip.y + dip(1.5), m_theme.colors.bg, dip(2.0), 0.55f);
+        drawLine(tail.x, tail.y, tip.x, tip.y, needleColor[ch], dip(1.8));
+    }
+    // 枢轴盖
     m_brush->SetColor(toD2D(m_theme.colors.gold));
     m_renderTarget->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(5.0), dip(5.0)),
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(6.0), dip(6.0)),
         m_brush.Get());
     m_brush->SetColor(toD2D(m_theme.colors.bg));
     m_renderTarget->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(2.0), dip(2.0)),
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(2.5), dip(2.5)),
         m_brush.Get());
+
+    // L/R 图例（左下/右下小字 + 色样线）
+    drawLine(rect.left + dip(12.0), rect.bottom - dip(13.0),
+             rect.left + dip(26.0), rect.bottom - dip(13.0),
+             needleColor[0], dip(2.0));
+    drawText(L"L", D2D1::RectF(rect.left + dip(28.0), rect.bottom - dip(21.0),
+                               rect.left + dip(44.0), rect.bottom - dip(5.0)),
+             m_formats.monoLeft.Get(), needleColor[0]);
+    drawLine(rect.left + dip(48.0), rect.bottom - dip(13.0),
+             rect.left + dip(62.0), rect.bottom - dip(13.0),
+             needleColor[1], dip(2.0));
+    drawText(L"R", D2D1::RectF(rect.left + dip(64.0), rect.bottom - dip(21.0),
+                               rect.left + dip(80.0), rect.bottom - dip(5.0)),
+             m_formats.monoLeft.Get(), needleColor[1]);
+
+    // 玻璃反光：斜向半透明高光带（克制，裁剪在表窗内）
+    m_renderTarget->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    m_renderTarget->SetTransform(
+        D2D1::Matrix3x2F::Rotation(-18.0f, D2D1::Point2F(cx, cy)));
+    fillRect(D2D1::RectF(cx + dip(30.0), rect.top - dip(40.0),
+                         cx + dip(86.0), rect.bottom + dip(10.0)),
+             m_theme.colors.ink, 0.045f);
+    fillRect(D2D1::RectF(cx + dip(96.0), rect.top - dip(40.0),
+                         cx + dip(112.0), rect.bottom + dip(10.0)),
+             m_theme.colors.ink, 0.03f);
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_renderTarget->PopAxisAlignedClip();
 }
 
 void JTApp::drawSpectrum(const D2D1_RECT_F &rect)
@@ -2464,17 +2555,12 @@ void JTApp::drawRightPanel(const Layout &layout)
     }
 
     if (rectHeight(layout.rightMeters) > dip(70.0)) {
-        const float halfW = (rectWidth(layout.rightMeters) - spacing) * 0.5f;
-        const float vuH = std::min(dip(132.0), rectHeight(layout.rightMeters) * 0.52f);
-        drawAnalogDial(D2D1::RectF(layout.rightMeters.left, layout.rightMeters.top,
-                                   layout.rightMeters.left + halfW,
-                                   layout.rightMeters.top + vuH),
-                       0, L"ANALOG VU L");
-        drawAnalogDial(D2D1::RectF(layout.rightMeters.left + halfW + spacing,
+        // 宽幅功率表占满右侧栏宽度（原双圆表区域），频谱在其下方
+        const float vuH = std::min(dip(148.0), rectHeight(layout.rightMeters) * 0.56f);
+        drawPowerMeter(D2D1::RectF(layout.rightMeters.left,
                                    layout.rightMeters.top,
                                    layout.rightMeters.right,
-                                   layout.rightMeters.top + vuH),
-                       1, L"ANALOG VU R");
+                                   layout.rightMeters.top + vuH));
         D2D1_RECT_F spectrum = D2D1::RectF(
             layout.rightMeters.left, layout.rightMeters.top + vuH + spacing,
             layout.rightMeters.right, layout.rightMeters.bottom);

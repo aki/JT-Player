@@ -149,8 +149,8 @@ private:
     // W3 仪表绘制（数据由 updateMeters 在 20fps 节拍里更新）
     void drawVuMeters(const Layout &layout);
     void drawWaveform(const Layout &layout);
-    void drawAnalogDial(const D2D1_RECT_F &rect, int channel,
-                        const std::wstring &title);
+    // Accuphase 式宽幅功率表：单表窗 L/R 双针（金/白）
+    void drawPowerMeter(const D2D1_RECT_F &rect);
     void drawSpectrum(const D2D1_RECT_F &rect);
     void drawPanelTitle(const D2D1_RECT_F &rect, const std::wstring &title,
                         const std::wstring &rightText = std::wstring());

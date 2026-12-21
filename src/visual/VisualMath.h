@@ -30,6 +30,23 @@ inline double levelToNormalized(double level, double floorDb = -40.0, double cei
     return dbToNormalized(levelToDb(level, floorDb), floorDb, ceilDb);
 }
 
+// Accuphase 式功率表刻度：-50..+3 dB 非线性分布（右端密、左端疏，仿表头照片）。
+// 分段线性插值，刻度点位置与绘制端共用，保证针位与刻度严格对齐。
+inline double powerMeterDbToNormalized(double db)
+{
+    static const double kDb[] = {-50, -40, -30, -20, -10, -5, 0, 3};
+    static const double kPos[] = {0.00, 0.14, 0.30, 0.48, 0.66, 0.76, 0.88, 1.00};
+    if (db <= kDb[0])
+        return 0.0;
+    for (int i = 1; i < 8; ++i) {
+        if (db <= kDb[i]) {
+            const double t = (db - kDb[i - 1]) / (kDb[i] - kDb[i - 1]);
+            return kPos[i - 1] + t * (kPos[i] - kPos[i - 1]);
+        }
+    }
+    return 1.0;
+}
+
 // FFT 幅度数组（binCount 个 bin，覆盖 0..sampleRate/2）按对数频率分成 bands 段，
 // 每段取峰值幅度，映射为 0..1（-60dB..0dB 量程，频谱观感）。freqRange 20Hz..16kHz。
 inline std::vector<double> spectrumBands(const std::vector<float> &fft,
