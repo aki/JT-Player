@@ -92,6 +92,13 @@ private:
         D2D1_RECT_F metadata{};
         D2D1_RECT_F rightMeters{};
         D2D1_RECT_F volumeTrack{};
+        // 猫形模式几何（经典模式全零）：脸椭圆/双耳三角/双眼表/鼻子
+        D2D1_RECT_F catFace{};
+        std::array<D2D1_POINT_2F, 3> catEarLeft{};
+        std::array<D2D1_POINT_2F, 3> catEarRight{};
+        D2D1_RECT_F catEyeLeft{};
+        D2D1_RECT_F catEyeRight{};
+        D2D1_POINT_2F catNose{};
     };
 
     struct TextFormats {
@@ -140,6 +147,18 @@ private:
     float scale() const { return m_dpiScale; }
     float dip(double value) const { return static_cast<float>(value * m_dpiScale); }
 
+    // 猫形模式：uiMode=cat 且未最大化（最大化恢复矩形+经典布局）
+    bool catModeActive() const;
+    Layout computeCatLayout(float width, float height) const;
+    // 异形 region：猫形且无面板/浮层时椭圆脸+双耳三角，否则清除；
+    // 面板打开时临时恢复矩形，关闭后恢复猫形（面板四角不被裁）
+    void applyWindowRegion();
+    void applyUiMode(const std::wstring &mode); // 设置切换，立即生效
+    void refreshSearchEditVisibility(); // 猫形/面板时隐藏搜索 EDIT
+    void drawCatFace(const Layout &layout, const std::vector<Button> &buttons);
+    void drawCatSpectrum(const D2D1_RECT_F &rect); // 胡须区横向频谱带
+    void drawCatProgress(const Layout &layout);    // 下巴进度条（可拖 seek）
+    void drawLyricsStage(const Layout &layout);    // 经典/猫形共用歌词区
     void drawTopBar(const Layout &layout, const std::vector<Button> &buttons);
     void drawLeftPanel(const Layout &layout);
     void drawCenterPanel(const Layout &layout);
@@ -222,6 +241,7 @@ private:
         kPanelOnlinePrevPage,
         kPanelOnlineNextPage,
         kPanelOnlineStopPreview,
+        kPanelUiMode,         // arg: 0 经典 / 1 猫形
     };
     void openPanel(Panel panel);
     void closePanel();

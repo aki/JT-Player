@@ -336,7 +336,7 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     layoutSearchEdit();
     ::DragAcceptFiles(m_hwnd, TRUE);
 
-    m_controller.restoreState();
+    m_controller.restoreState(); // 含 uiMode：猫形启动即异形
     refreshSkinList();
     if (m_controller.skinName() != L"default")
         applySkin(m_controller.skinName(), false);
@@ -350,6 +350,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
     if (!commandPaths.empty())
         m_controller.addPathsAndPlay(commandPaths); // 双击文件打开即播
+    layoutSearchEdit();
+    refreshSearchEditVisibility();
+    applyWindowRegion();
 
     ::ShowWindow(m_hwnd, showCmd);
     ::UpdateWindow(m_hwnd);
@@ -497,6 +500,47 @@ LRESULT JTApp::hitTestFrame(HWND hwnd, LPARAM lp)
     const float y = static_cast<float>(pt.y);
     const Layout layout = computeLayout();
 
+    if (catModeActive()) {
+        // 猫形命中：面板/浮层打开时已恢复矩形，整窗客户区（缩放走边框）
+        const float border = std::max(dip(8.0), 8.0f);
+        const bool left = x < border;
+        const bool right = x >= layout.client.right - border;
+        const bool top = y < border;
+        const bool bottom = y >= layout.client.bottom - border;
+        if (m_panel != Panel::None || m_overlay != Overlay::None) {
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+            return HTCLIENT;
+        }
+        // 按钮/歌词/进度/音量/频谱为客户区，其余脸部空白拖动窗口
+        const std::vector<Button> buttons = buildButtons(layout);
+        for (const Button &button : buttons) {
+            if (contains(button.rect, x, y))
+                return HTCLIENT;
+        }
+        if (contains(layout.lyricsStage, x, y) ||
+            contains(layout.waveform, x, y) ||
+            contains(insetRect(layout.volumeTrack, 0.0f, -dip(12.0)), x, y) ||
+            contains(layout.spectrum, x, y))
+            return HTCLIENT;
+        // 边缘缩放：贴窗边且在脸/耳轮廓内（region 外系统不投递命中）
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+        return HTCAPTION; // 脸部空白：拖动/双击最大化走系统
+    }
+
     // 标题栏按钮优先于缩放边（右上角归关闭按钮，与原生一致）
     if (y < layout.topBar.bottom &&
         x >= layout.topBar.right - dip(46.0) * 3.0f)
@@ -537,6 +581,114 @@ void JTApp::showNotice(const std::wstring &text)
     invalidate();
 }
 
+bool JTApp::catModeActive() const
+{
+    // 最大化时恢复矩形+经典布局（全屏猫头四角漏桌面），还原后回猫形
+    return m_controller.uiMode() == L"cat" &&
+           !(m_hwnd && ::IsZoomed(m_hwnd));
+}
+
+JTApp::Layout JTApp::computeCatLayout(float width, float height) const
+{
+    // 大猫脸布局：双耳三角 + 圆脸椭圆，控件按脸排。经典字段复用映射
+    // （lyricsStage/waveform/spectrum/volumeTrack/rightMeters/bottomBar），
+    // 既有命中/拖动/20fps 局部重绘逻辑不改；列表/搜索字段留空禁用。
+    Layout layout;
+    layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
+    const float W = width;
+    const float H = height;
+    layout.catFace = D2D1::RectF(W * 0.035f, H * 0.13f, W * 0.965f, H * 0.995f);
+    layout.catEarLeft = {D2D1::Point2F(W * 0.09f, H * 0.30f),
+                         D2D1::Point2F(W * 0.20f, H * 0.015f),
+                         D2D1::Point2F(W * 0.38f, H * 0.17f)};
+    layout.catEarRight = {D2D1::Point2F(W * 0.91f, H * 0.30f),
+                          D2D1::Point2F(W * 0.80f, H * 0.015f),
+                          D2D1::Point2F(W * 0.62f, H * 0.17f)};
+    const float eyeW = W * 0.34f;
+    const float eyeH = H * 0.20f;
+    layout.catEyeLeft = D2D1::RectF(W * 0.27f - eyeW * 0.5f, H * 0.34f - eyeH * 0.5f,
+                                    W * 0.27f + eyeW * 0.5f, H * 0.34f + eyeH * 0.5f);
+    layout.catEyeRight = D2D1::RectF(W * 0.73f - eyeW * 0.5f, H * 0.34f - eyeH * 0.5f,
+                                     W * 0.73f + eyeW * 0.5f, H * 0.34f + eyeH * 0.5f);
+    layout.rightMeters = D2D1::RectF(layout.catEyeLeft.left, layout.catEyeLeft.top,
+                                     layout.catEyeRight.right, layout.catEyeRight.bottom);
+    layout.lyricsStage = D2D1::RectF(W * 0.22f, H * 0.46f, W * 0.78f, H * 0.63f);
+    layout.center = layout.lyricsStage;
+    // 胡须区：一条横贯下脸的频谱带（两侧胡须线绘制时叠加）
+    layout.spectrum = D2D1::RectF(W * 0.10f, H * 0.645f, W * 0.90f, H * 0.725f);
+    layout.catNose = D2D1::Point2F(W * 0.5f, H * 0.745f);
+    // 嘴巴控制区（上一曲/播放/下一曲/循环）+ 下巴进度
+    layout.bottomBar = D2D1::RectF(W * 0.10f, H * 0.75f, W * 0.90f, H * 0.955f);
+    layout.waveform = D2D1::RectF(W * 0.18f, H * 0.885f, W * 0.82f, H * 0.945f);
+    layout.volumeTrack = D2D1::RectF(W * 0.72f, H * 0.80f - dip(3.0),
+                                     W * 0.865f, H * 0.80f + dip(3.0));
+    layout.topBar = D2D1::RectF(0.0f, 0.0f, W, H * 0.20f); // 耳区（失效重绘用）
+    return layout;
+}
+
+void JTApp::applyWindowRegion()
+{
+    if (!m_hwnd)
+        return;
+    const bool shaped = catModeActive() && m_panel == Panel::None &&
+                        m_overlay == Overlay::None;
+    if (!shaped) {
+        ::SetWindowRgn(m_hwnd, nullptr, TRUE); // 矩形（经典/最大化/面板）
+        return;
+    }
+    RECT rc = {};
+    ::GetWindowRect(m_hwnd, &rc);
+    const float W = static_cast<float>(rc.right - rc.left);
+    const float H = static_cast<float>(rc.bottom - rc.top);
+    if (W <= 0.0f || H <= 0.0f)
+        return;
+    const Layout cat = computeCatLayout(W, H);
+    RECT face = {static_cast<LONG>(cat.catFace.left),
+                 static_cast<LONG>(cat.catFace.top),
+                 static_cast<LONG>(cat.catFace.right),
+                 static_cast<LONG>(cat.catFace.bottom)};
+    HRGN region = ::CreateEllipticRgnIndirect(&face);
+    auto addEar = [&](const std::array<D2D1_POINT_2F, 3> &ear) {
+        POINT pts[3];
+        for (int i = 0; i < 3; ++i) {
+            pts[i].x = static_cast<LONG>(ear[i].x);
+            pts[i].y = static_cast<LONG>(ear[i].y);
+        }
+        HRGN earRgn = ::CreatePolygonRgn(pts, 3, WINDING);
+        if (region && earRgn)
+            ::CombineRgn(region, region, earRgn, RGN_OR);
+        if (earRgn)
+            ::DeleteObject(earRgn);
+    };
+    addEar(cat.catEarLeft);
+    addEar(cat.catEarRight);
+    if (region)
+        ::SetWindowRgn(m_hwnd, region, TRUE); // 系统接管 region 所有权
+    else
+        ::SetWindowRgn(m_hwnd, nullptr, TRUE);
+}
+
+void JTApp::refreshSearchEditVisibility()
+{
+    if (!m_searchEdit)
+        return;
+    const bool show = !catModeActive() && m_panel == Panel::None &&
+                      m_overlay == Overlay::None;
+    ::ShowWindow(m_searchEdit, show ? SW_SHOW : SW_HIDE);
+    if (show)
+        layoutSearchEdit();
+}
+
+void JTApp::applyUiMode(const std::wstring &mode)
+{
+    m_controller.setUiMode(mode); // 落盘 state.json uiMode
+    m_layout = computeLayout();
+    m_buttons = buildButtons(m_layout);
+    refreshSearchEditVisibility();
+    applyWindowRegion(); // 面板开着时保持矩形，关面板后恢复猫形
+    invalidate();
+}
+
 JTApp::Layout JTApp::computeLayout() const
 {
     Layout layout;
@@ -545,6 +697,8 @@ JTApp::Layout JTApp::computeLayout() const
         ::GetClientRect(m_hwnd, &rc);
     const float width = static_cast<float>(rc.right - rc.left);
     const float height = static_cast<float>(rc.bottom - rc.top);
+    if (catModeActive())
+        return computeCatLayout(width, height);
     layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
 
     const float spacing = dip(m_theme.metrics.spacing);
@@ -646,6 +800,70 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
     std::vector<Button> buttons;
     const float spacing = dip(m_theme.metrics.spacing);
     const float pad = dip(m_theme.metrics.padding);
+
+    if (catModeActive()) {
+        // 猫形按钮：左耳在线搜索 / 右耳设置 / 嘴巴播放控制 /
+        // 左腮 EQ / 右脸侧最小化·最大化·关闭（竖排，保证能关窗）
+        const float W = rectWidth(layout.client);
+        const float H = rectHeight(layout.client);
+        auto add = [&](ButtonId id, D2D1_RECT_F rect, std::wstring label,
+                       bool active = false) {
+            Button b;
+            b.id = id;
+            b.rect = rect;
+            b.label = std::move(label);
+            b.active = active;
+            buttons.push_back(std::move(b));
+        };
+        const float earBtn = dip(54.0);
+        add(ButtonId::OnlineSearch,
+            D2D1::RectF(W * 0.235f - earBtn * 0.5f, H * 0.145f - earBtn * 0.5f,
+                        W * 0.235f + earBtn * 0.5f, H * 0.145f + earBtn * 0.5f),
+            L"在线搜索", m_panel == Panel::OnlineSearch);
+        add(ButtonId::Gear,
+            D2D1::RectF(W * 0.765f - earBtn * 0.5f, H * 0.145f - earBtn * 0.5f,
+                        W * 0.765f + earBtn * 0.5f, H * 0.145f + earBtn * 0.5f),
+            L"⚙", m_panel == Panel::Settings);
+        const float mouthY = H * 0.80f;
+        const float prevW = dip(52.0), playW = dip(66.0), nextW = dip(52.0);
+        const float repeatW = dip(72.0);
+        const float total = prevW + playW + nextW + repeatW + spacing * 3.0f;
+        float x = W * 0.5f - total * 0.5f;
+        auto mouth = [&](ButtonId id, float w, std::wstring label,
+                         bool active = false) {
+            add(id, D2D1::RectF(x, mouthY - dip(22.0), x + w, mouthY + dip(22.0)),
+                std::move(label), active);
+            x += w + spacing;
+        };
+        mouth(ButtonId::Previous, prevW, L"上一首");
+        mouth(ButtonId::PlayPause, playW,
+              m_controller.player()->playing() ? L"暂停" : L"播放",
+              m_controller.player()->playing());
+        mouth(ButtonId::Next, nextW, L"下一首");
+        std::wstring repeatLabel = L"列表循环";
+        if (m_controller.repeatMode() == AppController::RepeatMode::RepeatOne)
+            repeatLabel = L"单曲循环";
+        else if (m_controller.repeatMode() == AppController::RepeatMode::Shuffle)
+            repeatLabel = L"随机播放";
+        mouth(ButtonId::Repeat, repeatW, repeatLabel,
+              m_controller.repeatMode() != AppController::RepeatMode::ListLoop);
+        add(ButtonId::Eq,
+            D2D1::RectF(W * 0.125f, mouthY - dip(20.0), W * 0.125f + dip(62.0),
+                        mouthY + dip(20.0)),
+            m_controller.player()->eqEnabled() ? L"EQ ON" : L"EQ",
+            m_controller.player()->eqEnabled() || m_panel == Panel::Eq);
+        const float capW = dip(38.0);
+        const ButtonId capIds[] = {ButtonId::Minimize, ButtonId::Maximize,
+                                   ButtonId::Close};
+        for (int i = 0; i < 3; ++i) {
+            const float cy = H * (0.38f + i * 0.065f);
+            add(capIds[i],
+                D2D1::RectF(W * 0.885f - capW * 0.5f, cy - capW * 0.5f,
+                            W * 0.885f + capW * 0.5f, cy + capW * 0.5f),
+                L"");
+        }
+        return buttons;
+    }
 
     const ButtonId listIds[] = {ButtonId::AddFiles, ButtonId::AddFolder,
                                 ButtonId::DeleteSelected, ButtonId::ClearPlaylist};
@@ -1007,6 +1225,8 @@ void JTApp::layoutSearchEdit()
     if (!m_hwnd || !m_searchEdit)
         return;
     m_layout = computeLayout();
+    if (catModeActive())
+        ::ShowWindow(m_searchEdit, SW_HIDE); // 猫形无列表搜索框
     const D2D1_RECT_F r = searchEditRect(m_layout);
     const int x = static_cast<int>(r.left);
     const int y = static_cast<int>(r.top);
@@ -1015,8 +1235,9 @@ void JTApp::layoutSearchEdit()
     RECT cur = {};
     ::GetWindowRect(m_searchEdit, &cur);
     ::MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT *>(&cur), 2);
-    if (cur.left != x || cur.top != y || cur.right - cur.left != w ||
-        cur.bottom - cur.top != h) {
+    if (!catModeActive() &&
+        (cur.left != x || cur.top != y || cur.right - cur.left != w ||
+         cur.bottom - cur.top != h)) {
         // 不带 TRUE 重绘：父窗随后全窗 invalidate，子窗单独 Redraw
         ::MoveWindow(m_searchEdit, x, y, w, h, FALSE);
         ::RedrawWindow(m_searchEdit, nullptr, nullptr,
@@ -1150,6 +1371,8 @@ void JTApp::applyResize(UINT width, UINT height)
     layoutSearchEdit();
     layoutPanelEdit();
     clampListScroll();
+    refreshSearchEditVisibility(); // 最大化回经典显示搜索框，还原猫形隐藏
+    applyWindowRegion(); // 缩放/最大化/还原后重算猫形轮廓
     invalidate();
 }
 
@@ -1193,6 +1416,7 @@ void JTApp::onDpiChanged(UINT dpi, const RECT *suggested)
     layoutSearchEdit();
     layoutPanelEdit();
     clampListScroll();
+    applyWindowRegion(); // DPI 变化后重算猫形轮廓
     invalidate();
 }
 
@@ -2165,6 +2389,240 @@ void JTApp::drawButton(const Button &button)
              m_formats.smallCenter.Get(), textColor);
 }
 
+// ---- 猫形模式绘制：大猫脸（双耳入口 / 双眼表 / 歌词 / 胡须频谱 /
+// 嘴巴控制 / 下巴进度）。颜色全部走 Theme token，内耳/鼻子用
+// catInnerEar。窗口轮廓由 SetWindowRgn 裁剪（applyWindowRegion），
+// 这里按同一几何绘制，region 外内容自然不可见。
+void JTApp::drawCatSpectrum(const D2D1_RECT_F &rect)
+{
+    // 胡须区横向频谱带：32 段柱体横贯下脸，峰值帽同经典频谱
+    const float left = rect.left;
+    const float right = rect.right;
+    const float bottom = rect.bottom;
+    const float height = std::max(1.0f, rectHeight(rect));
+    const float bandW = (right - left) / kSpectrumBands;
+    const float barW = std::max(1.0f, bandW * 0.62f);
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        const double value = std::clamp(m_spectrum[i], 0.0, 1.0);
+        const float x = left + i * bandW + (bandW - barW) * 0.5f;
+        if (value > 0.003) {
+            theme::Color color = m_theme.colors.meterLow;
+            if (value >= 0.85)
+                color = m_theme.colors.meterHigh;
+            else if (value >= 0.66)
+                color = m_theme.colors.meterMid;
+            fillRect(D2D1::RectF(x, bottom - static_cast<float>(value) * height,
+                                 x + barW, bottom),
+                     color, 0.85f);
+        }
+        if (m_spectrumPeak[i].peak > 0.01) {
+            const float y = bottom -
+                static_cast<float>(std::clamp(m_spectrumPeak[i].peak, 0.0, 1.0)) *
+                    height;
+            fillRect(D2D1::RectF(x, y - dip(1.0), x + barW, y + dip(1.0)),
+                     m_theme.colors.gold, 0.9f);
+        }
+    }
+    drawLine(left, bottom, right, bottom, m_theme.colors.line,
+             dip(m_theme.metrics.borderWidth), 0.6f);
+}
+
+void JTApp::drawCatProgress(const Layout &layout)
+{
+    // 下巴进度条：横条 seek（命中/拖动复用波形逻辑，waveform 字段映射）
+    const D2D1_RECT_F rect = layout.waveform;
+    const float pad = dip(m_theme.metrics.padding);
+    const float left = rect.left + pad;
+    const float right = rect.right - pad;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    PlayerEngine *player = m_controller.player();
+    const double ratio = player->duration() > 0.0
+        ? std::clamp(player->positionNow() / player->duration(), 0.0, 1.0)
+        : 0.0;
+    fillRoundRect(D2D1::RectF(left, cy - dip(3.0), right, cy + dip(3.0)),
+                  m_theme.colors.waveformUnplayed);
+    if (ratio > 0.0)
+        fillRoundRect(D2D1::RectF(left, cy - dip(3.0),
+                                  left + static_cast<float>(ratio) * (right - left),
+                                  cy + dip(3.0)),
+                      m_theme.colors.signal);
+    const float knobX = left + static_cast<float>(ratio) * (right - left);
+    m_brush->SetColor(toD2D(m_theme.colors.accent));
+    m_renderTarget->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(knobX, cy), dip(7.0), dip(7.0)),
+        m_brush.Get());
+    if (m_waveHoverRatio >= 0.0 && player->duration() > 0.0) {
+        const float hoverX =
+            left + static_cast<float>(m_waveHoverRatio) * (right - left);
+        drawLine(hoverX, rect.top, hoverX, rect.bottom, m_theme.colors.muted,
+                 dip(m_theme.metrics.borderWidth), 0.7f);
+        drawText(formatTime(m_waveHoverRatio * player->duration()),
+                 D2D1::RectF(hoverX - dip(40.0), rect.top - dip(22.0),
+                             hoverX + dip(40.0), rect.top),
+                 m_formats.monoCenter.Get(), m_theme.colors.signal);
+    }
+    drawText(formatTime(player->positionNow()),
+             D2D1::RectF(left, rect.bottom - dip(2.0), left + dip(90.0),
+                         rect.bottom + dip(20.0)),
+             m_formats.monoLeft.Get(), m_theme.colors.signal);
+    drawText(formatTime(player->duration()),
+             D2D1::RectF(right - dip(90.0), rect.bottom - dip(2.0), right,
+                         rect.bottom + dip(20.0)),
+             m_formats.monoRight.Get(), m_theme.colors.muted);
+}
+
+void JTApp::drawCatFace(const Layout &layout,
+                        const std::vector<Button> &buttons)
+{
+    const float W = rectWidth(layout.client);
+    const float H = rectHeight(layout.client);
+    auto fillPolygon = [&](const std::array<D2D1_POINT_2F, 3> &pts,
+                           const theme::Color &color, float alpha) {
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+        if (!m_d2dFactory ||
+            FAILED(m_d2dFactory->CreatePathGeometry(&geometry)))
+            return;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geometry->Open(&sink)))
+            return;
+        sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(pts[1]);
+        sink->AddLine(pts[2]);
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close()))
+            return;
+        m_brush->SetColor(toD2D(color, alpha));
+        m_renderTarget->FillGeometry(geometry.Get(), m_brush.Get());
+        m_brush->SetColor(toD2D(m_theme.colors.gold, 0.8f));
+        m_renderTarget->DrawGeometry(geometry.Get(), m_brush.Get(), dip(2.0));
+    };
+    auto innerEar = [&](const std::array<D2D1_POINT_2F, 3> &ear) {
+        const D2D1_POINT_2F centroid = D2D1::Point2F(
+            (ear[0].x + ear[1].x + ear[2].x) / 3.0f,
+            (ear[0].y + ear[1].y + ear[2].y) / 3.0f);
+        std::array<D2D1_POINT_2F, 3> inner;
+        for (int i = 0; i < 3; ++i)
+            inner[i] = D2D1::Point2F(
+                centroid.x + (ear[i].x - centroid.x) * 0.52f,
+                centroid.y + (ear[i].y - centroid.y) * 0.52f);
+        fillPolygon(inner, m_theme.colors.catInnerEar, 0.9f);
+    };
+
+    // 双耳 + 内耳粉
+    fillPolygon(layout.catEarLeft, m_theme.colors.panel, 1.0f);
+    fillPolygon(layout.catEarRight, m_theme.colors.panel, 1.0f);
+    innerEar(layout.catEarLeft);
+    innerEar(layout.catEarRight);
+    // 圆脸
+    const D2D1_ELLIPSE face = D2D1::Ellipse(
+        D2D1::Point2F((layout.catFace.left + layout.catFace.right) * 0.5f,
+                      (layout.catFace.top + layout.catFace.bottom) * 0.5f),
+        rectWidth(layout.catFace) * 0.5f, rectHeight(layout.catFace) * 0.5f);
+    m_brush->SetColor(toD2D(m_theme.colors.panel));
+    m_renderTarget->FillEllipse(face, m_brush.Get());
+    m_brush->SetColor(toD2D(m_theme.colors.gold, 0.85f));
+    m_renderTarget->DrawEllipse(face, m_brush.Get(), dip(2.0));
+
+    // 额头：正在播放 + 状态（耳间空白）
+    std::wstring now = joinDisplay(m_controller.currentTitle(),
+                                   m_controller.currentArtist(), L" - ");
+    if (now.empty())
+        now = L"JT PLAYER 静听";
+    else if (m_controller.previewActive())
+        now = L"在线试听：" + now;
+    drawText(now,
+             D2D1::RectF(W * 0.30f, H * 0.155f, W * 0.70f, H * 0.205f),
+             m_formats.titleCenter.Get(),
+             m_windowActive ? m_theme.colors.accent : m_theme.colors.muted);
+
+    // 双眼 = L/R 声道表（椭圆剪裁内复用金嗓子表绘制）
+    auto drawEye = [&](const D2D1_RECT_F &eye, int channel) {
+        Microsoft::WRL::ComPtr<ID2D1EllipseGeometry> clip;
+        bool pushed = false;
+        if (m_d2dFactory &&
+            SUCCEEDED(m_d2dFactory->CreateEllipseGeometry(
+                D2D1::Ellipse(
+                    D2D1::Point2F((eye.left + eye.right) * 0.5f,
+                                  (eye.top + eye.bottom) * 0.5f),
+                    rectWidth(eye) * 0.5f, rectHeight(eye) * 0.5f),
+                &clip))) {
+            m_renderTarget->PushLayer(
+                D2D1::LayerParameters(D2D1::InfiniteRect(), clip.Get()),
+                nullptr);
+            pushed = true;
+        }
+        drawPowerMeter(eye, channel);
+        if (pushed)
+            m_renderTarget->PopLayer();
+        m_brush->SetColor(toD2D(m_theme.colors.gold, 0.9f));
+        m_renderTarget->DrawEllipse(
+            D2D1::Ellipse(D2D1::Point2F((eye.left + eye.right) * 0.5f,
+                                        (eye.top + eye.bottom) * 0.5f),
+                          rectWidth(eye) * 0.5f, rectHeight(eye) * 0.5f),
+            m_brush.Get(), dip(2.0));
+    };
+    drawEye(layout.catEyeLeft, 0);
+    drawEye(layout.catEyeRight, 1);
+
+    // 中间歌词（复用经典歌词区绘制，缩小适配）
+    drawLyricsStage(layout);
+
+    // 胡须频谱带 + 两侧胡须线
+    drawCatSpectrum(layout.spectrum);
+    const float noseX = layout.catNose.x;
+    const float noseY = layout.catNose.y;
+    for (int side = -1; side <= 1; side += 2) {
+        for (int i = 0; i < 3; ++i) {
+            const float y0 = layout.spectrum.top + rectHeight(layout.spectrum) *
+                                                       (0.25f + i * 0.25f);
+            drawLine(noseX + side * dip(46.0), y0,
+                     noseX + side * W * 0.40f, y0 + (i - 1) * dip(16.0),
+                     m_theme.colors.ink, dip(1.6), 0.55f);
+        }
+    }
+    // 鼻子（粉三角，嘴巴控制上方）
+    fillPolygon({D2D1::Point2F(noseX - dip(20.0), noseY - dip(10.0)),
+                 D2D1::Point2F(noseX + dip(20.0), noseY - dip(10.0)),
+                 D2D1::Point2F(noseX, noseY + dip(14.0))},
+                m_theme.colors.catInnerEar, 1.0f);
+
+    // 音量（右腮横条，拖动复用经典逻辑）
+    {
+        const D2D1_RECT_F track = layout.volumeTrack;
+        fillRoundRect(track, m_theme.colors.waveformUnplayed);
+        const float volume = static_cast<float>(
+            std::clamp(m_controller.player()->volume(), 0.0, 1.0));
+        D2D1_RECT_F filled = track;
+        filled.right = filled.left + rectWidth(track) * volume;
+        fillRoundRect(filled, m_theme.colors.signal);
+        m_brush->SetColor(toD2D(m_theme.colors.ink));
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(filled.right,
+                                        (track.top + track.bottom) * 0.5f),
+                          dip(7.0), dip(7.0)),
+            m_brush.Get());
+        drawText(L"VOL",
+                 D2D1::RectF(track.left, track.top - dip(24.0), track.right,
+                             track.top - dip(2.0)),
+                 m_formats.monoRight.Get(), m_theme.colors.muted);
+    }
+
+    drawCatProgress(layout);
+    for (const Button &button : buttons)
+        drawButton(button);
+
+    if (!m_notice.empty() && GetTickCount64() < m_noticeUntil) {
+        const float w = dip(300.0);
+        D2D1_RECT_F chip = D2D1::RectF((W - w) * 0.5f, H * 0.215f,
+                                       (W + w) * 0.5f, H * 0.215f + dip(30.0));
+        fillRoundRect(chip, m_theme.colors.panelAlt, 0.96f);
+        strokeRoundRect(chip, m_theme.colors.signal,
+                        dip(m_theme.metrics.borderWidth));
+        drawText(m_notice, chip, m_formats.smallCenter.Get(),
+                 m_theme.colors.signal);
+    }
+}
+
 void JTApp::drawTopBar(const Layout &layout,
                        const std::vector<Button> &buttons)
 {
@@ -2349,8 +2807,14 @@ void JTApp::drawLeftPanel(const Layout &layout)
 
 void JTApp::drawCenterPanel(const Layout &layout)
 {
+    drawLyricsStage(layout);
+    drawVuMeters(layout);
+    drawWaveform(layout);
+}
+
+void JTApp::drawLyricsStage(const Layout &layout)
+{
     const float pad = dip(m_theme.metrics.padding);
-    const float spacing = dip(m_theme.metrics.spacing);
     fillRoundRect(layout.lyricsStage, m_theme.colors.panel);
     strokeRoundRect(layout.lyricsStage, m_theme.colors.line,
                     dip(m_theme.metrics.borderWidth));
@@ -2433,10 +2897,6 @@ void JTApp::drawCenterPanel(const Layout &layout)
         }
     }
     m_renderTarget->PopAxisAlignedClip();
-
-    drawVuMeters(layout);
-    drawWaveform(layout);
-    (void)spacing;
 }
 
 void JTApp::drawRightPanel(const Layout &layout)
@@ -2765,17 +3225,21 @@ void JTApp::onPaint()
             }
         }
         m_renderTarget->Clear(toD2D(m_theme.colors.bg));
-        drawLeftPanel(m_layout);
-        drawCenterPanel(m_layout);
-        drawRightPanel(m_layout);
-        drawTopBar(m_layout, m_buttons);
-        drawBottomBar(m_layout, m_buttons);
-        for (const Button &button : m_buttons) {
-            if (button.id == ButtonId::AddFiles ||
-                button.id == ButtonId::AddFolder ||
-                button.id == ButtonId::DeleteSelected ||
-                button.id == ButtonId::ClearPlaylist)
-                drawButton(button);
+        if (catModeActive()) {
+            drawCatFace(m_layout, m_buttons); // 大猫脸（列表不显示）
+        } else {
+            drawLeftPanel(m_layout);
+            drawCenterPanel(m_layout);
+            drawRightPanel(m_layout);
+            drawTopBar(m_layout, m_buttons);
+            drawBottomBar(m_layout, m_buttons);
+            for (const Button &button : m_buttons) {
+                if (button.id == ButtonId::AddFiles ||
+                    button.id == ButtonId::AddFolder ||
+                    button.id == ButtonId::DeleteSelected ||
+                    button.id == ButtonId::ClearPlaylist)
+                    drawButton(button);
+            }
         }
         // P2-6：DComp 可用且面板内无 EDIT 输入框时，面板/菜单
         // 改画独立浮层（drawOverlayLayer），主层不重复画；
@@ -2859,6 +3323,8 @@ int JTApp::listRowAt(float x, float y)
 
 void JTApp::clampListScroll()
 {
+    if (catModeActive())
+        return; // 猫形不显示列表，滚动位置保持不变
     const float rowH = dip(m_theme.metrics.rowHeight);
     const double contentH = m_controller.playlist()->count() *
                             static_cast<double>(rowH);
@@ -2869,7 +3335,7 @@ void JTApp::clampListScroll()
 
 void JTApp::ensureRowVisible(int row)
 {
-    if (row < 0)
+    if (row < 0 || catModeActive())
         return;
     if (rectHeight(m_layout.list) <= 0.0f)
         m_layout = computeLayout();
@@ -2956,6 +3422,7 @@ void JTApp::openContextMenu(int row, float x, float y)
     m_overlayHover = 0;
     if (m_searchEdit)
         ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在菜单上
+    applyWindowRegion();
     invalidate();
 }
 
@@ -2965,10 +3432,8 @@ void JTApp::closeOverlay()
     m_overlayRow = -1;
     m_overlayHover = 0;
     m_pendingDeleteRows.clear();
-    if (m_searchEdit && m_panel == Panel::None) {
-        ::ShowWindow(m_searchEdit, SW_SHOW);
-        layoutSearchEdit();
-    }
+    refreshSearchEditVisibility();
+    applyWindowRegion();
     invalidate();
 }
 
@@ -3159,6 +3624,7 @@ void JTApp::openProperties(int row)
     m_overlayHover = 0;
     if (m_searchEdit)
         ::ShowWindow(m_searchEdit, SW_HIDE);
+    applyWindowRegion();
     invalidate();
 }
 
@@ -3171,6 +3637,7 @@ void JTApp::requestDeleteSelected()
     m_overlayHover = 0;
     if (m_searchEdit)
         ::ShowWindow(m_searchEdit, SW_HIDE);
+    applyWindowRegion();
     invalidate();
 }
 
@@ -3642,6 +4109,7 @@ void JTApp::openPanel(Panel panel)
         refreshSkinList();
     if (m_searchEdit)
         ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
+    applyWindowRegion(); // 面板打开：临时矩形，面板四角不被猫形裁掉
     layoutPanelEdit();
     if (panel == Panel::OnlineSearch && m_panelEdit)
         ::SetFocus(m_panelEdit); // 打开即输入关键词
@@ -3654,10 +4122,8 @@ void JTApp::closePanel()
     m_panelDragAction = 0;
     m_panelHoverAction = 0;
     layoutPanelEdit(); // 面板关 -> 隐藏面板输入框
-    if (m_searchEdit) {
-        ::ShowWindow(m_searchEdit, SW_SHOW);
-        layoutSearchEdit();
-    }
+    refreshSearchEditVisibility(); // 猫形保持隐藏，经典恢复搜索框
+    applyWindowRegion();           // 关面板恢复猫形轮廓
     invalidate();
 }
 
@@ -3669,7 +4135,7 @@ D2D1_RECT_F JTApp::panelRect() const
                                                              : 700.0);
     const float wantH = dip(m_panel == Panel::Eq ? 440.0
                             : m_panel == Panel::OnlineSearch ? 660.0
-                                                             : 618.0);
+                                                             : 660.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
     const float height = std::min(wantH, std::max(dip(320.0),
@@ -3888,6 +4354,12 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
     add(D2D1::RectF(ctrlX, rowY(8), ctrlX + dip(118.0),
                     rowY(8) + dip(34.0)),
         kPanelCloseToTrayToggle);
+    for (int i = 0; i < 2; ++i) {
+        const float left = ctrlX + i * dip(122.0);
+        add(D2D1::RectF(left, rowY(9), left + dip(114.0),
+                        rowY(9) + dip(34.0)),
+            kPanelUiMode, i);
+    }
     return hits;
 }
 
@@ -4097,9 +4569,9 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
     const wchar_t *const rowLabels[] = {
         L"歌词字号", L"当前行颜色", L"歌词偏移", L"在线歌词",
         L"音量",     L"循环模式",   L"皮肤",     L"均衡器",
-        L"关闭到托盘",
+        L"关闭到托盘", L"界面模式",
     };
-    for (int row = 0; row < 9; ++row) {
+    for (int row = 0; row < 10; ++row) {
         const float y = panel.top + dip(94.0 + row * 42.0);
         drawText(rowLabels[row],
                  D2D1::RectF(panel.left + dip(24.0), y,
@@ -4207,6 +4679,19 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                                  panel.right - dip(24.0), hit.rect.bottom),
                      m_formats.smallLeft.Get(), m_theme.colors.muted);
             break;
+        case kPanelUiMode: {
+            const wchar_t *const labels[] = {L"经典", L"猫形"};
+            const bool current =
+                (m_controller.uiMode() == L"cat") == (hit.arg == 1);
+            drawPanelButton(hit.rect, labels[hit.arg], current,
+                            hovered(hit.action, hit.arg));
+            if (hit.arg == 1)
+                drawText(L"大猫脸异形窗，最大化时恢复经典",
+                         D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                     panel.right - dip(24.0), hit.rect.bottom),
+                         m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
+        }
         case kPanelOpenEq:
             drawPanelButton(hit.rect, L"打开 EQ 面板", false,
                             hovered(hit.action, hit.arg));
@@ -4220,7 +4705,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         }
     }
     // 关于
-    const float aboutY = panel.top + dip(94.0 + 9 * 42.0 + 6.0);
+    const float aboutY = panel.top + dip(94.0 + 10 * 42.0 + 6.0);
     drawLine(panel.left + dip(24.0), aboutY - dip(8.0),
              panel.right - dip(24.0), aboutY - dip(8.0),
              m_theme.colors.line, dip(m_theme.metrics.borderWidth));
@@ -5093,6 +5578,9 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelCloseToTrayToggle:
         m_controller.setCloseToTray(!m_controller.closeToTray());
+        break;
+    case kPanelUiMode:
+        applyUiMode(hit.arg == 1 ? L"cat" : L"classic"); // 立即生效并落盘
         break;
     case kPanelSettingsTab:
         m_settingsTab = hit.arg;
@@ -6198,6 +6686,12 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     static_cast<short>(HIWORD(lp))};
         ::ScreenToClient(hwnd, &pt);
         const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (catModeActive()) {
+            m_controller.player()->setVolume(
+                m_controller.player()->volume() + (delta > 0 ? 0.05 : -0.05));
+            invalidate();
+            return 0;
+        }
         if (contains(m_layout.list, static_cast<float>(pt.x),
                      static_cast<float>(pt.y))) {
             m_listScrollY -= delta / 120.0 * dip(m_theme.metrics.rowHeight) * 3.0;
@@ -6230,6 +6724,22 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (::GetFocus() == m_searchEdit)
             break;
+        if (catModeActive()) {
+            // 猫形无列表：只保留播放/快进快退，列表键不误操作隐藏列表
+            if (wp == VK_SPACE)
+                m_controller.togglePlayPause();
+            else if (wp == VK_LEFT)
+                m_controller.player()->seek(std::max(
+                    0.0, m_controller.player()->positionNow() - 5.0));
+            else if (wp == VK_RIGHT)
+                m_controller.player()->seek(std::min(
+                    m_controller.player()->duration(),
+                    m_controller.player()->positionNow() + 5.0));
+            else
+                return ::DefWindowProcW(hwnd, msg, wp, lp);
+            invalidate();
+            return 0;
+        }
         const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const int count = m_controller.playlist()->count();

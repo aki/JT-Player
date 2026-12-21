@@ -365,6 +365,9 @@ void testAppController()
         app.setLyricsColor(L"#D4A84B");
         app.setLyricsOffsetMs(-500);
         app.setOnlineLyricsEnabled(false);
+        app.setUiMode(L"cat");
+        app.setUiMode(L"bogus"); // 非法值忽略
+        CHECK(app.uiMode() == L"cat");
         app.saveState();
     }
     AppController restored;
@@ -379,6 +382,7 @@ void testAppController()
     CHECK(restored.lyricsColor() == L"#D4A84B");
     CHECK(restored.lyricsOffsetMs() == -500);
     CHECK(!restored.onlineLyricsEnabled());
+    CHECK(restored.uiMode() == L"cat"); // 界面模式落盘恢复
 }
 
 void testSourceEngine()

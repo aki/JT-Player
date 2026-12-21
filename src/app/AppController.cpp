@@ -356,6 +356,16 @@ void AppController::setCloseToTray(bool enabled)
     saveState();
 }
 
+void AppController::setUiMode(const std::wstring &mode)
+{
+    if (mode != L"classic" && mode != L"cat")
+        return;
+    if (m_uiMode == mode)
+        return;
+    m_uiMode = mode;
+    saveState();
+}
+
 void AppController::setDownloadDir(const std::wstring &dir)
 {
     if (dir.empty() || m_downloadDir == dir)
@@ -570,6 +580,7 @@ void AppController::saveState() const
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
     root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
+    root.set(L"uiMode", json::Value(m_uiMode)); // 经典/猫形，Qt 版忽略
     // S0 在线音源（路径+启用状态，顺序即取链顺序）与下载设置
     json::Value sources = json::Value::array();
     for (const auto &source : m_sourceEngine.sources()) {
@@ -643,6 +654,11 @@ void AppController::restoreState()
             m_skinName = skin;
     }
     m_closeToTray = boolField(root, L"closeToTray", false);
+    {
+        const std::wstring mode = stringField(root, L"uiMode");
+        if (mode == L"classic" || mode == L"cat")
+            m_uiMode = mode;
+    }
     {
         std::vector<online::SourceInfo> restored;
         if (const json::Value *arr = root.find(L"sources")) {

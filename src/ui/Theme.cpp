@@ -122,6 +122,7 @@ bool applyJson(Theme &theme, const std::string &jsonUtf8)
     applyColor(colors, L"buttonHover", c.buttonHover);
     applyColor(colors, L"buttonPressed", c.buttonPressed);
     applyColor(colors, L"disabled", c.disabled);
+    applyColor(colors, L"catInnerEar", c.catInnerEar);
 
     const json::Value *fonts = root->find(L"fonts");
     applyString(fonts, L"family", theme.fonts.family);
@@ -192,6 +193,7 @@ std::string toJson(const Theme &theme)
         {L"buttonHover", colorValue(c.buttonHover)},
         {L"buttonPressed", colorValue(c.buttonPressed)},
         {L"disabled", colorValue(c.disabled)},
+        {L"catInnerEar", colorValue(c.catInnerEar)},
     });
     json::Value fonts = json::Value::object({
         {L"family", json::Value::string(theme.fonts.family)},

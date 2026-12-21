@@ -47,6 +47,7 @@ struct Colors {
     Color buttonHover{0x3D, 0xDB, 0xD9, 255};
     Color buttonPressed{0x12, 0x14, 0x1A, 255};
     Color disabled{0x55, 0x5A, 0x64, 255};
+    Color catInnerEar{0xE8, 0x8C, 0xA0, 255}; // 猫形模式内耳/鼻子粉
 };
 
 struct Fonts {

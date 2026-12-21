@@ -60,6 +60,8 @@ public:
     std::wstring skinName() const { return m_skinName; }
     // W5：关闭按钮最小化到托盘（默认关，state.json closeToTray）
     bool closeToTray() const { return m_closeToTray; }
+    // 界面模式：L"classic" 三栏机架 / L"cat" 大猫脸异形窗（state.json uiMode）
+    std::wstring uiMode() const { return m_uiMode; }
     // S0 在线音源引擎（第三方音源脚本管理与取链，不内置音源）
     online::SourceEngine *sourceEngine() { return &m_sourceEngine; }
     const online::SourceEngine *sourceEngine() const { return &m_sourceEngine; }
@@ -85,6 +87,7 @@ public:
     void setOnlineLyricsEnabled(bool enabled);
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void setCloseToTray(bool enabled);
+    void setUiMode(const std::wstring &mode); // 仅 classic/cat，落盘
     void setDownloadDir(const std::wstring &dir);
     void setDownloadQuality(const std::wstring &quality); // 128k/320k/flac/flac24bit
     // 在线试听（S2）：不入播放列表；停止/播完回到试听前的本地曲目与位置
@@ -141,6 +144,7 @@ private:
     bool m_onlineLyricsEnabled = true;
     std::wstring m_skinName = L"default";
     bool m_closeToTray = false;
+    std::wstring m_uiMode = L"classic";
     std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
     std::wstring m_downloadQuality = L"flac";
     // 在线试听状态：进入时记下本地曲目/位置/播放态，停止时恢复
