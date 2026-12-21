@@ -2156,201 +2156,216 @@ void JTApp::drawWaveform(const Layout &layout)
 
 void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 {
-    // Accuphase 金嗓子式宽幅功率表（单声道一只，经典版上下叠放）：
-    // 黑玻璃表窗 + 琥珀背光 + 金色刻度，刻度弧横向拉伸成椭圆，
-    // 尽量铺满长方形表盘；刻度 -60..+3 dB 非线性（右端密）。
+    // Accuphase 金嗓子式功率表（按照片样式）：黑玻璃表窗 + 琥珀背光，
+    // 水平金色直刻度带（两端斜切），数字在带上方、功率刻度在带下方，
+    // 0 附近红色区段；细长指针枢轴在表盘下方，针尖越过数字行；
+    // 下方居中 dB 大字 + PEAK POWER/WATTS 2 OHMS 全文。
+    // 刻度 -60..+3 dB 非线性（右端密），经典双表与猫形眼表共用。
     const theme::Color needleColor = channel == 0 ? m_theme.colors.gold
                                                    : m_theme.colors.ink;
+    const float w = rectWidth(rect);
+    const float h = rectHeight(rect);
+    if (w < dip(120.0) || h < dip(56.0))
+        return;
     fillRoundRect(rect, m_theme.colors.bg);
     // 琥珀背光：自下而上的暗金渐变（分带填充，避免每帧建渐变画刷）
     const int bands = 20;
-    const float bandH = rectHeight(rect) / bands;
+    const float bandStep = h / bands;
     for (int i = 0; i < bands; ++i) {
         const float t = static_cast<float>(i) / (bands - 1); // 0 顶 -> 1 底
-        fillRect(D2D1::RectF(rect.left, rect.top + i * bandH, rect.right,
-                             rect.top + (i + 1) * bandH + 1.0f),
+        fillRect(D2D1::RectF(rect.left, rect.top + i * bandStep, rect.right,
+                             rect.top + (i + 1) * bandStep + 1.0f),
                  m_theme.colors.gold, 0.02f + 0.13f * t * t);
     }
     strokeRoundRect(rect, m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-    // 内框细线（表窗玻璃边缘）
     strokeRect(D2D1::RectF(rect.left + dip(5.0), rect.top + dip(5.0),
                            rect.right - dip(5.0), rect.bottom - dip(5.0)),
                m_theme.colors.gold, dip(1.0), 0.35f);
 
-    const bool narrow = rectWidth(rect) < dip(200.0); // 窄表（防御分支）
     const float cx = (rect.left + rect.right) * 0.5f;
-    // 枢轴上移：表底留出整行给英文小字，枢轴/针尾都不压字
-    const float cy = rect.bottom - dip(30.0);
-    // 椭圆弧：横半径收缩，弧端距左右框留足边距（端点数字 50/+3
-    // 完整显示不贴边），纵半径按表高，扫角 +-66 度，
-    // 弧顶留数字行、弧端落到表盘中下部。
-    const double sweepDeg = 66.0;
-    const double sinSweep = std::sin(sweepDeg * 3.141592653589793 / 180.0);
-    const float arcMargin = narrow ? dip(26.0) : dip(36.0);
-    const float radiusX =
-        (rectWidth(rect) * 0.5f - arcMargin) / static_cast<float>(sinSweep);
-    const float radiusY = cy - rect.top - dip(26.0);
-    if (radiusY < dip(30.0))
-        return;
-    auto meterPoint = [&](double norm, float rx, float ry) {
-        const double theta =
-            (-sweepDeg + 2.0 * sweepDeg * std::clamp(norm, -0.03, 1.03)) *
-            3.141592653589793 / 180.0;
-        return D2D1::Point2F(cx + rx * static_cast<float>(std::sin(theta)),
-                             cy - ry * static_cast<float>(std::cos(theta)));
+    // 刻度横轴：两端留足边距给 - / + 号与端点数字，完整显示不贴边
+    const float inset = std::clamp(w * 0.14f, dip(34.0), dip(54.0));
+    const float scaleLeft = rect.left + inset;
+    const float scaleRight = rect.right - inset;
+    auto scaleX = [&](double norm) {
+        return scaleLeft + static_cast<float>(std::clamp(norm, -0.03, 1.03)) *
+                               (scaleRight - scaleLeft);
     };
-    const double redStart = visual::powerMeterDbToNormalized(0.0);
+    // 纵向布局（按表高比例，经典矮表与猫形眼表都适配）
+    const float numberY = rect.top + h * 0.20f;      // 数字行中心
+    const float stripTop = rect.top + h * 0.34f;     // 金色横条
+    const float stripH = std::max(dip(6.0), h * 0.09f);
+    const float stripBottom = stripTop + stripH;
+    const float powerY = stripBottom + h * 0.12f;    // 功率刻度行中心
+    const float dbY = rect.top + h * 0.74f;          // dB 大字中心
+    const float englishY = rect.top + h * 0.90f;     // 英文行中心
+    // 枢轴在表盘下方（照片式）：指针近竖直、略带倾角
+    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 0.85f);
+    auto radialDir = [&](float x, float y) {
+        const float dx = x - pivot.x;
+        const float dy = y - pivot.y;
+        const float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+        return D2D1::Point2F(dx / len, dy / len);
+    };
 
-    // 刻度弧基线（金色，0..+3 红色区段加粗）
-    const int arcSegments = 96;
-    for (int i = 0; i < arcSegments; ++i) {
-        const double n0 = static_cast<double>(i) / arcSegments;
-        const double n1 = static_cast<double>(i + 1) / arcSegments;
-        const D2D1_POINT_2F p0 = meterPoint(n0, radiusX, radiusY);
-        const D2D1_POINT_2F p1 = meterPoint(n1, radiusX, radiusY);
-        const bool red = n0 >= redStart;
-        drawLine(p0.x, p0.y, p1.x, p1.y,
-                 red ? m_theme.colors.meterHigh : m_theme.colors.gold,
-                 dip(red ? 3.5 : 2.5), red ? 1.0f : 0.85f);
-    }
-    // 主刻度 + 数字（弧外上方）：按照片顺序 - 60 40 30 20 10 5 0 3 +
-    // （-60..+3 dB，数字标绝对值，- / + 号在两端外侧）
+    // 横条背后的暖光晕
+    fillRect(D2D1::RectF(rect.left + dip(10.0), stripTop - h * 0.10f,
+                         rect.right - dip(10.0), stripBottom + h * 0.10f),
+             m_theme.colors.gold, 0.07f);
+
+    // 金色直刻度带：两端斜切的平行四边形（分横带填充，斜边随行偏移）
+    const float stripLeft = std::max(rect.left + dip(9.0), scaleLeft - dip(20.0));
+    const float stripRight =
+        std::min(rect.right - dip(9.0), scaleRight + dip(20.0));
+    const float slant = stripH * 0.9f;
+    auto fillStripSegment = [&](float x0, float x1, const theme::Color &color,
+                                float alpha) {
+        const int rows = 12;
+        for (int i = 0; i < rows; ++i) {
+            const float t0 = static_cast<float>(i) / rows;
+            const float t1 = static_cast<float>(i + 1) / rows;
+            // 斜切：顶边相对底边右移 slant（仿照片两端斜口）
+            const float shift0 = slant * (1.0f - t0);
+            const float shift1 = slant * (1.0f - t1);
+            fillRect(D2D1::RectF(x0 + shift0, stripTop + t0 * stripH,
+                                 x1 + shift1, stripTop + t1 * stripH + 0.5f),
+                     color, alpha);
+        }
+    };
+    fillStripSegment(stripLeft, stripRight - slant, m_theme.colors.gold, 0.92f);
+    // 0 附近红色区段（约 -2..+1.5 dB，仿照片红段位置）
+    const float redLeft = scaleX(visual::powerMeterDbToNormalized(-2.0));
+    const float redRight = scaleX(visual::powerMeterDbToNormalized(1.5));
+    fillStripSegment(redLeft, redRight, m_theme.colors.meterHigh, 0.95f);
+
+    // 主刻度线（斜向：沿枢轴放射方向）+ 数字（横条上方）
+    // 顺序按照片：- 60 40 30 20 10 5 0 3 +
     const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
+    const float tickLen = std::max(dip(10.0), h * 0.13f);
     for (int i = 0; i < 8; ++i) {
         const int db = tickDb[i];
-        const double norm = visual::powerMeterDbToNormalized(db);
-        const bool red = db > 0;
-        const theme::Color color =
-            red ? m_theme.colors.meterHigh : m_theme.colors.gold;
-        const D2D1_POINT_2F inner =
-            meterPoint(norm, radiusX - dip(11.0), radiusY - dip(11.0));
-        const D2D1_POINT_2F outer =
-            meterPoint(norm, radiusX + dip(3.0), radiusY + dip(3.0));
-        drawLine(inner.x, inner.y, outer.x, outer.y, color, dip(2.0));
+        const float x = scaleX(visual::powerMeterDbToNormalized(db));
+        const D2D1_POINT_2F dir = radialDir(x, stripTop);
+        const theme::Color color = db > 0 ? m_theme.colors.meterHigh
+                                          : m_theme.colors.gold;
+        drawLine(x, stripTop, x + dir.x * tickLen, stripTop + dir.y * tickLen,
+                 color, dip(2.0));
+        if (db == -60) {
+            // 照片中 60 处为双刻度线
+            const float x2 = x + dip(5.0);
+            const D2D1_POINT_2F dir2 = radialDir(x2, stripTop);
+            drawLine(x2, stripTop, x2 + dir2.x * tickLen,
+                     stripTop + dir2.y * tickLen, color, dip(2.0));
+        }
         wchar_t buf[16] = {};
         swprintf_s(buf, L"%d", db < 0 ? -db : db);
-        D2D1_POINT_2F labelPos =
-            meterPoint(norm, radiusX, radiusY + dip(16.0));
-        // 弧已收缩，端点数字（60 / 3）中心距框约 36dip，
-        // 钳制只作兜底，保证数字矩形完整落在框内
-        const float labelInset = narrow ? dip(20.0) : dip(24.0);
-        labelPos.x = std::clamp(labelPos.x, rect.left + labelInset,
-                                rect.right - labelInset);
-        labelPos.y = std::max(labelPos.y, rect.top + dip(12.0));
+        const float labelX = x + dir.x * tickLen * 0.55f;
         drawText(buf,
-                 D2D1::RectF(labelPos.x - dip(18.0), labelPos.y - dip(10.0),
-                             labelPos.x + dip(18.0), labelPos.y + dip(10.0)),
-                 narrow ? m_formats.smallCenter.Get()
-                        : m_formats.titleCenter.Get(),
-                 color);
+                 D2D1::RectF(labelX - dip(19.0), numberY - dip(11.0),
+                             labelX + dip(19.0), numberY + dip(11.0)),
+                 m_formats.titleCenter.Get(), color);
     }
-    // 两端符号：- 在 60 左侧、+ 在 3 右侧（仿照片），完整落在框内
+    // 两端符号 - / +
+    drawText(L"-",
+             D2D1::RectF(rect.left + dip(6.0), numberY - dip(11.0),
+                         scaleLeft - dip(16.0), numberY + dip(11.0)),
+             m_formats.titleCenter.Get(), m_theme.colors.gold);
+    drawText(L"+",
+             D2D1::RectF(scaleRight + dip(16.0), numberY - dip(11.0),
+                         rect.right - dip(6.0), numberY + dip(11.0)),
+             m_formats.titleCenter.Get(), m_theme.colors.meterHigh);
+    // 小刻度（主刻度之间，短斜线）
+    const double minorDb[] = {-50, -35, -25, -15, -7.5, -2.5};
+    for (double db : minorDb) {
+        const float x = scaleX(visual::powerMeterDbToNormalized(db));
+        const D2D1_POINT_2F dir = radialDir(x, stripTop);
+        drawLine(x, stripTop, x + dir.x * tickLen * 0.6f,
+                 stripTop + dir.y * tickLen * 0.6f, m_theme.colors.gold,
+                 dip(1.2), 0.7f);
+    }
+    // 红色区段上方斜线（仿照片 0 附近四道红斜纹）
+    const double redTickDb[] = {-2.0, -1.0, 0.0, 1.0};
+    for (double db : redTickDb) {
+        const float x = scaleX(visual::powerMeterDbToNormalized(db));
+        const D2D1_POINT_2F dir = radialDir(x, stripTop);
+        drawLine(x, stripTop, x + dir.x * tickLen * 0.85f,
+                 stripTop + dir.y * tickLen * 0.85f,
+                 m_theme.colors.meterHigh, dip(1.8));
+    }
+
+    // 功率刻度（横条下方）：0.01 0.1 1 10 100 1000 2000 + 小点
+    // 按 0dB=2000W 换算位置，与针位同一映射
     {
-        const D2D1_POINT_2F leftPos =
-            meterPoint(0.0, radiusX, radiusY + dip(16.0));
-        const D2D1_POINT_2F rightPos =
-            meterPoint(1.0, radiusX, radiusY + dip(16.0));
-        drawText(L"-",
-                 D2D1::RectF(rect.left + dip(4.0), leftPos.y - dip(10.0),
-                             rect.left + dip(24.0), leftPos.y + dip(10.0)),
-                 m_formats.titleCenter.Get(), m_theme.colors.gold);
-        drawText(L"+",
-                 D2D1::RectF(rect.right - dip(24.0), rightPos.y - dip(10.0),
-                             rect.right - dip(4.0), rightPos.y + dip(10.0)),
-                 m_formats.titleCenter.Get(), m_theme.colors.meterHigh);
-    }
-    // 功率刻度（弧内下方，仿照片）：0.01 0.1 1 10 100 1000 2000，
-    // 按 0dB=2000W 换算各自 dB 位置，与针位同一映射
-    if (!narrow) {
         const wchar_t *powerLabel[] = {L"0.01", L"0.1", L"1",    L"10",
                                        L"100",  L"1000", L"2000"};
         const double powerDb[] = {-53.0, -43.0, -33.0, -23.0,
                                   -13.0, -3.0,  0.0};
+        // 相邻标签（0.01/0.1、1000/2000）横向很近，标签中心略错开，
+        // 小点仍落在真实刻度位置
+        const float labelShift[] = {-6.0f, 5.0f, 0.0f, 0.0f, 0.0f, -6.0f, 7.0f};
         for (int i = 0; i < 7; ++i) {
-            const double norm = visual::powerMeterDbToNormalized(powerDb[i]);
-            D2D1_POINT_2F powerPos =
-                meterPoint(norm, radiusX - dip(24.0), radiusY - dip(17.0));
-            powerPos.x = std::clamp(powerPos.x, rect.left + dip(24.0),
-                                    rect.right - dip(24.0));
-            // 相邻功率标（0.01/0.1、1000/2000）横向很近，上下错开防重叠
-            powerPos.y += (i % 2 == 0) ? dip(7.0) : -dip(2.0);
+            const float x = scaleX(visual::powerMeterDbToNormalized(powerDb[i]));
+            const float labelX = std::clamp(x + dip(labelShift[i]),
+                                            rect.left + dip(22.0),
+                                            rect.right - dip(22.0));
             drawText(powerLabel[i],
-                     D2D1::RectF(powerPos.x - dip(20.0),
-                                 powerPos.y - dip(8.0),
-                                 powerPos.x + dip(20.0),
-                                 powerPos.y + dip(8.0)),
-                     m_formats.monoCenter.Get(), m_theme.colors.gold, 0.75f);
+                     D2D1::RectF(labelX - dip(21.0), powerY - dip(8.0),
+                                 labelX + dip(21.0), powerY + dip(8.0)),
+                     m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
+            m_brush->SetColor(toD2D(m_theme.colors.gold, 0.8f));
+            m_renderTarget->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(x, powerY + dip(10.0)),
+                              dip(1.6), dip(1.6)),
+                m_brush.Get());
         }
     }
-    // 小刻度（主刻度之间）
-    const double minorDb[] = {-50, -35, -25, -15, -7.5, -2.5, 1.5};
-    for (double db : minorDb) {
-        const double norm = visual::powerMeterDbToNormalized(db);
-        const D2D1_POINT_2F inner =
-            meterPoint(norm, radiusX - dip(7.0), radiusY - dip(7.0));
-        const D2D1_POINT_2F outer = meterPoint(norm, radiusX, radiusY);
-        drawLine(inner.x, inner.y, outer.x, outer.y, m_theme.colors.gold,
-                 dip(1.2), 0.7f);
-    }
 
-    // 底行：左声道标（针色）+ 右仿图英文小字。枢轴已上移，
-    // 底行整行在枢轴/针尾下方，英文全文右对齐完整显示，
-    // 不删减不缩写，也不被针轴遮挡。
+    // 声道标（左上角，针色）
     drawText(channel == 0 ? L"L" : L"R",
-             D2D1::RectF(rect.left + dip(12.0), rect.bottom - dip(24.0),
-                         rect.left + dip(38.0), rect.bottom - dip(2.0)),
+             D2D1::RectF(rect.left + dip(10.0), rect.top + dip(4.0),
+                         rect.left + dip(34.0), rect.top + dip(24.0)),
              m_formats.titleLeft.Get(), needleColor);
-    drawText(L"dB  PEAK POWER/WATTS 2 OHMS",
-             D2D1::RectF(rect.left + dip(44.0), rect.bottom - dip(21.0),
-                         rect.right - dip(12.0), rect.bottom - dip(3.0)),
-             m_formats.smallRight.Get(), m_theme.colors.gold, 0.8f);
+    // 下方居中 dB 大字 + 英文全文（不删减不缩写）
+    drawText(L"dB",
+             D2D1::RectF(cx - dip(40.0), dbY - dip(13.0),
+                         cx + dip(40.0), dbY + dip(13.0)),
+             m_formats.iconCenter.Get(), m_theme.colors.gold);
+    drawText(L"PEAK POWER/WATTS 2 OHMS",
+             D2D1::RectF(rect.left + dip(8.0), englishY - dip(9.0),
+                         rect.right - dip(8.0), englishY + dip(9.0)),
+             m_formats.smallCenter.Get(), m_theme.colors.gold, 0.85f);
 
-    // 峰值保持点（落在弧外侧，针色）
+    // 峰值保持点（横条上方，针色）
     if (m_vuPeak[channel].peak > 0.01) {
         const double peakDb = -40.0 + m_vuPeak[channel].peak * 40.0;
-        const double norm = visual::powerMeterDbToNormalized(peakDb);
-        D2D1_POINT_2F pos =
-            meterPoint(norm, radiusX + dip(8.0), radiusY + dip(8.0));
-        pos.x = std::clamp(pos.x, rect.left + dip(8.0), rect.right - dip(8.0));
+        const float x = scaleX(visual::powerMeterDbToNormalized(peakDb));
         m_brush->SetColor(toD2D(needleColor));
         m_renderTarget->FillEllipse(
-            D2D1::Ellipse(pos, dip(2.5), dip(2.5)), m_brush.Get());
+            D2D1::Ellipse(D2D1::Point2F(x, stripTop - dip(5.0)),
+                          dip(2.5), dip(2.5)),
+            m_brush.Get());
     }
 
-    // 单针：带细影与短尾，针尖越过刻度弧（弧外 5dip，超过主刻度
-    // 外端 +3dip），但不出长方形表框：弧已收缩，端点角度时针尖
-    // 距左右框约 31dip；再钳制到框内 8dip 兜底超大表盘。
+    // 细长指针：枢轴在表盘下方，针尖越过数字行、接近表窗上沿，
+    // 不出长方形表框；带细影（照片式近竖直长针）
     {
         const double norm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
-        D2D1_POINT_2F tip =
-            meterPoint(norm, radiusX + dip(5.0), radiusY + dip(5.0));
+        D2D1_POINT_2F tip = D2D1::Point2F(scaleX(norm), rect.top + h * 0.06f);
         tip.x = std::clamp(tip.x, rect.left + dip(8.0),
                            rect.right - dip(8.0));
-        tip.y = std::max(tip.y, rect.top + dip(8.0));
-        const float dx = tip.x - cx;
-        const float dy = tip.y - cy;
-        const float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
-        // 针尾缩短：最下端在底行英文上方，不压字
-        const D2D1_POINT_2F tail =
-            D2D1::Point2F(cx - dx / len * dip(7.0), cy - dy / len * dip(7.0));
-        drawLine(tail.x + dip(1.5), tail.y + dip(1.5), tip.x + dip(1.5),
-                 tip.y + dip(1.5), m_theme.colors.bg, dip(2.2), 0.55f);
-        drawLine(tail.x, tail.y, tip.x, tip.y, needleColor, dip(2.0));
+        // 针身只画表窗内部分：下端截到表窗底边
+        const float t = (rect.bottom - pivot.y) / (tip.y - pivot.y);
+        const D2D1_POINT_2F base =
+            D2D1::Point2F(pivot.x + (tip.x - pivot.x) * t, rect.bottom);
+        drawLine(base.x + dip(1.5), base.y, tip.x + dip(1.5), tip.y,
+                 m_theme.colors.bg, dip(2.2), 0.55f);
+        drawLine(base.x, base.y, tip.x, tip.y, needleColor, dip(1.8));
     }
-    // 枢轴盖
-    m_brush->SetColor(toD2D(m_theme.colors.gold));
-    m_renderTarget->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(6.0), dip(6.0)),
-        m_brush.Get());
-    m_brush->SetColor(toD2D(m_theme.colors.bg));
-    m_renderTarget->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), dip(2.5), dip(2.5)),
-        m_brush.Get());
 
     // 玻璃反光：斜向半透明高光带（克制，裁剪在表窗内）
     m_renderTarget->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     m_renderTarget->SetTransform(
-        D2D1::Matrix3x2F::Rotation(-18.0f, D2D1::Point2F(cx, cy)));
+        D2D1::Matrix3x2F::Rotation(-18.0f, D2D1::Point2F(cx, dbY)));
     fillRect(D2D1::RectF(cx + dip(30.0), rect.top - dip(40.0),
                          cx + dip(86.0), rect.bottom + dip(10.0)),
              m_theme.colors.ink, 0.045f);
