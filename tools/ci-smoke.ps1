@@ -1,7 +1,11 @@
-# CI smoke test: launch JTPlayer.exe on the Windows runner, maximize its
-# window (full-screen), wait for layout to settle, screenshot.
+# CI smoke test: launch JTPlayer.exe on the Windows runner twice and
+# screenshot both UI modes, stacked into one smoke.png (the workflow only
+# uploads that single file):
+#   stage 1 (top)    classic mode, window maximized (full-screen)
+#   stage 2 (bottom) cat-face mode (state.json uiMode=cat), window centered
+#                    and NOT maximized (maximized falls back to classic)
 # Usage (from repo root): pwsh tools/ci-smoke.ps1 [-Exe dist\JTPlayer.exe] [-Out smoke.png]
-# Exit 0 = process stayed alive and screenshot saved. Non-zero = failure (see log).
+# Exit 0 = both stages stayed alive and the combined screenshot was saved.
 # Note: no sound card on the runner is fine - BASS_Init failure only sets an
 # error state in PlayerEngine, the window still opens. Liveness is what matters.
 param(
@@ -18,8 +22,11 @@ if (-not (Test-Path $Exe)) {
 }
 $exeFull = (Resolve-Path $Exe).Path
 $workDir = Split-Path $exeFull -Parent
+$outFull = Join-Path (Get-Location) $Out
+$tmpClassic = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-classic.png"
+$tmpCat = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-cat.png"
 
-# Native helpers: display-mode change + window maximize via user32.
+# Native helpers: display-mode change, window placement, wallpaper via user32.
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -34,6 +41,25 @@ public static class SmokeNative
 
     [DllImport("user32.dll")]
     public static extern bool IsZoomed(IntPtr hWnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+        int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern int SystemParametersInfo(int action, int param, string value, int flags);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
     public struct DEVMODE
@@ -96,6 +122,87 @@ public static class SmokeNative
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+function Set-UiMode([string]$Mode) {
+    # Merge uiMode into the app state file, keeping any other fields.
+    $dir = Join-Path $env:APPDATA "JT Player\JT Player"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $path = Join-Path $dir "state.json"
+    $state = @{}
+    if (Test-Path $path) {
+        try {
+            $parsed = Get-Content $path -Raw | ConvertFrom-Json
+            foreach ($prop in $parsed.PSObject.Properties) {
+                $state[$prop.Name] = $prop.Value
+            }
+        } catch {
+            Write-Host "::warning::smoke: existing state.json unparsable, rewriting: $_"
+            $state = @{}
+        }
+    }
+    $state["uiMode"] = $Mode
+    $json = $state | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "smoke: state.json uiMode=$Mode ($path)"
+}
+
+function Capture-Screen([string]$Path, [string]$Label) {
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    Write-Host "smoke: [$Label] screen $($bounds.Width)x$($bounds.Height)"
+    if ($bounds.Width -le 0 -or $bounds.Height -le 0) {
+        throw "invalid screen bounds"
+    }
+    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    try {
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+        } finally {
+            $gfx.Dispose()
+        }
+        $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $bmp.Dispose()
+    }
+    $size = (Get-Item $Path).Length
+    Write-Host "smoke: [$Label] screenshot saved $Path ($size bytes, $($bounds.Width)x$($bounds.Height))"
+    if ($size -lt 1024) {
+        Write-Host "::warning::smoke: [$Label] screenshot suspiciously small ($size bytes), screen may be blank"
+    }
+}
+
+function Start-JTPlayer([string]$Label) {
+    Write-Host "smoke: [$Label] launching $exeFull (cwd=$workDir)"
+    $proc = Start-Process -FilePath $exeFull -WorkingDirectory $workDir -PassThru
+    Start-Sleep -Seconds $WaitSeconds
+    $proc.Refresh()
+    if ($proc.HasExited) {
+        throw "[$Label] JTPlayer exited early, exit code $($proc.ExitCode)"
+    }
+    Write-Host "smoke: [$Label] process alive, pid=$($proc.Id), title='$($proc.MainWindowTitle)', handle=$($proc.MainWindowHandle)"
+    if ($proc.MainWindowHandle -eq 0) {
+        Write-Host "::warning::smoke: [$Label] no main window handle yet (may still be starting)"
+        Start-Sleep -Seconds 3
+        $proc.Refresh()
+        if ($proc.HasExited) {
+            throw "[$Label] JTPlayer exited during extra wait, exit code $($proc.ExitCode)"
+        }
+        Write-Host "smoke: [$Label] after extra wait, title='$($proc.MainWindowTitle)', handle=$($proc.MainWindowHandle)"
+    }
+    return $proc
+}
+
+function Close-JTPlayer($Proc, [string]$Label) {
+    if ($null -ne $Proc -and -not $Proc.HasExited) {
+        # Polite close first, force-kill if it lingers.
+        $null = $Proc.CloseMainWindow()
+        if (-not $Proc.WaitForExit(3000)) {
+            Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
+            $null = $Proc.WaitForExit(3000)
+        }
+        Write-Host "smoke: [$Label] process closed"
+    }
+}
+
 # Best effort: enlarge the runner desktop so the maximized window is not
 # cramped at 1024x768. Failure is fine - keep whatever resolution we have.
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -116,81 +223,123 @@ foreach ($mode in @(@(1920, 1080), @(1600, 900))) {
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 Write-Host "smoke: screen $($bounds.Width)x$($bounds.Height)"
 
-Write-Host "smoke: launching $exeFull (cwd=$workDir)"
-$proc = Start-Process -FilePath $exeFull -WorkingDirectory $workDir -PassThru
+# Solid bright desktop background so the cat-face window outline stands out
+# against it in stage 2. Best effort only.
 try {
-    Start-Sleep -Seconds $WaitSeconds
-    $proc.Refresh()
-    if ($proc.HasExited) {
-        Write-Host "::error::smoke: JTPlayer exited early, exit code $($proc.ExitCode)"
-        exit 1
-    }
-    Write-Host "smoke: process alive, pid=$($proc.Id), title='$($proc.MainWindowTitle)', handle=$($proc.MainWindowHandle)"
-    if ($proc.MainWindowHandle -eq 0) {
-        Write-Host "::warning::smoke: no main window handle yet (may still be starting)"
-        Start-Sleep -Seconds 3
-        $proc.Refresh()
-        if ($proc.HasExited) {
-            Write-Host "::error::smoke: JTPlayer exited during extra wait, exit code $($proc.ExitCode)"
-            exit 1
-        }
-        Write-Host "smoke: after extra wait, title='$($proc.MainWindowTitle)', handle=$($proc.MainWindowHandle)"
-    }
-
-    # Maximize so the screenshot shows the full layout, then let the
-    # resize/layout/D2D repaint settle before capturing.
-    if ($proc.MainWindowHandle -ne 0) {
-        $hwnd = $proc.MainWindowHandle
-        $null = [SmokeNative]::ShowWindow($hwnd, 3) # SW_MAXIMIZE
-        $null = [SmokeNative]::SetForegroundWindow($hwnd)
-        Start-Sleep -Milliseconds 1500
-        $proc.Refresh()
-        if ($proc.HasExited) {
-            Write-Host "::error::smoke: JTPlayer exited after maximize, exit code $($proc.ExitCode)"
-            exit 1
-        }
-        Write-Host "smoke: maximized=$([SmokeNative]::IsZoomed($hwnd))"
-    } else {
-        Write-Host "::warning::smoke: still no main window handle, skipping maximize"
-    }
-
-    # Full-screen screenshot via .NET, actual primary screen bounds.
-    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    Write-Host "smoke: screen $($bounds.Width)x$($bounds.Height)"
-    if ($bounds.Width -le 0 -or $bounds.Height -le 0) {
-        Write-Host "::error::smoke: invalid screen bounds"
-        exit 1
-    }
-    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $wallPath = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-wall.bmp"
+    $wall = New-Object System.Drawing.Bitmap(64, 64)
     try {
-        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        $wgfx = [System.Drawing.Graphics]::FromImage($wall)
         try {
-            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $wgfx.Clear([System.Drawing.Color]::FromArgb(0, 150, 170))
         } finally {
-            $gfx.Dispose()
+            $wgfx.Dispose()
         }
-        $outFull = Join-Path (Get-Location) $Out
-        $bmp.Save($outFull, [System.Drawing.Imaging.ImageFormat]::Png)
-        $size = (Get-Item $outFull).Length
-        Write-Host "smoke: screenshot saved $outFull ($size bytes)"
-        if ($size -lt 1024) {
-            Write-Host "::warning::smoke: screenshot suspiciously small ($size bytes), screen may be blank"
-        }
-    } catch {
-        Write-Host "::error::smoke: screenshot failed: $_"
-        exit 1
+        $wall.Save($wallPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
     } finally {
-        $bmp.Dispose()
+        $wall.Dispose()
     }
-} finally {
-    if (-not $proc.HasExited) {
-        # Polite close first, force-kill if it lingers.
-        $null = $proc.CloseMainWindow()
-        if (-not $proc.WaitForExit(3000)) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    # SPI_SETDESKWALLPAPER = 0x0014, SPIF_UPDATEINIFILE|SPIF_SENDCHANGE = 3
+    $rc = [SmokeNative]::SystemParametersInfo(0x0014, 0, $wallPath, 3)
+    Write-Host "smoke: set solid wallpaper rc=$rc"
+    Start-Sleep -Milliseconds 500
+} catch {
+    Write-Host "::warning::smoke: wallpaper change failed (non-blocking): $_"
+}
+
+try {
+    # ---- Stage 1: classic mode, maximized ----
+    Set-UiMode "classic"
+    $proc = Start-JTPlayer "classic"
+    try {
+        if ($proc.MainWindowHandle -ne 0) {
+            $hwnd = $proc.MainWindowHandle
+            $null = [SmokeNative]::ShowWindow($hwnd, 3) # SW_MAXIMIZE
+            $null = [SmokeNative]::SetForegroundWindow($hwnd)
+            Start-Sleep -Milliseconds 1500
+            $proc.Refresh()
+            if ($proc.HasExited) {
+                throw "[classic] JTPlayer exited after maximize, exit code $($proc.ExitCode)"
+            }
+            Write-Host "smoke: [classic] maximized=$([SmokeNative]::IsZoomed($hwnd))"
+        } else {
+            Write-Host "::warning::smoke: [classic] still no main window handle, skipping maximize"
         }
-        Write-Host "smoke: process closed"
+        Capture-Screen $tmpClassic "classic"
+    } finally {
+        Close-JTPlayer $proc "classic"
     }
+
+    # ---- Stage 2: cat-face mode, centered, NOT maximized ----
+    Set-UiMode "cat"
+    $proc = Start-JTPlayer "cat"
+    try {
+        if ($proc.MainWindowHandle -ne 0) {
+            $hwnd = $proc.MainWindowHandle
+            $null = [SmokeNative]::ShowWindow($hwnd, 9) # SW_RESTORE (never maximize: cat falls back to classic)
+            $null = [SmokeNative]::SetForegroundWindow($hwnd)
+            Start-Sleep -Milliseconds 800
+            $rect = New-Object SmokeNative+RECT
+            if ([SmokeNative]::GetWindowRect($hwnd, [ref]$rect)) {
+                $winW = $rect.Right - $rect.Left
+                $winH = $rect.Bottom - $rect.Top
+                $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+                $x = $area.X + [Math]::Max(0, [int](($area.Width - $winW) / 2))
+                $y = $area.Y + [Math]::Max(0, [int](($area.Height - $winH) / 2))
+                # SWP_NOSIZE | SWP_NOZORDER = 0x0001 | 0x0004
+                $null = [SmokeNative]::SetWindowPos($hwnd, [IntPtr]::Zero, $x, $y, 0, 0, 0x0005)
+                Write-Host "smoke: [cat] window ${winW}x${winH} centered at ($x,$y), maximized=$([SmokeNative]::IsZoomed($hwnd))"
+            } else {
+                Write-Host "::warning::smoke: [cat] GetWindowRect failed, skipping centering"
+            }
+            Start-Sleep -Milliseconds 1500
+            $proc.Refresh()
+            if ($proc.HasExited) {
+                throw "[cat] JTPlayer exited before screenshot, exit code $($proc.ExitCode)"
+            }
+        } else {
+            Write-Host "::warning::smoke: [cat] still no main window handle, screenshot may miss the window"
+        }
+        Capture-Screen $tmpCat "cat"
+    } finally {
+        Close-JTPlayer $proc "cat"
+    }
+
+    # ---- Stitch: classic on top, cat below, into the single smoke.png ----
+    $imgClassic = [System.Drawing.Image]::FromFile($tmpClassic)
+    try {
+        $imgCat = [System.Drawing.Image]::FromFile($tmpCat)
+        try {
+            $width = [Math]::Max($imgClassic.Width, $imgCat.Width)
+            $height = $imgClassic.Height + $imgCat.Height
+            $combined = New-Object System.Drawing.Bitmap($width, $height)
+            try {
+                $gfx = [System.Drawing.Graphics]::FromImage($combined)
+                try {
+                    $gfx.Clear([System.Drawing.Color]::Black)
+                    $gfx.DrawImage($imgClassic, 0, 0, $imgClassic.Width, $imgClassic.Height)
+                    $gfx.DrawImage($imgCat, 0, $imgClassic.Height, $imgCat.Width, $imgCat.Height)
+                } finally {
+                    $gfx.Dispose()
+                }
+                $combined.Save($outFull, [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                $combined.Dispose()
+            }
+            Write-Host "smoke: combined ${width}x${height} (classic $($imgClassic.Width)x$($imgClassic.Height) + cat $($imgCat.Width)x$($imgCat.Height))"
+        } finally {
+            $imgCat.Dispose()
+        }
+    } finally {
+        $imgClassic.Dispose()
+    }
+    $size = (Get-Item $outFull).Length
+    Write-Host "smoke: screenshot saved $outFull ($size bytes)"
+} catch {
+    Write-Host "::error::smoke: $_"
+    exit 1
+} finally {
+    Remove-Item $tmpClassic, $tmpCat -Force -ErrorAction SilentlyContinue
 }
 Write-Host "smoke: OK"
 exit 0
