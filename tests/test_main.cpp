@@ -671,7 +671,7 @@ void testUpdater()
           out == rawB);
     // CRC 损坏应拒绝
     std::vector<uint8_t> bad = zip;
-    bad[40] ^= 0xFF; // 第一个条目数据区
+    bad[42] ^= 0xFF; // 第一个条目数据区（本地头30+文件名12）
     CHECK(!updater::extractZip(bad, tempDir(), error));
     // 路径穿越应拒绝（改条目名为 ../evil.txt 需同长：JTPlayer.exe 12 字符）
     std::vector<uint8_t> evil = zip;

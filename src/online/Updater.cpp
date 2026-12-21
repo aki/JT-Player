@@ -517,6 +517,13 @@ bool extractZip(const std::vector<std::uint8_t> &zip,
         }
         const int localNameLen = read16(&zip[localOffset + 26]);
         const int localExtraLen = read16(&zip[localOffset + 28]);
+        if (std::size_t(localOffset) + 30 + localNameLen > n ||
+            std::string(reinterpret_cast<const char *>(
+                            &zip[localOffset + 30]),
+                        std::size_t(localNameLen)) != nameUtf8) {
+            error = L"更新包损坏（本地头条目名不一致）";
+            return false;
+        }
         const std::size_t dataPos =
             std::size_t(localOffset) + 30 + localNameLen + localExtraLen;
         if (dataPos + compSize > n) {
