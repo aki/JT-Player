@@ -150,7 +150,7 @@ private:
     void drawVuMeters(const Layout &layout);
     void drawWaveform(const Layout &layout);
     // Accuphase 式宽幅功率表：单表窗 L/R 双针（金/白）
-    void drawPowerMeter(const D2D1_RECT_F &rect);
+    void drawPowerMeter(const D2D1_RECT_F &rect, int channel);
     void drawSpectrum(const D2D1_RECT_F &rect);
     void drawPanelTitle(const D2D1_RECT_F &rect, const std::wstring &title,
                         const std::wstring &rightText = std::wstring());
