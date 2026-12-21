@@ -242,6 +242,8 @@ add_library(player_engine STATIC
     src/online/SourceEngine.h
     src/online/OnlineSearch.cpp
     src/online/OnlineSearch.h
+    src/online/Updater.cpp
+    src/online/Updater.h
     src/app/AppController.cpp
     src/app/AppController.h
     src/platform/Text.cpp

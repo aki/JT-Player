@@ -32,6 +32,7 @@
 
 #include "app/AppController.h"
 #include "audio/WaveformScanner.h"
+#include "online/Updater.h"
 #include "ui/Theme.h"
 #include "visual/VisualMath.h"
 
@@ -245,6 +246,8 @@ private:
         kPanelOnlineNextPage,
         kPanelOnlineStopPreview,
         kPanelUiMode,         // arg: 0 经典 / 1 猫形
+        kPanelRepoLink,       // 设置底部：GitHub 仓库链接
+        kPanelCheckUpdate,    // 设置底部：检查更新图标
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -270,6 +273,10 @@ private:
     void startNextDownload();
     void importSourceFromUrl();
     void handleOnlineEvent(void *eventPtr);
+    // 在线更新（设置底部链接+图标）：查 Release -> 确认 -> 下载暂存
+    // -> 替换文件 -> 启动新版并退出旧进程；状态行显示在设置底部
+    void checkForUpdate();
+    void handleUpdateEvent(void *eventPtr);
     void chooseDownloadDir();
     void drawPanelButton(const D2D1_RECT_F &rect, const std::wstring &label,
                          bool active, bool hover);
@@ -497,6 +504,10 @@ private:
     int m_downloadIndex = -1;   // 正在下载的结果序号
     int m_downloadPercent = -1; // -1 未知/取链中
     std::wstring m_downloadName;
+    // 在线更新状态（设置面板底部状态行）
+    bool m_updateBusy = false;
+    int m_updatePercent = -1; // 下载进度，-1 非下载阶段
+    std::wstring m_updateStatus;
 
     // W5 状态
     HANDLE m_singleMutex = nullptr;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -20,6 +21,7 @@
 #include "lyrics/OnlineLyrics.h"
 #include "online/OnlineSearch.h"
 #include "online/SourceEngine.h"
+#include "online/Updater.h"
 #include "platform/Json.h"
 #include "platform/Text.h"
 #include "playlist/PlaylistModel.h"
@@ -558,6 +560,129 @@ void testOnlineSearch()
     CHECK(text::readFileBytes(flac, bytes) && bytes.size() > flacData.size());
 }
 
+// 在线更新：版本比较 / Release 解析 / zip 解压（store+deflate/CRC/穿越）
+void testUpdater()
+{
+    CHECK(updater::compareVersions(L"v1.1.0", L"1.0.0") > 0);
+    CHECK(updater::compareVersions(L"1.0.0", L"v1.0.0") == 0);
+    CHECK(updater::compareVersions(L"1.0", L"1.0.1") < 0);
+    CHECK(updater::compareVersions(L"2.0.0-beta", L"1.9.9") > 0);
+    CHECK(updater::crc32(reinterpret_cast<const uint8_t *>("123456789"), 9) ==
+          0xCBF43926u);
+    const std::string release =
+        "{\"tag_name\":\"v1.1.0\",\"assets\":["
+        "{\"name\":\"Source code.zip\",\"browser_download_url\":"
+        "\"https://example.com/src.zip\",\"size\":10},"
+        "{\"name\":\"JT-Player-Win32.zip\",\"browser_download_url\":"
+        "\"https://example.com/JT-Player-Win32.zip\",\"size\":12345}]}";
+    auto info = updater::parseLatestRelease(release, L"1.0.0");
+    CHECK(info.ok && info.hasUpdate && info.version == L"1.1.0");
+    CHECK(info.assetUrl == L"https://example.com/JT-Player-Win32.zip");
+    CHECK(info.assetSize == 12345);
+    auto same = updater::parseLatestRelease(release, L"1.1.0");
+    CHECK(same.ok && !same.hasUpdate);
+    auto noAsset = updater::parseLatestRelease(
+        "{\"tag_name\":\"v2.0.0\",\"assets\":[]}", L"1.0.0");
+    CHECK(noAsset.ok && !noAsset.hasUpdate && !noAsset.message.empty());
+    CHECK(!updater::parseLatestRelease("not json", L"1.0.0").ok);
+
+    // 手工组 zip：a.txt 存 store，skins/b.json 存 deflate（存储块流）
+    auto put16 = [](std::vector<uint8_t> &v, uint32_t x) {
+        v.push_back(uint8_t(x));
+        v.push_back(uint8_t(x >> 8));
+    };
+    auto put32 = [&put16](std::vector<uint8_t> &v, uint32_t x) {
+        put16(v, x);
+        put16(v, x >> 16);
+    };
+    struct Entry {
+        std::string name;
+        int method;
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> comp;
+    };
+    const std::vector<uint8_t> rawA = {'h', 'e', 'l', 'l', 'o'};
+    const std::string jsonText = "{\"name\":\"x\"}";
+    const std::vector<uint8_t> rawB(jsonText.begin(), jsonText.end());
+    std::vector<uint8_t> deflateB = {0x01}; // BFINAL + 存储块
+    put16(deflateB, uint32_t(rawB.size()));
+    put16(deflateB, ~uint32_t(rawB.size()) & 0xFFFF);
+    deflateB.insert(deflateB.end(), rawB.begin(), rawB.end());
+    const std::vector<Entry> entries = {
+        {"JTPlayer.exe", 0, rawA, rawA},
+        {"skins/b.json", 8, rawB, deflateB},
+    };
+    std::vector<uint8_t> zip;
+    std::vector<uint32_t> offsets;
+    for (const Entry &e : entries) {
+        offsets.push_back(uint32_t(zip.size()));
+        put32(zip, 0x04034b50);
+        put16(zip, 20);
+        put16(zip, 0);
+        put16(zip, uint32_t(e.method));
+        put16(zip, 0);
+        put16(zip, 0);
+        put32(zip, updater::crc32(e.raw.data(), e.raw.size()));
+        put32(zip, uint32_t(e.comp.size()));
+        put32(zip, uint32_t(e.raw.size()));
+        put16(zip, uint32_t(e.name.size()));
+        put16(zip, 0);
+        zip.insert(zip.end(), e.name.begin(), e.name.end());
+        zip.insert(zip.end(), e.comp.begin(), e.comp.end());
+    }
+    const uint32_t cdStart = uint32_t(zip.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const Entry &e = entries[i];
+        put32(zip, 0x02014b50);
+        put16(zip, 20);
+        put16(zip, 20);
+        put16(zip, 0);
+        put16(zip, uint32_t(e.method));
+        put16(zip, 0);
+        put16(zip, 0);
+        put32(zip, updater::crc32(e.raw.data(), e.raw.size()));
+        put32(zip, uint32_t(e.comp.size()));
+        put32(zip, uint32_t(e.raw.size()));
+        put16(zip, uint32_t(e.name.size()));
+        put16(zip, 0);
+        put16(zip, 0);
+        put16(zip, 0);
+        put16(zip, 0);
+        put32(zip, 0);
+        put32(zip, offsets[i]);
+        zip.insert(zip.end(), e.name.begin(), e.name.end());
+    }
+    const uint32_t cdSize = uint32_t(zip.size()) - cdStart;
+    put32(zip, 0x06054b50);
+    put16(zip, 0);
+    put16(zip, 0);
+    put16(zip, uint32_t(entries.size()));
+    put16(zip, uint32_t(entries.size()));
+    put32(zip, cdSize);
+    put32(zip, cdStart);
+    put16(zip, 0);
+    const std::wstring dir = tempDir();
+    std::wstring error;
+    CHECK(updater::extractZip(zip, dir, error));
+    std::vector<uint8_t> out;
+    CHECK(text::readFileBytes(text::joinPath(dir, L"JTPlayer.exe"), out) &&
+          out == rawA);
+    CHECK(text::readFileBytes(text::joinPath(dir, L"skins/b.json"), out) &&
+          out == rawB);
+    // CRC 损坏应拒绝
+    std::vector<uint8_t> bad = zip;
+    bad[40] ^= 0xFF; // 第一个条目数据区
+    CHECK(!updater::extractZip(bad, tempDir(), error));
+    // 路径穿越应拒绝（改条目名为 ../evil.txt 需同长：JTPlayer.exe 12 字符）
+    std::vector<uint8_t> evil = zip;
+    const std::string evilName = "../evil.txt";
+    for (size_t i = 0; i + evilName.size() <= evil.size(); ++i) {
+        if (std::memcmp(&evil[i], "JTPlayer.exe", 12) == 0)
+            std::memcpy(&evil[i], evilName.data(), evilName.size());
+    }
+    CHECK(!updater::extractZip(evil, tempDir(), error));
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t *argv[])
@@ -575,6 +700,7 @@ int wmain(int argc, wchar_t *argv[])
     testAppController();
     testSourceEngine();
     testOnlineSearch();
+    testUpdater();
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

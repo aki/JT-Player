@@ -61,6 +61,7 @@ constexpr int kSpectrumBands = 32;
 constexpr UINT kTrayMsg = WM_APP + 2;
 constexpr UINT kOnlineEventMsg = WM_APP + 3; // 在线搜索/试听/下载后台结果
 constexpr UINT kCoverReadyMsg = WM_APP + 4; // 封面后台解码完成（P1-2）
+constexpr UINT kUpdateEventMsg = WM_APP + 5; // 在线更新后台结果
 constexpr int kPanelEditId = 1002;
 constexpr UINT kTrayIconId = 1;
 constexpr ULONG_PTR kCopyDataMagic = 0x4A54504C; // 'JTPL' 单实例转发标记
@@ -105,6 +106,21 @@ struct OnlineEvent {
     bool ok = false;
     std::wstring url;    // 试听直链
     std::wstring text;   // 错误/提示/下载完成路径
+};
+
+// 在线更新后台事件：工作线程 new 后 PostMessage，UI 线程处理并 delete
+struct UpdateEvent {
+    enum Kind {
+        Checked,    // 查 Release 完成
+        Progress,   // 下载进度
+        Staged,     // 下载+解压暂存完成
+        Applied,    // 文件替换完成（成功则重启）
+    } kind = Checked;
+    int percent = -1;
+    updater::ReleaseInfo release;
+    updater::StageResult stage;
+    bool ok = false;
+    std::wstring text;
 };
 
 D2D1_COLOR_F toD2D(const theme::Color &c, float alpha = 1.0f)
@@ -187,20 +203,40 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     // （WM_COPYDATA）并唤醒其窗口后退出；转发失败（已有实例异常）时
     // 继续正常启动，避免双击文件打不开。
     std::vector<std::wstring> commandPaths;
+    bool updatedRestart = false; // 在线更新后新版拉起：等旧进程退出
     {
         int argc = 0;
         LPWSTR *argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
         if (argv) {
-            for (int i = 1; i < argc; ++i)
-                commandPaths.emplace_back(argv[i]);
+            for (int i = 1; i < argc; ++i) {
+                if (std::wstring(argv[i]) == L"--jt-updated")
+                    updatedRestart = true;
+                else
+                    commandPaths.emplace_back(argv[i]);
+            }
             ::LocalFree(argv);
         }
     }
     m_singleMutex = ::CreateMutexW(nullptr, FALSE, kSingleMutexName);
     if (m_singleMutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (forwardToExistingInstance(commandPaths))
+        if (updatedRestart) {
+            // 旧进程正在退出：等它释放互斥体再接管，不转发不退出；
+            // 超时（旧进程卡死）则继续正常启动，避免更新后打不开
+            for (int i = 0; i < 50; ++i) {
+                ::CloseHandle(m_singleMutex);
+                ::Sleep(200);
+                m_singleMutex =
+                    ::CreateMutexW(nullptr, FALSE, kSingleMutexName);
+                if (!m_singleMutex ||
+                    ::GetLastError() != ERROR_ALREADY_EXISTS)
+                    break;
+            }
+        } else if (forwardToExistingInstance(commandPaths)) {
             return 0;
+        }
     }
+    // 清理上次在线更新遗留的旧文件备份（运行中删不掉的那批）
+    updater::cleanupOldFiles(exeDir());
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     wchar_t exePath[MAX_PATH] = {};
@@ -4221,7 +4257,7 @@ D2D1_RECT_F JTApp::panelRect() const
                                                              : 700.0);
     const float wantH = dip(m_panel == Panel::Eq ? 440.0
                             : m_panel == Panel::OnlineSearch ? 660.0
-                                                             : 660.0);
+                                                             : 700.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
     const float height = std::min(wantH, std::max(dip(320.0),
@@ -4446,6 +4482,13 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                         rowY(9) + dip(34.0)),
             kPanelUiMode, i);
     }
+    // 最下方：GitHub 仓库链接 + 检查更新图标（关于区下方一行）
+    const float repoY = panel.top + dip(94.0 + 10 * 42.0 + 6.0 + 88.0);
+    add(D2D1::RectF(ctrlX, repoY, ctrlX + dip(300.0), repoY + dip(34.0)),
+        kPanelRepoLink);
+    add(D2D1::RectF(ctrlX + dip(312.0), repoY, ctrlX + dip(348.0),
+                    repoY + dip(34.0)),
+        kPanelCheckUpdate);
     return hits;
 }
 
@@ -4812,6 +4855,70 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
              D2D1::RectF(panel.left + dip(150.0), aboutY + dip(56.0),
                          panel.right - dip(24.0), aboutY + dip(84.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
+    // 最下方：GitHub 仓库链接 + 检查更新图标 + 更新状态
+    const float repoY = aboutY + dip(88.0);
+    drawText(L"GitHub",
+             D2D1::RectF(panel.left + dip(24.0), repoY,
+                         panel.left + dip(140.0), repoY + dip(34.0)),
+             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    for (const PanelHit &hit : m_panelHits) {
+        if (hit.action == kPanelRepoLink) {
+            const bool hover = hovered(hit.action, hit.arg);
+            drawText(updater::repoUrl(), hit.rect,
+                     m_formats.smallLeft.Get(), m_theme.colors.signal,
+                     hover ? 1.0f : 0.85f);
+            if (hover) // 悬停下划线
+                drawLine(hit.rect.left, hit.rect.bottom - dip(6.0),
+                         hit.rect.left + dip(252.0),
+                         hit.rect.bottom - dip(6.0), m_theme.colors.signal,
+                         dip(m_theme.metrics.borderWidth));
+        } else if (hit.action == kPanelCheckUpdate) {
+            const bool hover = hovered(hit.action, hit.arg);
+            fillRoundRect(hit.rect, m_theme.colors.panelAlt);
+            strokeRoundRect(hit.rect,
+                            hover ? m_theme.colors.buttonHover
+                                  : m_theme.colors.line,
+                            dip(m_theme.metrics.borderWidth));
+            // 更新图标：270° 圆弧 + 箭头（自绘，不依赖字体字形）
+            const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+            const float cy = (hit.rect.top + hit.rect.bottom) * 0.5f;
+            const float r = dip(8.0);
+            const theme::Color iconColor =
+                m_updateBusy ? m_theme.colors.muted : m_theme.colors.signal;
+            Microsoft::WRL::ComPtr<ID2D1PathGeometry> arc;
+            if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&arc))) {
+                Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(arc->Open(&sink))) {
+                    // 从正上方起顺时针 270°，缺口在右上，箭头指右下
+                    sink->BeginFigure(D2D1::Point2F(cx, cy - r),
+                                      D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddArc(D2D1::ArcSegment(
+                        D2D1::Point2F(cx + r, cy), D2D1::SizeF(r, r), 0.0f,
+                        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        D2D1_ARC_SIZE_LARGE));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                    m_brush->SetColor(toD2D(iconColor));
+                    m_renderTarget->DrawGeometry(arc.Get(), m_brush.Get(),
+                                                 dip(2.0));
+                }
+            }
+            // 箭头：弧线末端（右点，顺时针到达时朝上）的折线箭头
+            drawLine(cx + r - dip(5.0), cy + dip(1.0), cx + r,
+                     cy - dip(5.0), iconColor, dip(2.0));
+            drawLine(cx + r + dip(5.0), cy + dip(1.0), cx + r,
+                     cy - dip(5.0), iconColor, dip(2.0));
+        }
+    }
+    if (!m_updateStatus.empty()) {
+        std::wstring status = m_updateStatus;
+        if (m_updatePercent >= 0)
+            status += L" " + std::to_wstring(m_updatePercent) + L"%";
+        drawText(status,
+                 D2D1::RectF(panel.left + dip(150.0), repoY + dip(34.0),
+                             panel.right - dip(24.0), repoY + dip(60.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+    }
 }
 
 
@@ -5563,6 +5670,125 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     invalidate();
 }
 
+void JTApp::checkForUpdate()
+{
+    if (m_updateBusy)
+        return;
+    m_updateBusy = true;
+    m_updatePercent = -1;
+    m_updateStatus = L"正在检查更新…";
+    const HWND hwnd = m_hwnd;
+    updater::checkAsync(
+        JT_WIDEN(JT_PLAYER_VERSION),
+        [hwnd](updater::ReleaseInfo info) {
+            auto *event = new UpdateEvent();
+            event->kind = UpdateEvent::Checked;
+            event->release = std::move(info);
+            if (!::PostMessageW(hwnd, kUpdateEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+    invalidate();
+}
+
+void JTApp::handleUpdateEvent(void *eventPtr)
+{
+    std::unique_ptr<UpdateEvent> event(
+        static_cast<UpdateEvent *>(eventPtr));
+    const HWND hwnd = m_hwnd;
+    switch (event->kind) {
+    case UpdateEvent::Checked: {
+        if (!event->release.hasUpdate) {
+            // 已是最新 / 尚无 Release / 网络失败：状态行明确提示
+            m_updateBusy = false;
+            m_updateStatus = event->release.message;
+            break;
+        }
+        const updater::ReleaseInfo release = event->release;
+        m_updateStatus = release.message;
+        invalidate();
+        const std::wstring prompt =
+            L"发现新版 v" + release.version + L"（当前 v" +
+            JT_WIDEN(JT_PLAYER_VERSION) +
+            L"）。\n下载更新包并安装？完成后自动重启播放器。";
+        if (::MessageBoxW(m_hwnd, prompt.c_str(), L"JT Player 在线更新",
+                          MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            m_updateBusy = false;
+            m_updateStatus = release.message + L"，已取消更新";
+            break;
+        }
+        m_updateStatus = L"正在下载更新包 v" + release.version + L"…";
+        m_updatePercent = 0;
+        updater::downloadAndStageAsync(
+            release,
+            [hwnd](std::int64_t done, std::int64_t total) {
+                auto *progress = new UpdateEvent();
+                progress->kind = UpdateEvent::Progress;
+                progress->percent =
+                    total > 0 ? int(done * 100 / total) : -1;
+                if (!::PostMessageW(hwnd, kUpdateEventMsg, 0,
+                                    reinterpret_cast<LPARAM>(progress)))
+                    delete progress;
+            },
+            [hwnd](updater::StageResult stage) {
+                auto *done = new UpdateEvent();
+                done->kind = UpdateEvent::Staged;
+                done->stage = std::move(stage);
+                if (!::PostMessageW(hwnd, kUpdateEventMsg, 0,
+                                    reinterpret_cast<LPARAM>(done)))
+                    delete done;
+            });
+        break;
+    }
+    case UpdateEvent::Progress:
+        m_updatePercent = event->percent;
+        break;
+    case UpdateEvent::Staged: {
+        m_updatePercent = -1;
+        if (!event->stage.ok) {
+            m_updateBusy = false;
+            m_updateStatus = event->stage.message;
+            break;
+        }
+        m_updateStatus = L"下载完成，正在安装…";
+        const std::wstring stagedDir = event->stage.stagedDir;
+        const std::wstring dir = exeDir();
+        std::thread([hwnd, stagedDir, dir] {
+            auto *applied = new UpdateEvent();
+            applied->kind = UpdateEvent::Applied;
+            std::wstring error;
+            applied->ok =
+                updater::applyStagedUpdate(stagedDir, dir, error);
+            applied->text = error;
+            if (!::PostMessageW(hwnd, kUpdateEventMsg, 0,
+                                reinterpret_cast<LPARAM>(applied)))
+                delete applied;
+        }).detach();
+        break;
+    }
+    case UpdateEvent::Applied: {
+        m_updateBusy = false;
+        if (!event->ok) {
+            m_updateStatus = L"更新失败：" + event->text +
+                             L"（现有版本不受影响）";
+            break;
+        }
+        m_updateStatus = L"更新完成，正在重启…";
+        // 启动新版（带标记等旧进程释放单实例互斥体），再退出旧进程；
+        // WM_DESTROY 里 saveState，播放位置/设置不丢
+        wchar_t exePath[MAX_PATH] = {};
+        if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            ::ShellExecuteW(nullptr, L"open", exePath, L"--jt-updated",
+                            exeDir().c_str(), SW_SHOWNORMAL);
+        }
+        m_exiting = true; // 绕过关闭到托盘
+        ::DestroyWindow(m_hwnd);
+        return;
+    }
+    }
+    invalidate();
+}
+
 bool JTApp::panelMouseDown(float x, float y)
 {
     m_layout = computeLayout();
@@ -5667,6 +5893,13 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelUiMode:
         applyUiMode(hit.arg == 1 ? L"cat" : L"classic"); // 立即生效并落盘
+        break;
+    case kPanelRepoLink:
+        ::ShellExecuteW(m_hwnd, L"open", updater::repoUrl(), nullptr,
+                        nullptr, SW_SHOWNORMAL);
+        break;
+    case kPanelCheckUpdate:
+        checkForUpdate();
         break;
     case kPanelSettingsTab:
         m_settingsTab = hit.arg;
@@ -6265,6 +6498,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case kCoverReadyMsg:
         handleCoverReady(reinterpret_cast<void *>(lp));
+        return 0;
+    case kUpdateEventMsg:
+        handleUpdateEvent(reinterpret_cast<void *>(lp));
         return 0;
     case kTrayMsg:
         if (lp == WM_LBUTTONDBLCLK) {
