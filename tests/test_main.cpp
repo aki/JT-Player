@@ -302,6 +302,7 @@ void testEqAndVisual()
     CHECK_NEAR(needle.angle, 0.7, 0.01);
     // 功率表刻度映射：端点、刻度点、单调
     CHECK_NEAR(visual::powerMeterDbToNormalized(-60.0), 0.0, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-40.0), 0.16, 1e-9);
     CHECK_NEAR(visual::powerMeterDbToNormalized(0.0), 0.88, 1e-9);
     CHECK_NEAR(visual::powerMeterDbToNormalized(3.0), 1.0, 1e-9);
     CHECK(visual::powerMeterDbToNormalized(-20.0) <

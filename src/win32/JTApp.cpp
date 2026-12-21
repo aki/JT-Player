@@ -1900,10 +1900,10 @@ void JTApp::updateMeters(double dtSeconds)
         }
         m_vuPeak[ch].update(m_vuLevel[ch], playing ? 30 : 0,
                             playing ? 0.008 : 0.05);
-        // 功率表量程 -50..+3 dB 非线性刻度（与绘制端同一映射）
+        // 功率表量程 -60..+3 dB 非线性刻度（与绘制端同一映射）
         const double needleTarget = playing
             ? visual::powerMeterDbToNormalized(
-                  visual::levelToDb(levels[ch], -50.0))
+                  visual::levelToDb(levels[ch], -60.0))
             : 0.0;
         m_needle[ch].step(needleTarget, dt);
     }
@@ -2158,7 +2158,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 {
     // Accuphase 金嗓子式宽幅功率表（单声道一只，经典版上下叠放）：
     // 黑玻璃表窗 + 琥珀背光 + 金色刻度，刻度弧横向拉伸成椭圆，
-    // 尽量铺满长方形表盘；刻度 -50..+3 dB 非线性（右端密）。
+    // 尽量铺满长方形表盘；刻度 -60..+3 dB 非线性（右端密）。
     const theme::Color needleColor = channel == 0 ? m_theme.colors.gold
                                                    : m_theme.colors.ink;
     fillRoundRect(rect, m_theme.colors.bg);
@@ -2179,14 +2179,17 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 
     const bool narrow = rectWidth(rect) < dip(200.0); // 窄表（防御分支）
     const float cx = (rect.left + rect.right) * 0.5f;
-    const float cy = rect.bottom - dip(13.0); // 枢轴（底部中心）
-    // 椭圆弧：横半径按表宽拉满（端点贴近左右内框），纵半径按表高，
-    // 扫角 +-66 度，弧顶留数字行、弧端落到表盘中下部。
+    // 枢轴上移：表底留出整行给英文小字，枢轴/针尾都不压字
+    const float cy = rect.bottom - dip(30.0);
+    // 椭圆弧：横半径收缩，弧端距左右框留足边距（端点数字 50/+3
+    // 完整显示不贴边），纵半径按表高，扫角 +-66 度，
+    // 弧顶留数字行、弧端落到表盘中下部。
     const double sweepDeg = 66.0;
     const double sinSweep = std::sin(sweepDeg * 3.141592653589793 / 180.0);
+    const float arcMargin = narrow ? dip(26.0) : dip(36.0);
     const float radiusX =
-        (rectWidth(rect) * 0.5f - dip(15.0)) / static_cast<float>(sinSweep);
-    const float radiusY = cy - rect.top - dip(30.0);
+        (rectWidth(rect) * 0.5f - arcMargin) / static_cast<float>(sinSweep);
+    const float radiusY = cy - rect.top - dip(26.0);
     if (radiusY < dip(30.0))
         return;
     auto meterPoint = [&](double norm, float rx, float ry) {
@@ -2210,14 +2213,13 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                  red ? m_theme.colors.meterHigh : m_theme.colors.gold,
                  dip(red ? 3.5 : 2.5), red ? 1.0f : 0.85f);
     }
-    // 主刻度 + 数字（弧外上方）+ 功率标（弧内下方，仿图 0..200W）
-    const int tickDb[] = {-50, -40, -30, -20, -10, -5, 0, 3};
-    const wchar_t *powerLabel[] = {L"0",    L"0.001", L"0.01", L"0.1",
-                                   L"1",    L"10",    L"100",  L"200"};
+    // 主刻度 + 数字（弧外上方）：按照片顺序 - 60 40 30 20 10 5 0 3 +
+    // （-60..+3 dB，数字标绝对值，- / + 号在两端外侧）
+    const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
     for (int i = 0; i < 8; ++i) {
         const int db = tickDb[i];
         const double norm = visual::powerMeterDbToNormalized(db);
-        const bool red = db >= 0;
+        const bool red = db > 0;
         const theme::Color color =
             red ? m_theme.colors.meterHigh : m_theme.colors.gold;
         const D2D1_POINT_2F inner =
@@ -2226,15 +2228,12 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
             meterPoint(norm, radiusX + dip(3.0), radiusY + dip(3.0));
         drawLine(inner.x, inner.y, outer.x, outer.y, color, dip(2.0));
         wchar_t buf[16] = {};
-        if (db > 0)
-            swprintf_s(buf, L"+%d", db);
-        else
-            swprintf_s(buf, L"%d", -db); // 仿图只标绝对值，左端为 -50
+        swprintf_s(buf, L"%d", db < 0 ? -db : db);
         D2D1_POINT_2F labelPos =
             meterPoint(norm, radiusX, radiusY + dip(16.0));
-        // 端点数字（50 / +3）向内挪，避免被内框切/贴右边缘；弧不变
-        const float labelInset = narrow ? dip(13.0)
-            : (i == 0 || i == 7) ? dip(26.0) : dip(17.0);
+        // 弧已收缩，端点数字（60 / 3）中心距框约 36dip，
+        // 钳制只作兜底，保证数字矩形完整落在框内
+        const float labelInset = narrow ? dip(20.0) : dip(24.0);
         labelPos.x = std::clamp(labelPos.x, rect.left + labelInset,
                                 rect.right - labelInset);
         labelPos.y = std::max(labelPos.y, rect.top + dip(12.0));
@@ -2244,20 +2243,47 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                  narrow ? m_formats.smallCenter.Get()
                         : m_formats.titleCenter.Get(),
                  color);
-        if (narrow)
-            continue;
-        D2D1_POINT_2F powerPos =
-            meterPoint(norm, radiusX - dip(24.0), radiusY - dip(17.0));
-        // 左端功率标 0 内移，不被静止针/内框压住
-        powerPos.x = std::clamp(powerPos.x, rect.left + dip(24.0),
-                                rect.right - dip(24.0));
-        drawText(powerLabel[i],
-                 D2D1::RectF(powerPos.x - dip(20.0), powerPos.y - dip(8.0),
-                             powerPos.x + dip(20.0), powerPos.y + dip(8.0)),
-                 m_formats.monoCenter.Get(), m_theme.colors.gold, 0.75f);
+    }
+    // 两端符号：- 在 60 左侧、+ 在 3 右侧（仿照片），完整落在框内
+    {
+        const D2D1_POINT_2F leftPos =
+            meterPoint(0.0, radiusX, radiusY + dip(16.0));
+        const D2D1_POINT_2F rightPos =
+            meterPoint(1.0, radiusX, radiusY + dip(16.0));
+        drawText(L"-",
+                 D2D1::RectF(rect.left + dip(4.0), leftPos.y - dip(10.0),
+                             rect.left + dip(24.0), leftPos.y + dip(10.0)),
+                 m_formats.titleCenter.Get(), m_theme.colors.gold);
+        drawText(L"+",
+                 D2D1::RectF(rect.right - dip(24.0), rightPos.y - dip(10.0),
+                             rect.right - dip(4.0), rightPos.y + dip(10.0)),
+                 m_formats.titleCenter.Get(), m_theme.colors.meterHigh);
+    }
+    // 功率刻度（弧内下方，仿照片）：0.01 0.1 1 10 100 1000 2000，
+    // 按 0dB=2000W 换算各自 dB 位置，与针位同一映射
+    if (!narrow) {
+        const wchar_t *powerLabel[] = {L"0.01", L"0.1", L"1",    L"10",
+                                       L"100",  L"1000", L"2000"};
+        const double powerDb[] = {-53.0, -43.0, -33.0, -23.0,
+                                  -13.0, -3.0,  0.0};
+        for (int i = 0; i < 7; ++i) {
+            const double norm = visual::powerMeterDbToNormalized(powerDb[i]);
+            D2D1_POINT_2F powerPos =
+                meterPoint(norm, radiusX - dip(24.0), radiusY - dip(17.0));
+            powerPos.x = std::clamp(powerPos.x, rect.left + dip(24.0),
+                                    rect.right - dip(24.0));
+            // 相邻功率标（0.01/0.1、1000/2000）横向很近，上下错开防重叠
+            powerPos.y += (i % 2 == 0) ? dip(7.0) : -dip(2.0);
+            drawText(powerLabel[i],
+                     D2D1::RectF(powerPos.x - dip(20.0),
+                                 powerPos.y - dip(8.0),
+                                 powerPos.x + dip(20.0),
+                                 powerPos.y + dip(8.0)),
+                     m_formats.monoCenter.Get(), m_theme.colors.gold, 0.75f);
+        }
     }
     // 小刻度（主刻度之间）
-    const double minorDb[] = {-45, -35, -25, -15, -7.5, -2.5, 1.5};
+    const double minorDb[] = {-50, -35, -25, -15, -7.5, -2.5, 1.5};
     for (double db : minorDb) {
         const double norm = visual::powerMeterDbToNormalized(db);
         const D2D1_POINT_2F inner =
@@ -2266,28 +2292,18 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         drawLine(inner.x, inner.y, outer.x, outer.y, m_theme.colors.gold,
                  dip(1.2), 0.7f);
     }
-    if (!narrow)
-        drawText(L"W", D2D1::RectF(rect.right - dip(36.0), rect.top + dip(26.0),
-                               rect.right - dip(12.0), rect.top + dip(42.0)),
-             m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
 
-    // 底行：左声道标（针色），右仿图小字（两表各一份不挤）
+    // 底行：左声道标（针色）+ 右仿图英文小字。枢轴已上移，
+    // 底行整行在枢轴/针尾下方，英文全文右对齐完整显示，
+    // 不删减不缩写，也不被针轴遮挡。
     drawText(channel == 0 ? L"L" : L"R",
-             D2D1::RectF(rect.left + dip(12.0), rect.bottom - dip(26.0),
-                         rect.left + dip(38.0), rect.bottom - dip(4.0)),
+             D2D1::RectF(rect.left + dip(12.0), rect.bottom - dip(24.0),
+                         rect.left + dip(38.0), rect.bottom - dip(2.0)),
              m_formats.titleLeft.Get(), needleColor);
-    // 底部小字右对齐：经典宽表约 296dip，从枢轴右侧起排只有约
-    // 120dip，等宽字体会截断；改用小字号比例字体并把左界放到
-    // 声道标之后，右对齐后文字仍落在枢轴右侧且完整显示。
-    // 猫形眼表更宽，保持原等宽字体。
-    drawText(narrow ? (channel == 0 ? L"PEAK LEVEL" : L"180W 8OHMS")
-                    : channel == 0 ? L"dB · PEAK POWER LEVEL"
-                                   : L"0dB 180WATTS AT 8OHMS",
-             D2D1::RectF(rect.left + dip(44.0), rect.bottom - dip(22.0),
-                         rect.right - dip(12.0), rect.bottom - dip(6.0)),
-             rectWidth(rect) < dip(340.0) ? m_formats.smallRight.Get()
-                                          : m_formats.monoRight.Get(),
-             m_theme.colors.gold, 0.8f);
+    drawText(L"dB  PEAK POWER/WATTS 2 OHMS",
+             D2D1::RectF(rect.left + dip(44.0), rect.bottom - dip(21.0),
+                         rect.right - dip(12.0), rect.bottom - dip(3.0)),
+             m_formats.smallRight.Get(), m_theme.colors.gold, 0.8f);
 
     // 峰值保持点（落在弧外侧，针色）
     if (m_vuPeak[channel].peak > 0.01) {
@@ -2302,8 +2318,8 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     }
 
     // 单针：带细影与短尾，针尖越过刻度弧（弧外 5dip，超过主刻度
-    // 外端 +3dip），但不出长方形表框：端点角度时距左右框约 7dip、
-    // 顶部时距上框 25dip；再钳制到框内 8dip 兜底超大表盘。
+    // 外端 +3dip），但不出长方形表框：弧已收缩，端点角度时针尖
+    // 距左右框约 31dip；再钳制到框内 8dip 兜底超大表盘。
     {
         const double norm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
         D2D1_POINT_2F tip =
@@ -2314,8 +2330,9 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         const float dx = tip.x - cx;
         const float dy = tip.y - cy;
         const float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+        // 针尾缩短：最下端在底行英文上方，不压字
         const D2D1_POINT_2F tail =
-            D2D1::Point2F(cx - dx / len * dip(10.0), cy - dy / len * dip(10.0));
+            D2D1::Point2F(cx - dx / len * dip(7.0), cy - dy / len * dip(7.0));
         drawLine(tail.x + dip(1.5), tail.y + dip(1.5), tip.x + dip(1.5),
                  tip.y + dip(1.5), m_theme.colors.bg, dip(2.2), 0.55f);
         drawLine(tail.x, tail.y, tip.x, tip.y, needleColor, dip(2.0));
