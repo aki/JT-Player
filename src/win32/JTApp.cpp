@@ -2239,11 +2239,16 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
             D2D1::Ellipse(pos, dip(2.5), dip(2.5)), m_brush.Get());
     }
 
-    // 单针：带细影与短尾，针尖贴刻度弧
+    // 单针：带细影与短尾，针尖越过刻度弧（弧外 5dip，超过主刻度
+    // 外端 +3dip），但不出长方形表框：端点角度时距左右框约 7dip、
+    // 顶部时距上框 25dip；再钳制到框内 8dip 兜底超大表盘。
     {
         const double norm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
-        const D2D1_POINT_2F tip =
-            meterPoint(norm, radiusX - dip(4.0), radiusY - dip(4.0));
+        D2D1_POINT_2F tip =
+            meterPoint(norm, radiusX + dip(5.0), radiusY + dip(5.0));
+        tip.x = std::clamp(tip.x, rect.left + dip(8.0),
+                           rect.right - dip(8.0));
+        tip.y = std::max(tip.y, rect.top + dip(8.0));
         const float dx = tip.x - cx;
         const float dy = tip.y - cy;
         const float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
