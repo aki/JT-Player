@@ -803,7 +803,12 @@ void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                 callback(std::move(result));
             return;
         }
-        std::int64_t lastReport = -1;
+        // 进度节流：WinHTTP 每块（可小至几 KB）都回调，若逐块
+        // PostMessage 到 UI 线程全窗重绘，下载时严重屏闪。只在
+        // 百分比变化时上报（全程至多 101 次）；总长未知时每
+        // 1MB 上报一次。
+        int lastPercent = -2;
+        std::int64_t lastReportBytes = 0;
         const HttpResponse resp = httpRequest(
             url, L"GET", std::string(), std::wstring(), 0,
             [&](const std::uint8_t *data, std::size_t size,
@@ -812,9 +817,18 @@ void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                 if (!WriteFile(file, data, DWORD(size), &written, nullptr) ||
                     written != size)
                     return false;
-                if (progress && done != lastReport) {
-                    lastReport = done;
-                    progress(done, total);
+                if (progress) {
+                    const int percent =
+                        total > 0 ? int(done * 100 / total) : -1;
+                    const bool report =
+                        total > 0
+                            ? percent != lastPercent
+                            : done - lastReportBytes >= (1 << 20);
+                    if (report) {
+                        lastPercent = percent;
+                        lastReportBytes = done;
+                        progress(done, total);
+                    }
                 }
                 return true;
             });

@@ -783,6 +783,7 @@ void downloadAndStageAsync(
             return;
         }
         std::int64_t written = 0;
+        int lastPercent = -2; // 进度节流，同歌曲下载（防屏闪）
         const HttpResult resp = httpGet(
             release.assetUrl, 512u << 20,
             [&](const std::uint8_t *data, std::size_t len,
@@ -792,8 +793,16 @@ void downloadAndStageAsync(
                     wrote != len)
                     return false;
                 written += len;
-                if (progress)
-                    progress(done, total > 0 ? total : release.assetSize);
+                if (progress) {
+                    const std::int64_t effTotal =
+                        total > 0 ? total : release.assetSize;
+                    const int percent =
+                        effTotal > 0 ? int(done * 100 / effTotal) : -1;
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        progress(done, effTotal);
+                    }
+                }
                 return true;
             });
         CloseHandle(file);

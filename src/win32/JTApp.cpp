@@ -5596,8 +5596,15 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         break;
     }
     case OnlineEvent::DownloadProgress:
+        // 进度只变状态行+行内按钮百分比：百分比没变不重绘，
+        // 变了也只失效在线面板区域，不再全窗 invalidate
+        // （逐块全窗重绘+Present 是下载屏闪主因）。
+        if (event->percent == m_downloadPercent)
+            return;
         m_downloadPercent = event->percent;
-        break;
+        if (m_panel == Panel::OnlineSearch)
+            invalidateRect(panelRect());
+        return;
     case OnlineEvent::DownloadDone: {
         if (m_downloadQueue.empty()) {
             m_downloading = false;
@@ -5741,8 +5748,12 @@ void JTApp::handleUpdateEvent(void *eventPtr)
         break;
     }
     case UpdateEvent::Progress:
+        if (event->percent == m_updatePercent)
+            return;
         m_updatePercent = event->percent;
-        break;
+        if (m_panel == Panel::Settings)
+            invalidateRect(panelRect());
+        return;
     case UpdateEvent::Staged: {
         m_updatePercent = -1;
         if (!event->stage.ok) {
