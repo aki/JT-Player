@@ -300,10 +300,14 @@ void testEqAndVisual()
     for (int i = 0; i < 300; ++i)
         needle.step(0.7, 1.0 / 60.0);
     CHECK_NEAR(needle.angle, 0.7, 0.01);
-    // 功率表刻度映射：端点、刻度点、单调
+    // 功率表刻度映射：端点、刻度点（原图实测占比归一）、单调
     CHECK_NEAR(visual::powerMeterDbToNormalized(-60.0), 0.0, 1e-9);
-    CHECK_NEAR(visual::powerMeterDbToNormalized(-40.0), 0.16, 1e-9);
-    CHECK_NEAR(visual::powerMeterDbToNormalized(0.0), 0.88, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-40.0), 0.142, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-30.0), 0.329, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-20.0), 0.498, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-10.0), 0.656, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(-5.0), 0.756, 1e-9);
+    CHECK_NEAR(visual::powerMeterDbToNormalized(0.0), 0.885, 1e-9);
     CHECK_NEAR(visual::powerMeterDbToNormalized(3.0), 1.0, 1e-9);
     CHECK(visual::powerMeterDbToNormalized(-20.0) <
           visual::powerMeterDbToNormalized(-10.0));

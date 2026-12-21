@@ -30,12 +30,16 @@ inline double levelToNormalized(double level, double floorDb = -40.0, double cei
     return dbToNormalized(levelToDb(level, floorDb), floorDb, ceilDb);
 }
 
-// Accuphase 式功率表刻度：-60..+3 dB 非线性分布（右端密、左端疏，仿表头照片）。
+// Accuphase 式功率表刻度：-60..+3 dB 非线性分布（右端密、左端疏）。
+// 位置按原图实测：表窗内数字横向占比 - 11.5% / 60 21.1% / 40 30.0% /
+// 30 41.7% / 20 52.3% / 10 62.2% / 5 68.5% / 0 76.6% / 3 83.8% / + 87.4%，
+// 下表为以 -60(21.1%) 为 0、+3(83.8%) 为 1 归一后的刻度点位置。
 // 分段线性插值，刻度点位置与绘制端共用，保证针位与刻度严格对齐。
 inline double powerMeterDbToNormalized(double db)
 {
     static const double kDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
-    static const double kPos[] = {0.00, 0.16, 0.32, 0.50, 0.66, 0.76, 0.88, 1.00};
+    static const double kPos[] = {0.000, 0.142, 0.329, 0.498,
+                                  0.656, 0.756, 0.885, 1.000};
     if (db <= kDb[0])
         return 0.0;
     for (int i = 1; i < 8; ++i) {
