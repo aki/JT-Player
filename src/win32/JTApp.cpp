@@ -2302,15 +2302,20 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                                   -13.0, -3.0,  0.0};
         // 相邻标签（0.01/0.1、1000/2000）横向很近，标签中心略错开，
         // 小点仍落在真实刻度位置
-        const float labelShift[] = {-6.0f, 5.0f, 0.0f, 0.0f, 0.0f, -6.0f, 7.0f};
+        const float labelShift[] = {-10.0f, 10.0f, 0.0f, 0.0f,
+                                    0.0f,   -6.0f, 7.0f};
+        // 0.01/0.1 再上下错开一行，避免窄表上挤在一起
+        const float labelShiftY[] = {-4.0f, 4.0f, 0.0f, 0.0f,
+                                     0.0f,  0.0f, 0.0f};
         for (int i = 0; i < 7; ++i) {
             const float x = scaleX(visual::powerMeterDbToNormalized(powerDb[i]));
             const float labelX = std::clamp(x + dip(labelShift[i]),
                                             rect.left + dip(22.0),
                                             rect.right - dip(22.0));
+            const float labelY = powerY + dip(labelShiftY[i]);
             drawText(powerLabel[i],
-                     D2D1::RectF(labelX - dip(21.0), powerY - dip(8.0),
-                                 labelX + dip(21.0), powerY + dip(8.0)),
+                     D2D1::RectF(labelX - dip(21.0), labelY - dip(8.0),
+                                 labelX + dip(21.0), labelY + dip(8.0)),
                      m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
             m_brush->SetColor(toD2D(m_theme.colors.gold, 0.8f));
             m_renderTarget->FillEllipse(
@@ -2320,10 +2325,10 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         }
     }
 
-    // 声道标（左上角，针色）
+    // 声道标（左下角，针色）：与左端 - 号拉开距离，不再挤在左上角
     drawText(channel == 0 ? L"L" : L"R",
-             D2D1::RectF(rect.left + dip(10.0), rect.top + dip(4.0),
-                         rect.left + dip(34.0), rect.top + dip(24.0)),
+             D2D1::RectF(rect.left + dip(10.0), rect.bottom - dip(26.0),
+                         rect.left + dip(34.0), rect.bottom - dip(6.0)),
              m_formats.titleLeft.Get(), needleColor);
     // 下方居中 dB 大字 + 英文全文（不删减不缩写）
     drawText(L"dB",
@@ -2346,20 +2351,29 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
             m_brush.Get());
     }
 
-    // 细长指针：枢轴在表盘下方，针尖越过数字行、接近表窗上沿，
-    // 不出长方形表框；带细影（照片式近竖直长针）
+    // 细长指针：枢轴在表盘下方，针尖越过数字行但离上框留边距，
+    // 针尾截在下框内侧；再裁剪到表窗内兜底，静止/摆动都不出框
     {
         const double norm = std::clamp(m_needle[channel].angle, -0.02, 1.02);
-        D2D1_POINT_2F tip = D2D1::Point2F(scaleX(norm), rect.top + h * 0.06f);
-        tip.x = std::clamp(tip.x, rect.left + dip(8.0),
-                           rect.right - dip(8.0));
-        // 针身只画表窗内部分：下端截到表窗底边
-        const float t = (rect.bottom - pivot.y) / (tip.y - pivot.y);
+        const float tipY = std::clamp(numberY - dip(18.0),
+                                      rect.top + dip(9.0),
+                                      rect.top + h * 0.16f);
+        D2D1_POINT_2F tip = D2D1::Point2F(scaleX(norm), tipY);
+        tip.x = std::clamp(tip.x, rect.left + dip(10.0),
+                           rect.right - dip(10.0));
+        // 针尾只画到下框内侧（底边上 7dip），不伸出下框
+        const float baseY = rect.bottom - dip(7.0);
+        const float t = (baseY - pivot.y) / (tip.y - pivot.y);
         const D2D1_POINT_2F base =
-            D2D1::Point2F(pivot.x + (tip.x - pivot.x) * t, rect.bottom);
+            D2D1::Point2F(pivot.x + (tip.x - pivot.x) * t, baseY);
+        m_renderTarget->PushAxisAlignedClip(
+            D2D1::RectF(rect.left + dip(4.0), rect.top + dip(4.0),
+                        rect.right - dip(4.0), rect.bottom - dip(4.0)),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         drawLine(base.x + dip(1.5), base.y, tip.x + dip(1.5), tip.y,
                  m_theme.colors.bg, dip(2.2), 0.55f);
         drawLine(base.x, base.y, tip.x, tip.y, needleColor, dip(1.8));
+        m_renderTarget->PopAxisAlignedClip();
     }
 
     // 玻璃反光：斜向半透明高光带（克制，裁剪在表窗内）
