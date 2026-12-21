@@ -84,6 +84,7 @@ private:
         D2D1_RECT_F list{};
         D2D1_RECT_F search{};
         D2D1_RECT_F listButtons{};
+        D2D1_RECT_F spectrum{}; // 左栏列表下方 32 段频谱
         D2D1_RECT_F lyricsStage{};
         D2D1_RECT_F vuMeters{};
         D2D1_RECT_F waveform{};
@@ -149,7 +150,7 @@ private:
     // W3 仪表绘制（数据由 updateMeters 在 20fps 节拍里更新）
     void drawVuMeters(const Layout &layout);
     void drawWaveform(const Layout &layout);
-    // Accuphase 式宽幅功率表：单表窗 L/R 双针（金/白）
+    // Accuphase 式宽幅功率表：单声道一只（L 上 R 下，金/白针）
     void drawPowerMeter(const D2D1_RECT_F &rect, int channel);
     void drawSpectrum(const D2D1_RECT_F &rect);
     void drawPanelTitle(const D2D1_RECT_F &rect, const std::wstring &title,
