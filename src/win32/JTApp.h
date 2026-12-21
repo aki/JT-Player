@@ -357,6 +357,7 @@ private:
 
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
+    HWND m_dcompHost = nullptr; // DComp 专用子窗（EDIT 的下层兄弟）
     HWND m_searchEdit = nullptr;
     HWND m_panelEdit = nullptr; // 在线关键词 / 音源 URL 输入
     WNDPROC m_searchEditOldProc = nullptr;

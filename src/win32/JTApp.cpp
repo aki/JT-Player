@@ -336,6 +336,16 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     if (windowDpi > 0)
         m_dpiScale = windowDpi / 96.0f;
 
+    // DComp 宿主子窗：DirectComposition 视觉树压在宿主窗口的
+    // 子窗口之上，若直接绑主窗，搜索/关键词/URL 三个 EDIT 子窗
+    // 会被主层+浮层整块盖住（字符看不到、与 EDIT 自绘竞速屏闪），
+    // 旧的 WS_CLIPCHILDREN + D2D clip 只管绘制不管合成层级。
+    // 改绑这个专用子窗并置于 EDIT 下层，EDIT 作为上层兄弟正常显示。
+    // 默认隐藏，仅 DComp 成功时显示；回退旧路径时隐藏免得遮挡父窗绘制。
+    // STATIC 无 SS_NOTIFY 时命中透明，鼠标消息仍落到父窗。
+    m_dcompHost = ::CreateWindowExW(
+        0, L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
+        m_hwnd, nullptr, instance, nullptr);
     m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
@@ -1207,9 +1217,10 @@ bool JTApp::createModernResources(UINT width, UINT height)
     // 打开/关闭只重绘浮层，不重绘主窗）。DComp 失败不致命：
     // 退到交换链直绑窗口呈现（仍是 D2D 1.1 路径，无浮层分离）。
     bool dcompOk = false;
-    if (SUCCEEDED(::DCompositionCreateDevice(
+    if (m_dcompHost &&
+        SUCCEEDED(::DCompositionCreateDevice(
             dxgiDevice.Get(), IID_PPV_ARGS(&m_dcompDevice))) &&
-        SUCCEEDED(m_dcompDevice->CreateTargetForHwnd(m_hwnd, TRUE,
+        SUCCEEDED(m_dcompDevice->CreateTargetForHwnd(m_dcompHost, TRUE,
                                                      &m_dcompTarget)) &&
         SUCCEEDED(m_dcompDevice->CreateVisual(&m_rootVisual)) &&
         SUCCEEDED(m_dcompDevice->CreateVisual(&m_mainVisual)) &&
@@ -1223,6 +1234,19 @@ bool JTApp::createModernResources(UINT width, UINT height)
         m_rootVisual->AddVisual(m_overlayVisual.Get(), TRUE, m_mainVisual.Get());
         m_dcompTarget->SetRoot(m_rootVisual.Get());
         dcompOk = SUCCEEDED(m_dcompDevice->Commit());
+        if (dcompOk) {
+            // 宿主铺满客户区并沉底，两个 EDIT 提到最上层
+            ::SetWindowPos(m_dcompHost, HWND_BOTTOM, 0, 0,
+                           static_cast<int>(width),
+                           static_cast<int>(height),
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (m_searchEdit)
+                ::SetWindowPos(m_searchEdit, HWND_TOP, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (m_panelEdit)
+                ::SetWindowPos(m_panelEdit, HWND_TOP, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     if (!dcompOk) {
         // 无 DComp：主交换链改绑窗口（需重建为 ForHwnd），浮层关闭
@@ -1328,6 +1352,8 @@ void JTApp::discardDeviceResources()
     m_useModern = false;
     m_useDComp = false;
     m_overlayShown = false;
+    if (m_dcompHost)
+        ::ShowWindow(m_dcompHost, SW_HIDE); // 回退旧路径时不遮父窗绘制
 }
 
 D2D1_RECT_F JTApp::searchEditRect(const Layout &layout) const
@@ -1486,6 +1512,10 @@ void JTApp::applyResize(UINT width, UINT height)
             }
         }
     }
+    if (m_dcompHost && m_useDComp && width > 0 && height > 0)
+        ::SetWindowPos(m_dcompHost, HWND_BOTTOM, 0, 0,
+                       static_cast<int>(width), static_cast<int>(height),
+                       SWP_NOACTIVATE);
     layoutSearchEdit();
     layoutPanelEdit();
     clampListScroll();
