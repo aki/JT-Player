@@ -146,7 +146,15 @@ private:
     std::vector<Button> buildButtons(const Layout &layout);
 
     float scale() const { return m_dpiScale; }
-    float dip(double value) const { return static_cast<float>(value * m_dpiScale); }
+    // 经典界面等比例缩放：m_uiScale 随窗口尺寸变化（设计基准
+    // 1440x860，computeLayout 里量化更新），dip() 统一乘上它，
+    // 栏宽/间距/控件/字号一起缩放，不再只有歌词区和指针表被拉长。
+    // 猫形布局按脸部比例自适应，不参与（系数恒为 1）。
+    float uiScale() const { return catModeActive() ? 1.0f : m_uiScale; }
+    float dip(double value) const
+    {
+        return static_cast<float>(value * m_dpiScale * uiScale());
+    }
 
     // 猫形模式：uiMode=cat 且未最大化（最大化恢复矩形+经典布局）
     bool catModeActive() const;
@@ -355,6 +363,8 @@ private:
     HFONT m_searchFont = nullptr;
     HBRUSH m_searchBrush = nullptr;
     float m_dpiScale = 1.0f;
+    mutable float m_uiScale = 1.0f; // 经典界面缩放（computeLayout 更新）
+    float m_formatsUiScale = 0.0f;  // 文本格式上次构建时的 uiScale
 
     AppController m_controller;
     theme::Theme m_theme = theme::defaultTheme();

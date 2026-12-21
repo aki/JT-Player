@@ -790,6 +790,15 @@ JTApp::Layout JTApp::computeLayout() const
     const float height = static_cast<float>(rc.bottom - rc.top);
     if (catModeActive())
         return computeCatLayout(width, height);
+    // 等比例缩放系数：以设计基准 1440x860 DIP 为 1.0，取宽高
+    // 两向比例较小者，钳制 0.9–1.5 并量化到 0.02，避免拖动
+    // 缩放时字号/布局每像素抖动重建。最大化 1080p 约 1.20，
+    // 最小窗 1024x640 为 0.9。
+    if (width > 0.0f && height > 0.0f && m_dpiScale > 0.0f) {
+        const float raw = std::min(width / m_dpiScale / 1440.0f,
+                                   height / m_dpiScale / 860.0f);
+        m_uiScale = std::round(std::clamp(raw, 0.9f, 1.5f) * 50.0f) / 50.0f;
+    }
     layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
 
     const float spacing = dip(m_theme.metrics.spacing);
@@ -848,16 +857,30 @@ JTApp::Layout JTApp::computeLayout() const
         layout.center.left, layout.center.top, layout.center.right,
         layout.vuMeters.top - spacing);
 
-    // 右栏高度动态分配：封面/元数据随窗高压缩，其下上下叠放
-    // L/R 双宽幅功率表（左声道上、右声道下），再下最右下角
-    // 纵向频谱。双表叠放吃高，封面/元数据上限相应收一点，
-    // 保证最小窗每只表仍有可读高度、频谱不被挤没。
+    // 右栏高度动态分配：封面/元数据随窗高缩放并设上限，其下
+    // 上下叠放 L/R 双宽幅功率表（左声道上、右声道下），再下
+    // 最右下角纵向频谱。指针表按栏宽定高（每只高≈宽×0.42，
+    // 保持宽幅比例），不再吃掉全部剩余高度被拉高；剩余空间
+    // 给频谱，频谱到上限后再补封面/元数据。左栏播放列表和
+    // 中间歌词区是弹性区，窗口变大主要长在它们身上。
     const float rightAvail = rectHeight(layout.right) - pad * 2.0f - spacing * 3.0f;
-    const float coverH = std::clamp(rightAvail * 0.23f, dip(112.0), dip(164.0));
-    const float metaH = std::clamp(rightAvail * 0.29f, dip(132.0), dip(205.0));
+    float coverH = std::clamp(rightAvail * 0.23f, dip(112.0), dip(190.0));
+    float metaH = std::clamp(rightAvail * 0.29f, dip(132.0), dip(230.0));
     const float restH = std::max(0.0f, rightAvail - coverH - metaH);
-    const float spectrumH = std::clamp(restH * 0.30f, dip(64.0), dip(170.0));
-    const float metersH = std::max(0.0f, restH - spectrumH);
+    const float rightInnerW = std::max(0.0f, rightW - pad * 2.0f);
+    float spectrumH = restH - rightInnerW * 0.86f;
+    if (spectrumH < dip(64.0))
+        spectrumH = std::min(restH * 0.4f, dip(64.0)); // 窗矮时表让高保频谱
+    if (spectrumH > dip(240.0)) {
+        float extra = spectrumH - dip(240.0);
+        spectrumH = dip(240.0);
+        const float coverAdd = std::min(extra, dip(230.0) - coverH);
+        if (coverAdd > 0.0f) { coverH += coverAdd; extra -= coverAdd; }
+        const float metaAdd = std::min(extra, dip(270.0) - metaH);
+        if (metaAdd > 0.0f) { metaH += metaAdd; extra -= metaAdd; }
+        spectrumH += extra; // 仍有剩余只能给频谱（超大窗口）
+    }
+    const float metersH = std::max(0.0f, rightAvail - coverH - metaH - spectrumH);
     y = layout.right.top + pad;
     layout.rightCover = D2D1::RectF(layout.right.left + pad, y,
                                     layout.right.right - pad, y + coverH);
@@ -1046,7 +1069,8 @@ bool JTApp::ensureTextFormats(bool force)
 {
     if (!m_dwriteFactory)
         return false;
-    if (!force && !m_formatsDirty && m_formats.baseLeft)
+    if (!force && !m_formatsDirty && m_formats.baseLeft &&
+        std::abs(uiScale() - m_formatsUiScale) < 0.001f)
         return true;
 
     auto make = [&](Microsoft::WRL::ComPtr<IDWriteTextFormat> &out,
@@ -1057,7 +1081,7 @@ bool JTApp::ensureTextFormats(bool force)
             family.c_str(), nullptr,
             bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            static_cast<float>(size * m_dpiScale), L"zh-cn", &out);
+            static_cast<float>(size * m_dpiScale * uiScale()), L"zh-cn", &out);
         if (FAILED(hr) || !out)
             return false;
         out->SetTextAlignment(alignment);
@@ -1092,6 +1116,8 @@ bool JTApp::ensureTextFormats(bool force)
     ok = make(m_formats.iconCenter, fonts.family, fonts.titleSize + 4.0,
               DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
     m_formatsDirty = !ok;
+    if (ok)
+        m_formatsUiScale = uiScale();
     return ok;
 }
 
@@ -1338,8 +1364,8 @@ void JTApp::layoutSearchEdit()
     // 字体/画刷只在字号/字体族/颜色变化时重建。旧实现每次 WM_SIZE
     // 都 DeleteObject+Create，拖动缩放时每秒上百次 GDI 对象 churn，
     // 且旧字体还被编辑框引用，删除可能失败造成句柄堆积。
-    const int fontPx =
-        static_cast<int>(std::llround(m_theme.fonts.baseSize * m_dpiScale));
+    const int fontPx = static_cast<int>(std::llround(
+        m_theme.fonts.baseSize * m_dpiScale * uiScale()));
     if (!m_searchFont || fontPx != m_searchFontPx ||
         m_theme.fonts.family != m_searchFontFamily) {
         HFONT font = CreateFontW(
@@ -3291,8 +3317,10 @@ void JTApp::onPaint()
 {
     PAINTSTRUCT ps = {};
     ::BeginPaint(m_hwnd, &ps);
+    // 先算布局更新 uiScale，再建文本格式：最大化当帧字号就跟上，
+    // 不会出现大布局小字、等下一次重绘才恢复。
+    m_layout = computeLayout();
     if (createDeviceResources() && ensureTextFormats()) {
-        m_layout = computeLayout();
         m_buttons = buildButtons(m_layout);
         m_renderTarget->BeginDraw();
         // 搜索 EDIT 可见时，D2D 绘制剪裁排除 EDIT 矩形：HWND render
