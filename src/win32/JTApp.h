@@ -84,7 +84,7 @@ private:
         D2D1_RECT_F list{};
         D2D1_RECT_F search{};
         D2D1_RECT_F listButtons{};
-        D2D1_RECT_F spectrum{}; // 左栏列表下方 32 段频谱
+        D2D1_RECT_F spectrum{}; // 经典版最右下角 32 段频谱（猫形为胡须区）
         D2D1_RECT_F lyricsStage{};
         D2D1_RECT_F vuMeters{};
         D2D1_RECT_F waveform{};

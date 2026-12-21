@@ -794,23 +794,10 @@ JTApp::Layout JTApp::computeLayout() const
                                 layout.listButtons.top - spacing - searchH,
                                 layout.left.right - pad,
                                 layout.listButtons.top - spacing);
-    // 频谱移到左下角：列表下方、搜索行上方，宽度铺满左栏；
-    // 高度随窗高 72~110dip，列表至少保留 200dip，不够时频谱先压缩/隐藏。
-    const float listAvail = layout.search.top - spacing - y;
-    float spectrumH = std::clamp(rectHeight(layout.left) * 0.16f,
-                                 dip(72.0), dip(110.0));
-    if (listAvail - spectrumH - spacing < dip(200.0))
-        spectrumH = listAvail - spacing - dip(200.0);
-    if (spectrumH < dip(56.0))
-        spectrumH = 0.0f;
-    layout.list = D2D1::RectF(
-        layout.left.left + pad, y, layout.left.right - pad,
-        layout.search.top - spacing -
-            (spectrumH > 0.0f ? spectrumH + spacing : 0.0f));
-    layout.spectrum = D2D1::RectF(layout.left.left + pad,
-                                  layout.list.bottom + spacing,
-                                  layout.left.right - pad,
-                                  layout.list.bottom + spacing + spectrumH);
+    // 播放列表占满左侧（标题行到搜索框之间），不再放频谱。
+    layout.list = D2D1::RectF(layout.left.left + pad, y,
+                              layout.left.right - pad,
+                              layout.search.top - spacing);
 
     const float meterH = dip(66.0);
     const float waveformH = dip(78.0);
@@ -825,11 +812,18 @@ JTApp::Layout JTApp::computeLayout() const
         layout.center.left, layout.center.top, layout.center.right,
         layout.vuMeters.top - spacing);
 
-    // 右栏高度动态分配：频谱已移左栏，剩余全部给上下双功率表
-    // （L 上 R 下均分拉高铺满），封面/元数据随窗高压缩。
-    const float rightAvail = rectHeight(layout.right) - pad * 2.0f - spacing * 2.0f;
+    // 右栏高度动态分配：封面/元数据随窗高压缩，其下左右并排
+    // L/R 双功率表，再下最右下角纵向频谱（还原原位）。
+    const float rightAvail = rectHeight(layout.right) - pad * 2.0f - spacing * 3.0f;
     const float coverH = std::clamp(rightAvail * 0.26f, dip(132.0), dip(172.0));
     const float metaH = std::clamp(rightAvail * 0.33f, dip(150.0), dip(220.0));
+    const float restH = std::max(0.0f, rightAvail - coverH - metaH);
+    float metersH = std::clamp(restH * 0.55f, dip(100.0), dip(280.0));
+    float spectrumH = restH - metersH;
+    if (spectrumH < dip(72.0)) { // 矮窗先保频谱可读，表让高
+        spectrumH = std::min(dip(72.0), restH * 0.45f);
+        metersH = restH - spectrumH;
+    }
     y = layout.right.top + pad;
     layout.rightCover = D2D1::RectF(layout.right.left + pad, y,
                                     layout.right.right - pad, y + coverH);
@@ -840,7 +834,11 @@ JTApp::Layout JTApp::computeLayout() const
     layout.rightMeters = D2D1::RectF(layout.right.left + pad,
                                      layout.metadata.bottom + spacing,
                                      layout.right.right - pad,
-                                     layout.right.bottom - pad);
+                                     layout.metadata.bottom + spacing + metersH);
+    layout.spectrum = D2D1::RectF(layout.right.left + pad,
+                                  layout.rightMeters.bottom + spacing,
+                                  layout.right.right - pad,
+                                  layout.right.bottom - pad);
 
     const float volumeW = dip(150.0);
     layout.volumeTrack = D2D1::RectF(width - pad - volumeW,
@@ -2098,7 +2096,7 @@ void JTApp::drawWaveform(const Layout &layout)
 
 void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 {
-    // Accuphase 金嗓子式宽幅功率表（单声道一只，L 上 R 下）：
+    // Accuphase 金嗓子式宽幅功率表（单声道一只，经典版左右并排）：
     // 黑玻璃表窗 + 琥珀背光 + 金色刻度，刻度弧横向拉伸成椭圆，
     // 尽量铺满长方形表盘；刻度 -50..+3 dB 非线性（右端密）。
     const theme::Color needleColor = channel == 0 ? m_theme.colors.gold
@@ -2119,6 +2117,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                            rect.right - dip(5.0), rect.bottom - dip(5.0)),
                m_theme.colors.gold, dip(1.0), 0.35f);
 
+    const bool narrow = rectWidth(rect) < dip(200.0); // 并排小表
     const float cx = (rect.left + rect.right) * 0.5f;
     const float cy = rect.bottom - dip(13.0); // 枢轴（底部中心）
     // 椭圆弧：横半径按表宽拉满（端点贴近左右内框），纵半径按表高，
@@ -2174,14 +2173,19 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         D2D1_POINT_2F labelPos =
             meterPoint(norm, radiusX, radiusY + dip(16.0));
         // 端点数字（50 / +3）向内挪，避免被内框切/贴右边缘；弧不变
-        const float labelInset = (i == 0 || i == 7) ? dip(26.0) : dip(17.0);
+        const float labelInset = narrow ? dip(13.0)
+            : (i == 0 || i == 7) ? dip(26.0) : dip(17.0);
         labelPos.x = std::clamp(labelPos.x, rect.left + labelInset,
                                 rect.right - labelInset);
         labelPos.y = std::max(labelPos.y, rect.top + dip(12.0));
         drawText(buf,
                  D2D1::RectF(labelPos.x - dip(18.0), labelPos.y - dip(10.0),
                              labelPos.x + dip(18.0), labelPos.y + dip(10.0)),
-                 m_formats.titleCenter.Get(), color);
+                 narrow ? m_formats.smallCenter.Get()
+                        : m_formats.titleCenter.Get(),
+                 color);
+        if (narrow)
+            continue;
         D2D1_POINT_2F powerPos =
             meterPoint(norm, radiusX - dip(24.0), radiusY - dip(17.0));
         // 左端功率标 0 内移，不被静止针/内框压住
@@ -2202,7 +2206,8 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         drawLine(inner.x, inner.y, outer.x, outer.y, m_theme.colors.gold,
                  dip(1.2), 0.7f);
     }
-    drawText(L"W", D2D1::RectF(rect.right - dip(36.0), rect.top + dip(26.0),
+    if (!narrow)
+        drawText(L"W", D2D1::RectF(rect.right - dip(36.0), rect.top + dip(26.0),
                                rect.right - dip(12.0), rect.top + dip(42.0)),
              m_formats.monoCenter.Get(), m_theme.colors.gold, 0.8f);
 
@@ -2212,8 +2217,9 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                          rect.left + dip(38.0), rect.bottom - dip(4.0)),
              m_formats.titleLeft.Get(), needleColor);
     // 底部小字整体右移：从枢轴右侧起排，不被针枢轴挡住
-    drawText(channel == 0 ? L"dB · PEAK POWER LEVEL"
-                          : L"0dB 180WATTS AT 8OHMS",
+    drawText(narrow ? (channel == 0 ? L"PEAK LEVEL" : L"180W 8OHMS")
+                    : channel == 0 ? L"dB · PEAK POWER LEVEL"
+                                   : L"0dB 180WATTS AT 8OHMS",
              D2D1::RectF(cx + dip(16.0), rect.bottom - dip(22.0),
                          rect.right - dip(12.0), rect.bottom - dip(6.0)),
              m_formats.monoRight.Get(), m_theme.colors.gold, 0.8f);
@@ -2277,7 +2283,7 @@ void JTApp::drawSpectrum(const D2D1_RECT_F &rect)
     const float pad = dip(m_theme.metrics.padding);
     const float left = rect.left + pad;
     const float right = rect.right - pad;
-    // 左栏高度有限（72~110dip）：标题/频率标压缩，给柱体留空间
+    // 高度有限时标题/频率标压缩，给柱体留空间
     const bool compact = rectHeight(rect) < dip(120.0);
     const float top = rect.top + dip(compact ? 24.0 : 28.0);
     const float bottom = rect.bottom - dip(compact ? 18.0 : 24.0);
@@ -2868,10 +2874,6 @@ void JTApp::drawLeftPanel(const Layout &layout)
         }
     }
 
-    // 左下角频谱（列表下方）
-    if (rectHeight(layout.spectrum) > dip(44.0))
-        drawSpectrum(layout.spectrum);
-
     // EDIT 本体由系统绘制，这里只画边框与底色衬底。
     fillRoundRect(layout.search, m_theme.colors.panelAlt);
     strokeRoundRect(layout.search, m_theme.colors.line,
@@ -3120,22 +3122,25 @@ void JTApp::drawRightPanel(const Layout &layout)
         rowY += rowH;
     }
 
-    if (rectHeight(layout.rightMeters) > dip(120.0)) {
-        // 上下两个宽幅功率表（L 上 R 下）均分拉高，铺满右栏剩余空间；
-        // 频谱已移到左下角。
-        const float areaH = rectHeight(layout.rightMeters);
+    if (rectHeight(layout.rightMeters) > dip(80.0)) {
+        // 左右并排双功率表：左表左声道、右表右声道。
         const float meterGap = dip(6.0);
-        const float meterH = (areaH - meterGap) * 0.5f;
-        const float top = layout.rightMeters.top;
-        drawPowerMeter(D2D1::RectF(layout.rightMeters.left, top,
-                                   layout.rightMeters.right, top + meterH),
-                       0);
+        const float meterW =
+            (rectWidth(layout.rightMeters) - meterGap) * 0.5f;
         drawPowerMeter(D2D1::RectF(layout.rightMeters.left,
-                                   top + meterH + meterGap,
+                                   layout.rightMeters.top,
+                                   layout.rightMeters.left + meterW,
+                                   layout.rightMeters.bottom),
+                       0);
+        drawPowerMeter(D2D1::RectF(layout.rightMeters.right - meterW,
+                                   layout.rightMeters.top,
                                    layout.rightMeters.right,
                                    layout.rightMeters.bottom),
                        1);
     }
+    // 最右下角纵向频谱
+    if (rectHeight(layout.spectrum) > dip(44.0))
+        drawSpectrum(layout.spectrum);
 }
 
 void JTApp::drawBottomBar(const Layout &layout,
