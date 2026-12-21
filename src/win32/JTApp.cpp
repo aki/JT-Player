@@ -812,18 +812,16 @@ JTApp::Layout JTApp::computeLayout() const
         layout.center.left, layout.center.top, layout.center.right,
         layout.vuMeters.top - spacing);
 
-    // 右栏高度动态分配：封面/元数据随窗高压缩，其下左右并排
-    // L/R 双功率表，再下最右下角纵向频谱（还原原位）。
+    // 右栏高度动态分配：封面/元数据随窗高压缩，其下上下叠放
+    // L/R 双宽幅功率表（左声道上、右声道下），再下最右下角
+    // 纵向频谱。双表叠放吃高，封面/元数据上限相应收一点，
+    // 保证最小窗每只表仍有可读高度、频谱不被挤没。
     const float rightAvail = rectHeight(layout.right) - pad * 2.0f - spacing * 3.0f;
-    const float coverH = std::clamp(rightAvail * 0.26f, dip(132.0), dip(172.0));
-    const float metaH = std::clamp(rightAvail * 0.33f, dip(150.0), dip(220.0));
+    const float coverH = std::clamp(rightAvail * 0.23f, dip(112.0), dip(164.0));
+    const float metaH = std::clamp(rightAvail * 0.29f, dip(132.0), dip(205.0));
     const float restH = std::max(0.0f, rightAvail - coverH - metaH);
-    float metersH = std::clamp(restH * 0.55f, dip(100.0), dip(280.0));
-    float spectrumH = restH - metersH;
-    if (spectrumH < dip(72.0)) { // 矮窗先保频谱可读，表让高
-        spectrumH = std::min(dip(72.0), restH * 0.45f);
-        metersH = restH - spectrumH;
-    }
+    const float spectrumH = std::clamp(restH * 0.30f, dip(64.0), dip(170.0));
+    const float metersH = std::max(0.0f, restH - spectrumH);
     y = layout.right.top + pad;
     layout.rightCover = D2D1::RectF(layout.right.left + pad, y,
                                     layout.right.right - pad, y + coverH);
@@ -2096,7 +2094,7 @@ void JTApp::drawWaveform(const Layout &layout)
 
 void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 {
-    // Accuphase 金嗓子式宽幅功率表（单声道一只，经典版左右并排）：
+    // Accuphase 金嗓子式宽幅功率表（单声道一只，经典版上下叠放）：
     // 黑玻璃表窗 + 琥珀背光 + 金色刻度，刻度弧横向拉伸成椭圆，
     // 尽量铺满长方形表盘；刻度 -50..+3 dB 非线性（右端密）。
     const theme::Color needleColor = channel == 0 ? m_theme.colors.gold
@@ -2117,7 +2115,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                            rect.right - dip(5.0), rect.bottom - dip(5.0)),
                m_theme.colors.gold, dip(1.0), 0.35f);
 
-    const bool narrow = rectWidth(rect) < dip(200.0); // 并排小表
+    const bool narrow = rectWidth(rect) < dip(200.0); // 窄表（防御分支）
     const float cx = (rect.left + rect.right) * 0.5f;
     const float cy = rect.bottom - dip(13.0); // 枢轴（底部中心）
     // 椭圆弧：横半径按表宽拉满（端点贴近左右内框），纵半径按表高，
@@ -2216,13 +2214,18 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
              D2D1::RectF(rect.left + dip(12.0), rect.bottom - dip(26.0),
                          rect.left + dip(38.0), rect.bottom - dip(4.0)),
              m_formats.titleLeft.Get(), needleColor);
-    // 底部小字整体右移：从枢轴右侧起排，不被针枢轴挡住
+    // 底部小字右对齐：经典宽表约 296dip，从枢轴右侧起排只有约
+    // 120dip，等宽字体会截断；改用小字号比例字体并把左界放到
+    // 声道标之后，右对齐后文字仍落在枢轴右侧且完整显示。
+    // 猫形眼表更宽，保持原等宽字体。
     drawText(narrow ? (channel == 0 ? L"PEAK LEVEL" : L"180W 8OHMS")
                     : channel == 0 ? L"dB · PEAK POWER LEVEL"
                                    : L"0dB 180WATTS AT 8OHMS",
-             D2D1::RectF(cx + dip(16.0), rect.bottom - dip(22.0),
+             D2D1::RectF(rect.left + dip(44.0), rect.bottom - dip(22.0),
                          rect.right - dip(12.0), rect.bottom - dip(6.0)),
-             m_formats.monoRight.Get(), m_theme.colors.gold, 0.8f);
+             rectWidth(rect) < dip(340.0) ? m_formats.smallRight.Get()
+                                          : m_formats.monoRight.Get(),
+             m_theme.colors.gold, 0.8f);
 
     // 峰值保持点（落在弧外侧，针色）
     if (m_vuPeak[channel].peak > 0.01) {
@@ -3123,17 +3126,17 @@ void JTApp::drawRightPanel(const Layout &layout)
     }
 
     if (rectHeight(layout.rightMeters) > dip(80.0)) {
-        // 左右并排双功率表：左表左声道、右表右声道。
+        // 上下叠放双宽幅功率表：上表左声道、下表右声道。
         const float meterGap = dip(6.0);
-        const float meterW =
-            (rectWidth(layout.rightMeters) - meterGap) * 0.5f;
+        const float meterH =
+            (rectHeight(layout.rightMeters) - meterGap) * 0.5f;
         drawPowerMeter(D2D1::RectF(layout.rightMeters.left,
                                    layout.rightMeters.top,
-                                   layout.rightMeters.left + meterW,
-                                   layout.rightMeters.bottom),
+                                   layout.rightMeters.right,
+                                   layout.rightMeters.top + meterH),
                        0);
-        drawPowerMeter(D2D1::RectF(layout.rightMeters.right - meterW,
-                                   layout.rightMeters.top,
+        drawPowerMeter(D2D1::RectF(layout.rightMeters.left,
+                                   layout.rightMeters.bottom - meterH,
                                    layout.rightMeters.right,
                                    layout.rightMeters.bottom),
                        1);
