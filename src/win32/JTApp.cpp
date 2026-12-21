@@ -2204,8 +2204,9 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     const float powerY = rect.top + h * 0.565f;      // 功率刻度行中心
     const float dbY = rect.top + h * 0.79f;          // dB 大字中心
     const float englishY = rect.top + h * 0.90f;     // 英文行中心
-    // 枢轴在表盘下方（照片式）：指针近竖直、略带倾角
-    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 0.85f);
+    // 枢轴在表盘下方远处（原图针近竖直微倾）：枢轴越远针身越接近
+    // 竖直，静止在左端时也不再大幅斜躺
+    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 3.2f);
 
     // 表盘字号按表宽自适应（原图比例下右端刻度密，固定字号会叠字：
     // 10/5 挨成 105、功率行 0.01/0.1 与 1000/2000 重叠）。
@@ -2285,10 +2286,8 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
     const float tickLen = std::max(dip(9.0), h * 0.11f);
     const float tickSlant = tickLen * 0.55f; // 原图刻度线倾角
-    // 数字中心对齐刻度线延长线在数字行高度处的位置（刻度线斜向，
-    // 延长到数字行继续左移），不再与刻度线顶端错位
-    const float numberShift =
-        tickSlant * (stripTop - numberY) / tickLen;
+    // 数字中心对齐刻度线下端（刻度带处）的 x，刻度线保持原图斜向
+    const float numberShift = 0.0f;
     auto drawTick = [&](float x, float len, const theme::Color &color,
                         float width, float alpha = 1.0f) {
         drawLine(x, stripTop, x - tickSlant * (len / tickLen),
