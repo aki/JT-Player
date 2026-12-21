@@ -154,6 +154,9 @@ private:
     // 面板打开时临时恢复矩形，关闭后恢复猫形（面板四角不被裁）
     void applyWindowRegion();
     void applyUiMode(const std::wstring &mode); // 设置切换，立即生效
+    // 经典/猫形窗口尺寸分别记忆：切猫形方正默认 1100x900，
+    // 切回经典恢复原尺寸（会话内记忆，最大化时不改）
+    void resizeForUiMode(bool cat);
     void refreshSearchEditVisibility(); // 猫形/面板时隐藏搜索 EDIT
     void drawCatFace(const Layout &layout, const std::vector<Button> &buttons);
     void drawCatSpectrum(const D2D1_RECT_F &rect); // 胡须区横向频谱带
@@ -349,6 +352,8 @@ private:
     AppController m_controller;
     theme::Theme m_theme = theme::defaultTheme();
     Layout m_layout{};
+    SIZE m_classicWindowSize{0, 0}; // 经典/猫形尺寸分别记忆
+    SIZE m_catWindowSize{0, 0};
     std::vector<Button> m_buttons;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;

@@ -352,6 +352,8 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         m_controller.addPathsAndPlay(commandPaths); // 双击文件打开即播
     layoutSearchEdit();
     refreshSearchEditVisibility();
+    if (m_controller.uiMode() == L"cat")
+        resizeForUiMode(true); // 猫形启动即方正尺寸，经典尺寸另记
     applyWindowRegion();
 
     ::ShowWindow(m_hwnd, showCmd);
@@ -590,38 +592,54 @@ bool JTApp::catModeActive() const
 
 JTApp::Layout JTApp::computeCatLayout(float width, float height) const
 {
-    // 大猫脸布局：双耳三角 + 圆脸椭圆，控件按脸排。经典字段复用映射
-    // （lyricsStage/waveform/spectrum/volumeTrack/rightMeters/bottomBar），
-    // 既有命中/拖动/20fps 局部重绘逻辑不改；列表/搜索字段留空禁用。
+    // 大猫脸布局：脸椭圆按高度限宽（宽高比 <= 1.22，接近圆脸），
+    // 窗口再宽脸也居中不变扁；所有控件按脸矩形比例排，不按窗宽，
+    // 保证不被异形 region 裁。经典字段复用映射（lyricsStage/
+    // waveform/spectrum/volumeTrack/rightMeters/bottomBar），既有
+    // 命中/拖动/20fps 局部重绘逻辑不改；列表/搜索字段留空禁用。
     Layout layout;
     layout.client = D2D1::RectF(0.0f, 0.0f, width, height);
     const float W = width;
     const float H = height;
-    layout.catFace = D2D1::RectF(W * 0.035f, H * 0.13f, W * 0.965f, H * 0.995f);
-    layout.catEarLeft = {D2D1::Point2F(W * 0.09f, H * 0.30f),
-                         D2D1::Point2F(W * 0.20f, H * 0.015f),
-                         D2D1::Point2F(W * 0.38f, H * 0.17f)};
-    layout.catEarRight = {D2D1::Point2F(W * 0.91f, H * 0.30f),
-                          D2D1::Point2F(W * 0.80f, H * 0.015f),
-                          D2D1::Point2F(W * 0.62f, H * 0.17f)};
-    const float eyeW = W * 0.34f;
-    const float eyeH = H * 0.20f;
-    layout.catEyeLeft = D2D1::RectF(W * 0.27f - eyeW * 0.5f, H * 0.34f - eyeH * 0.5f,
-                                    W * 0.27f + eyeW * 0.5f, H * 0.34f + eyeH * 0.5f);
-    layout.catEyeRight = D2D1::RectF(W * 0.73f - eyeW * 0.5f, H * 0.34f - eyeH * 0.5f,
-                                     W * 0.73f + eyeW * 0.5f, H * 0.34f + eyeH * 0.5f);
+    const float faceH = H * 0.88f;
+    const float faceW = std::min(W * 0.94f, faceH * 1.22f);
+    const float faceL = (W - faceW) * 0.5f;
+    const float faceT = H * 0.11f;
+    layout.catFace = D2D1::RectF(faceL, faceT, faceL + faceW, faceT + faceH);
+    auto fx = [&](float t) { return faceL + faceW * t; };
+    auto fy = [&](float t) { return faceT + faceH * t; };
+    // 双耳：底边两点都落在脸椭圆内（与脸大面积重叠），
+    // 绘制时脸盖住耳根、region 并集无缝，不脱离。
+    layout.catEarLeft = {D2D1::Point2F(fx(0.05f), fy(0.24f)),
+                         D2D1::Point2F(fx(0.19f), H * 0.012f),
+                         D2D1::Point2F(fx(0.44f), fy(0.10f))};
+    layout.catEarRight = {D2D1::Point2F(fx(0.95f), fy(0.24f)),
+                          D2D1::Point2F(fx(0.81f), H * 0.012f),
+                          D2D1::Point2F(fx(0.56f), fy(0.10f))};
+    // 双眼加高：眼高 0.26 脸高，刻度不挤
+    const float eyeW = faceW * 0.38f;
+    const float eyeH = faceH * 0.26f;
+    layout.catEyeLeft = D2D1::RectF(fx(0.27f) - eyeW * 0.5f,
+                                    fy(0.30f) - eyeH * 0.5f,
+                                    fx(0.27f) + eyeW * 0.5f,
+                                    fy(0.30f) + eyeH * 0.5f);
+    layout.catEyeRight = D2D1::RectF(fx(0.73f) - eyeW * 0.5f,
+                                     fy(0.30f) - eyeH * 0.5f,
+                                     fx(0.73f) + eyeW * 0.5f,
+                                     fy(0.30f) + eyeH * 0.5f);
     layout.rightMeters = D2D1::RectF(layout.catEyeLeft.left, layout.catEyeLeft.top,
                                      layout.catEyeRight.right, layout.catEyeRight.bottom);
-    layout.lyricsStage = D2D1::RectF(W * 0.22f, H * 0.46f, W * 0.78f, H * 0.63f);
+    layout.lyricsStage = D2D1::RectF(fx(0.24f), fy(0.455f), fx(0.76f), fy(0.615f));
     layout.center = layout.lyricsStage;
-    // 胡须区：一条横贯下脸的频谱带（两侧胡须线绘制时叠加）
-    layout.spectrum = D2D1::RectF(W * 0.10f, H * 0.645f, W * 0.90f, H * 0.725f);
-    layout.catNose = D2D1::Point2F(W * 0.5f, H * 0.745f);
-    // 嘴巴控制区（上一曲/播放/下一曲/循环）+ 下巴进度
-    layout.bottomBar = D2D1::RectF(W * 0.10f, H * 0.75f, W * 0.90f, H * 0.955f);
-    layout.waveform = D2D1::RectF(W * 0.18f, H * 0.885f, W * 0.82f, H * 0.945f);
-    layout.volumeTrack = D2D1::RectF(W * 0.72f, H * 0.80f - dip(3.0),
-                                     W * 0.865f, H * 0.80f + dip(3.0));
+    // 胡须区：横贯下脸的频谱带（两侧胡须线绘制时叠加），端点在脸内
+    layout.spectrum = D2D1::RectF(fx(0.15f), fy(0.63f), fx(0.85f), fy(0.705f));
+    layout.catNose = D2D1::Point2F(fx(0.5f), fy(0.73f));
+    // 嘴巴控制区 + 下巴进度（收进脸内，约 0.26..0.74 窗宽，
+    // 时间标签在条上方，拖动圆点不被下巴弧裁）
+    layout.bottomBar = D2D1::RectF(fx(0.08f), fy(0.74f), fx(0.92f), fy(0.97f));
+    layout.waveform = D2D1::RectF(fx(0.24f), fy(0.885f), fx(0.76f), fy(0.945f));
+    layout.volumeTrack = D2D1::RectF(fx(0.72f), fy(0.815f) - dip(3.0),
+                                     fx(0.875f), fy(0.815f) + dip(3.0));
     layout.topBar = D2D1::RectF(0.0f, 0.0f, W, H * 0.20f); // 耳区（失效重绘用）
     return layout;
 }
@@ -679,9 +697,46 @@ void JTApp::refreshSearchEditVisibility()
         layoutSearchEdit();
 }
 
+void JTApp::resizeForUiMode(bool cat)
+{
+    // 经典/猫形窗口尺寸分别记忆（会话内）：切猫形用更方正的
+    // 1100x900 默认（脸宽高比约 1.22），切回经典恢复原尺寸；
+    // 最大化时不改尺寸（最大化本就经典布局）。
+    if (!m_hwnd || ::IsZoomed(m_hwnd))
+        return;
+    RECT rc = {};
+    ::GetWindowRect(m_hwnd, &rc);
+    SIZE &from = cat ? m_classicWindowSize : m_catWindowSize;
+    SIZE &to = cat ? m_catWindowSize : m_classicWindowSize;
+    from = {rc.right - rc.left, rc.bottom - rc.top};
+    if (to.cx <= 0 || to.cy <= 0)
+        to = cat ? SIZE{static_cast<LONG>(1100 * m_dpiScale),
+                        static_cast<LONG>(900 * m_dpiScale)}
+                 : SIZE{static_cast<LONG>(1440 * m_dpiScale),
+                        static_cast<LONG>(860 * m_dpiScale)};
+    // 保持窗口中心，钳进当前显示器工作区
+    int x = rc.left + (from.cx - to.cx) / 2;
+    int y = rc.top + (from.cy - to.cy) / 2;
+    HMONITOR monitor = ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (monitor && ::GetMonitorInfoW(monitor, &info)) {
+        const RECT work = info.rcWork;
+        to.cx = std::min<LONG>(to.cx, work.right - work.left);
+        to.cy = std::min<LONG>(to.cy, work.bottom - work.top);
+        x = std::clamp(x, static_cast<int>(work.left),
+                       static_cast<int>(work.right - to.cx));
+        y = std::clamp(y, static_cast<int>(work.top),
+                       static_cast<int>(work.bottom - to.cy));
+    }
+    ::SetWindowPos(m_hwnd, nullptr, x, y, to.cx, to.cy,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void JTApp::applyUiMode(const std::wstring &mode)
 {
     m_controller.setUiMode(mode); // 落盘 state.json uiMode
+    resizeForUiMode(mode == L"cat");
     m_layout = computeLayout();
     m_buttons = buildButtons(m_layout);
     refreshSearchEditVisibility();
@@ -804,8 +859,12 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
     if (catModeActive()) {
         // 猫形按钮：左耳在线搜索 / 右耳设置 / 嘴巴播放控制 /
         // 左腮 EQ / 右脸侧最小化·最大化·关闭（竖排，保证能关窗）
-        const float W = rectWidth(layout.client);
+        const D2D1_RECT_F face = layout.catFace;
+        const float faceW = rectWidth(face);
+        const float faceH = rectHeight(face);
         const float H = rectHeight(layout.client);
+        auto fx = [&](float t) { return face.left + faceW * t; };
+        auto fy = [&](float t) { return face.top + faceH * t; };
         auto add = [&](ButtonId id, D2D1_RECT_F rect, std::wstring label,
                        bool active = false) {
             Button b;
@@ -817,18 +876,18 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
         };
         const float earBtn = dip(54.0);
         add(ButtonId::OnlineSearch,
-            D2D1::RectF(W * 0.235f - earBtn * 0.5f, H * 0.145f - earBtn * 0.5f,
-                        W * 0.235f + earBtn * 0.5f, H * 0.145f + earBtn * 0.5f),
+            D2D1::RectF(fx(0.225f) - earBtn * 0.5f, H * 0.13f - earBtn * 0.5f,
+                        fx(0.225f) + earBtn * 0.5f, H * 0.13f + earBtn * 0.5f),
             L"在线搜索", m_panel == Panel::OnlineSearch);
         add(ButtonId::Gear,
-            D2D1::RectF(W * 0.765f - earBtn * 0.5f, H * 0.145f - earBtn * 0.5f,
-                        W * 0.765f + earBtn * 0.5f, H * 0.145f + earBtn * 0.5f),
+            D2D1::RectF(fx(0.775f) - earBtn * 0.5f, H * 0.13f - earBtn * 0.5f,
+                        fx(0.775f) + earBtn * 0.5f, H * 0.13f + earBtn * 0.5f),
             L"⚙", m_panel == Panel::Settings);
-        const float mouthY = H * 0.80f;
+        const float mouthY = fy(0.815f);
         const float prevW = dip(52.0), playW = dip(66.0), nextW = dip(52.0);
         const float repeatW = dip(72.0);
         const float total = prevW + playW + nextW + repeatW + spacing * 3.0f;
-        float x = W * 0.5f - total * 0.5f;
+        float x = fx(0.5f) - total * 0.5f;
         auto mouth = [&](ButtonId id, float w, std::wstring label,
                          bool active = false) {
             add(id, D2D1::RectF(x, mouthY - dip(22.0), x + w, mouthY + dip(22.0)),
@@ -848,7 +907,7 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
         mouth(ButtonId::Repeat, repeatW, repeatLabel,
               m_controller.repeatMode() != AppController::RepeatMode::ListLoop);
         add(ButtonId::Eq,
-            D2D1::RectF(W * 0.125f, mouthY - dip(20.0), W * 0.125f + dip(62.0),
+            D2D1::RectF(fx(0.115f), mouthY - dip(20.0), fx(0.115f) + dip(62.0),
                         mouthY + dip(20.0)),
             m_controller.player()->eqEnabled() ? L"EQ ON" : L"EQ",
             m_controller.player()->eqEnabled() || m_panel == Panel::Eq);
@@ -856,10 +915,10 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
         const ButtonId capIds[] = {ButtonId::Minimize, ButtonId::Maximize,
                                    ButtonId::Close};
         for (int i = 0; i < 3; ++i) {
-            const float cy = H * (0.38f + i * 0.065f);
+            const float cy = fy(0.34f + i * 0.075f);
             add(capIds[i],
-                D2D1::RectF(W * 0.885f - capW * 0.5f, cy - capW * 0.5f,
-                            W * 0.885f + capW * 0.5f, cy + capW * 0.5f),
+                D2D1::RectF(fx(0.905f) - capW * 0.5f, cy - capW * 0.5f,
+                            fx(0.905f) + capW * 0.5f, cy + capW * 0.5f),
                 L"");
         }
         return buttons;
@@ -2235,9 +2294,10 @@ void JTApp::drawSpectrum(const D2D1_RECT_F &rect)
     const float bandW = (right - left) / kSpectrumBands;
     const float barW = std::max(1.0f, bandW * 0.68f);
     for (int i = 0; i < kSpectrumBands; ++i) {
-        const double value = std::clamp(m_spectrum[i], 0.0, 1.0);
+        // 静止时也有基线小柱，胡须频谱不消失
+        const double value = std::max(0.045, std::clamp(m_spectrum[i], 0.0, 1.0));
         const float x = left + i * bandW + (bandW - barW) * 0.5f;
-        if (value > 0.003) {
+        {
             theme::Color color = m_theme.colors.meterLow;
             if (value >= 0.85)
                 color = m_theme.colors.meterHigh;
@@ -2457,17 +2517,18 @@ void JTApp::drawCatProgress(const Layout &layout)
         drawLine(hoverX, rect.top, hoverX, rect.bottom, m_theme.colors.muted,
                  dip(m_theme.metrics.borderWidth), 0.7f);
         drawText(formatTime(m_waveHoverRatio * player->duration()),
-                 D2D1::RectF(hoverX - dip(40.0), rect.top - dip(22.0),
-                             hoverX + dip(40.0), rect.top),
+                 D2D1::RectF(hoverX - dip(40.0), rect.top - dip(42.0),
+                             hoverX + dip(40.0), rect.top - dip(20.0)),
                  m_formats.monoCenter.Get(), m_theme.colors.signal);
     }
+    // 时间标签在条上方两端，不被下巴弧裁
     drawText(formatTime(player->positionNow()),
-             D2D1::RectF(left, rect.bottom - dip(2.0), left + dip(90.0),
-                         rect.bottom + dip(20.0)),
+             D2D1::RectF(left, rect.top - dip(20.0), left + dip(90.0),
+                         rect.top + dip(2.0)),
              m_formats.monoLeft.Get(), m_theme.colors.signal);
     drawText(formatTime(player->duration()),
-             D2D1::RectF(right - dip(90.0), rect.bottom - dip(2.0), right,
-                         rect.bottom + dip(20.0)),
+             D2D1::RectF(right - dip(90.0), rect.top - dip(20.0), right,
+                         rect.top + dip(2.0)),
              m_formats.monoRight.Get(), m_theme.colors.muted);
 }
 
@@ -2475,7 +2536,6 @@ void JTApp::drawCatFace(const Layout &layout,
                         const std::vector<Button> &buttons)
 {
     const float W = rectWidth(layout.client);
-    const float H = rectHeight(layout.client);
     auto fillPolygon = [&](const std::array<D2D1_POINT_2F, 3> &pts,
                            const theme::Color &color, float alpha) {
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
@@ -2500,19 +2560,21 @@ void JTApp::drawCatFace(const Layout &layout,
         const D2D1_POINT_2F centroid = D2D1::Point2F(
             (ear[0].x + ear[1].x + ear[2].x) / 3.0f,
             (ear[0].y + ear[1].y + ear[2].y) / 3.0f);
+        // 内耳缩小并向耳尖偏移，脸盖住耳根后仍完整可见
+        const D2D1_POINT_2F center = D2D1::Point2F(
+            centroid.x + (ear[1].x - centroid.x) * 0.30f,
+            centroid.y + (ear[1].y - centroid.y) * 0.30f);
         std::array<D2D1_POINT_2F, 3> inner;
         for (int i = 0; i < 3; ++i)
             inner[i] = D2D1::Point2F(
-                centroid.x + (ear[i].x - centroid.x) * 0.52f,
-                centroid.y + (ear[i].y - centroid.y) * 0.52f);
+                center.x + (ear[i].x - centroid.x) * 0.42f,
+                center.y + (ear[i].y - centroid.y) * 0.42f);
         fillPolygon(inner, m_theme.colors.catInnerEar, 0.9f);
     };
 
-    // 双耳 + 内耳粉
+    // 双耳先画，圆脸随后盖住耳根（贴合无缝），内耳最后画
     fillPolygon(layout.catEarLeft, m_theme.colors.panel, 1.0f);
     fillPolygon(layout.catEarRight, m_theme.colors.panel, 1.0f);
-    innerEar(layout.catEarLeft);
-    innerEar(layout.catEarRight);
     // 圆脸
     const D2D1_ELLIPSE face = D2D1::Ellipse(
         D2D1::Point2F((layout.catFace.left + layout.catFace.right) * 0.5f,
@@ -2522,6 +2584,8 @@ void JTApp::drawCatFace(const Layout &layout,
     m_renderTarget->FillEllipse(face, m_brush.Get());
     m_brush->SetColor(toD2D(m_theme.colors.gold, 0.85f));
     m_renderTarget->DrawEllipse(face, m_brush.Get(), dip(2.0));
+    innerEar(layout.catEarLeft);
+    innerEar(layout.catEarRight);
 
     // 额头：正在播放 + 状态（耳间空白）
     std::wstring now = joinDisplay(m_controller.currentTitle(),
@@ -2531,7 +2595,10 @@ void JTApp::drawCatFace(const Layout &layout,
     else if (m_controller.previewActive())
         now = L"在线试听：" + now;
     drawText(now,
-             D2D1::RectF(W * 0.30f, H * 0.155f, W * 0.70f, H * 0.205f),
+             D2D1::RectF(layout.catFace.left + rectWidth(layout.catFace) * 0.28f,
+                         layout.catFace.top + rectHeight(layout.catFace) * 0.045f,
+                         layout.catFace.left + rectWidth(layout.catFace) * 0.72f,
+                         layout.catFace.top + rectHeight(layout.catFace) * 0.105f),
              m_formats.titleCenter.Get(),
              m_windowActive ? m_theme.colors.accent : m_theme.colors.muted);
 
@@ -2551,7 +2618,10 @@ void JTApp::drawCatFace(const Layout &layout,
                 nullptr);
             pushed = true;
         }
-        drawPowerMeter(eye, channel);
+        // 表窗内缩进眼椭圆，50/+3 数字不被剪裁
+        drawPowerMeter(insetRect(eye, rectWidth(eye) * 0.055f,
+                                 rectHeight(eye) * 0.09f),
+                       channel);
         if (pushed)
             m_renderTarget->PopLayer();
         m_brush->SetColor(toD2D(m_theme.colors.gold, 0.9f));
@@ -2576,7 +2646,8 @@ void JTApp::drawCatFace(const Layout &layout,
             const float y0 = layout.spectrum.top + rectHeight(layout.spectrum) *
                                                        (0.25f + i * 0.25f);
             drawLine(noseX + side * dip(46.0), y0,
-                     noseX + side * W * 0.40f, y0 + (i - 1) * dip(16.0),
+                     noseX + side * rectWidth(layout.catFace) * 0.40f,
+                     y0 + (i - 1) * dip(16.0),
                      m_theme.colors.ink, dip(1.6), 0.55f);
         }
     }
@@ -2613,8 +2684,10 @@ void JTApp::drawCatFace(const Layout &layout,
 
     if (!m_notice.empty() && GetTickCount64() < m_noticeUntil) {
         const float w = dip(300.0);
-        D2D1_RECT_F chip = D2D1::RectF((W - w) * 0.5f, H * 0.215f,
-                                       (W + w) * 0.5f, H * 0.215f + dip(30.0));
+        const float chipY =
+            layout.catFace.top + rectHeight(layout.catFace) * 0.115f;
+        D2D1_RECT_F chip = D2D1::RectF((W - w) * 0.5f, chipY,
+                                       (W + w) * 0.5f, chipY + dip(30.0));
         fillRoundRect(chip, m_theme.colors.panelAlt, 0.96f);
         strokeRoundRect(chip, m_theme.colors.signal,
                         dip(m_theme.metrics.borderWidth));
@@ -6333,8 +6406,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_GETMINMAXINFO: {
         auto *info = reinterpret_cast<MINMAXINFO *>(lp);
-        info->ptMinTrackSize.x = static_cast<LONG>(1024 * m_dpiScale);
-        info->ptMinTrackSize.y = static_cast<LONG>(640 * m_dpiScale);
+        const bool cat = m_controller.uiMode() == L"cat";
+        info->ptMinTrackSize.x =
+            static_cast<LONG>((cat ? 920 : 1024) * m_dpiScale);
+        info->ptMinTrackSize.y =
+            static_cast<LONG>((cat ? 780 : 640) * m_dpiScale);
         return 0;
     }
     case WM_PAINT:
