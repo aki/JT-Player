@@ -472,6 +472,7 @@ private:
     double m_discAngle = 0.0;                     // CD 碟旋转角（弧度）
     ULONGLONG m_lastTickMs = 0;
     int m_lastLyricsIndex = -2;
+    int m_lastBottomSecond = -1; // 底栏时间秒，变化才刷底栏
 
     // 波形：后台扫描整曲峰值，结果经 PostMessage 回 UI 线程
     WaveformScanner m_waveScanner;
