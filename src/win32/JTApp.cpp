@@ -2219,10 +2219,10 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     // 红段约 71.4%..80.4%；纵向数字行 30%、带 44%..49%、功率行 56.5%、
     // dB 79%、英文 90%。现有区域尺寸不同时整体等比例缩放。
     auto fracX = [&](float f) { return rect.left + w * f; };
-    const float cx = fracX(0.525f); // dB/英文中心（原图约 52.5%）
+    const float cx = fracX(0.5f); // 表盘水平中心：枢轴/dB/英文同在此线
     // 刻度横轴端点即原图 60 / 3 数字位置，针位映射与数字严格对齐
-    const float scaleLeft = fracX(0.211f);
-    const float scaleRight = fracX(0.838f);
+    const float scaleLeft = fracX(0.1865f);
+    const float scaleRight = fracX(0.8135f);
     auto scaleX = [&](double norm) {
         return scaleLeft + static_cast<float>(std::clamp(norm, -0.03, 1.03)) *
                                (scaleRight - scaleLeft);
@@ -2234,9 +2234,9 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     const float powerY = rect.top + h * 0.565f;      // 功率刻度行中心
     const float dbY = rect.top + h * 0.79f;          // dB 大字中心
     const float englishY = rect.top + h * 0.90f;     // 英文行中心
-    // 枢轴在表盘下方远处（原图针近竖直微倾）：枢轴越远针身越接近
-    // 竖直，静止在左端时也不再大幅斜躺
-    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 10.0f);
+    // 枢轴在表盘水平中心正下方：针绕中心摆动，左右端倾角对称；
+    // 距离 3.2 倍表高，静止左端微倾不斜躺，针尾向中心收拢
+    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 3.2f);
 
     // 表盘字号按表宽自适应（原图比例下右端刻度密，固定字号会叠字：
     // 10/5 挨成 105、功率行 0.01/0.1 与 1000/2000 重叠）。
@@ -2288,8 +2288,8 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 
     // 金色直刻度带：两端斜切的平行四边形（分横带填充，斜边随行偏移）
     // 原图带横向占比 10.1%..87.8%
-    const float stripLeft = fracX(0.101f);
-    const float stripRight = fracX(0.878f);
+    const float stripLeft = fracX(0.0765f);
+    const float stripRight = fracX(0.8535f);
     // 刻度带严格水平：直角矩形，不做斜切（用户反馈刻度斜）
     auto fillStripSegment = [&](float x0, float x1, const theme::Color &color,
                                 float alpha) {
@@ -2297,7 +2297,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     };
     fillStripSegment(stripLeft, stripRight, m_theme.colors.gold, 0.92f);
     // 红色区段按原图占比 71.4%..80.4%（0 在 76.6%，红段跨 0 两侧）
-    fillStripSegment(fracX(0.714f), fracX(0.804f), m_theme.colors.meterHigh,
+    fillStripSegment(fracX(0.6895f), fracX(0.7795f), m_theme.colors.meterHigh,
                      0.95f);
 
     // 主刻度线 + 数字（横条上方）。刻度线竖直，数字水平同行，
@@ -2333,15 +2333,15 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     }
     // 两端符号 - / +（原图占比 11.5% / 87.4%，与数字同行）
     drawText(L"-",
-             D2D1::RectF(fracX(0.115f) - numberShift - dip(14.0),
+             D2D1::RectF(fracX(0.0905f) - numberShift - dip(14.0),
                          numberY - dip(11.0),
-                         fracX(0.115f) - numberShift + dip(14.0),
+                         fracX(0.0905f) - numberShift + dip(14.0),
                          numberY + dip(11.0)),
              numberFormat, m_theme.colors.gold);
     drawText(L"+",
-             D2D1::RectF(fracX(0.874f) - numberShift - dip(14.0),
+             D2D1::RectF(fracX(0.8495f) - numberShift - dip(14.0),
                          numberY - dip(11.0),
-                         fracX(0.874f) - numberShift + dip(14.0),
+                         fracX(0.8495f) - numberShift + dip(14.0),
                          numberY + dip(11.0)),
              numberFormat, m_theme.colors.meterHigh);
     // 小刻度（主刻度之间，短竖线）
@@ -2351,7 +2351,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
         drawTick(x, tickLen * 0.75f, m_theme.colors.gold, dip(1.4), 0.85f);
     }
     // 红色区段上方四道红竖纹
-    const float redTickFrac[] = {0.730f, 0.755f, 0.780f, 0.805f};
+    const float redTickFrac[] = {0.7055f, 0.7305f, 0.7555f, 0.7805f};
     for (float f : redTickFrac)
         drawTick(fracX(f), tickLen * 0.9f, m_theme.colors.meterHigh, dip(1.8));
 
@@ -2360,8 +2360,8 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     {
         const wchar_t *powerLabel[] = {L"0.01", L"0.1", L"1",    L"10",
                                        L"100",  L"1000", L"2000"};
-        const float powerFrac[] = {0.290f, 0.372f, 0.447f, 0.519f,
-                                   0.590f, 0.685f, 0.762f};
+        const float powerFrac[] = {0.2655f, 0.3475f, 0.4225f, 0.4945f,
+                                   0.5655f, 0.6605f, 0.7375f};
         for (int i = 0; i < 7; ++i) {
             const float x = fracX(powerFrac[i]);
             // 功率数字水平同行（不上下错开），间距靠 frac 拉开
@@ -2377,7 +2377,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                 m_brush.Get());
         }
         // 原图功率刻度间的小点（无标签）
-        const float dotFrac[] = {0.335f, 0.405f, 0.483f, 0.555f, 0.640f};
+        const float dotFrac[] = {0.3105f, 0.3805f, 0.4585f, 0.5305f, 0.6155f};
         for (float f : dotFrac) {
             m_renderTarget->FillEllipse(
                 D2D1::Ellipse(D2D1::Point2F(fracX(f), powerY + dip(16.0)),
