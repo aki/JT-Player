@@ -2312,12 +2312,12 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     }
     // 两端符号 - / +，同样沿弧
     {
-        const D2D1_POINT_2F lp = arcPoint(-0.10, 1.20f);
+        const D2D1_POINT_2F lp = arcPoint(-0.06, 1.16f);
         drawText(L"-",
                  D2D1::RectF(lp.x - dip(14.0), lp.y - dip(11.0),
                              lp.x + dip(14.0), lp.y + dip(11.0)),
                  numberFormat, m_theme.colors.gold);
-        const D2D1_POINT_2F rp = arcPoint(1.08, 1.20f);
+        const D2D1_POINT_2F rp = arcPoint(1.05, 1.16f);
         drawText(L"+",
                  D2D1::RectF(rp.x - dip(14.0), rp.y - dip(11.0),
                              rp.x + dip(14.0), rp.y + dip(11.0)),
