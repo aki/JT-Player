@@ -2001,7 +2001,10 @@ double JTApp::waveformRatioAt(float x) const
     const float pad = dip(m_theme.metrics.padding);
     const float left = m_layout.waveform.left + pad;
     const float width = std::max(1.0f, rectWidth(m_layout.waveform) - pad * 2);
-    return std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0);
+    const double ratio =
+        std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0);
+    // 量化到像素：悬停线每移动 1px 才变，避免鼠标微动逐事件重绘
+    return std::floor(ratio * width) / width;
 }
 
 // 拖动中只更新预览位置/时间，不 seek（避免 FFmpeg 流重建卡顿）；
@@ -3409,7 +3412,31 @@ void JTApp::onPaint()
     m_layout = computeLayout();
     if (createDeviceResources() && ensureTextFormats()) {
         m_buttons = buildButtons(m_layout);
+        // 脏区绘制：此前忽略 ps.rcPaint，任何局部失效（进度悬停/
+        // 按钮 hover/仪表 tick）都整窗 Clear+全量重绘+Present(1)
+        // 阻塞等垂直同步，鼠标移动事件排队叠加即屏闪。现代交换链
+        // 路径只画脏区并用 Present1 报脏区，DWM 保留其余区域；
+        // 旧 HwndRT 路径背缓冲不保证保留，仍整窗画。
+        const D2D1_SIZE_F targetSize = m_renderTarget->GetSize();
+        D2D1_RECT_F dirty = D2D1::RectF(0.0f, 0.0f, targetSize.width,
+                                        targetSize.height);
+        if (m_useModern && ps.rcPaint.right > ps.rcPaint.left &&
+            ps.rcPaint.bottom > ps.rcPaint.top) {
+            dirty = D2D1::RectF(
+                std::max(0.0f, static_cast<float>(ps.rcPaint.left)),
+                std::max(0.0f, static_cast<float>(ps.rcPaint.top)),
+                std::min(targetSize.width,
+                         static_cast<float>(ps.rcPaint.right)),
+                std::min(targetSize.height,
+                         static_cast<float>(ps.rcPaint.bottom)));
+        }
+        auto intersects = [&](const D2D1_RECT_F &r) {
+            return r.left < dirty.right && r.right > dirty.left &&
+                   r.top < dirty.bottom && r.bottom > dirty.top;
+        };
         m_renderTarget->BeginDraw();
+        m_renderTarget->PushAxisAlignedClip(dirty,
+                                            D2D1_ANTIALIAS_MODE_ALIASED);
         // 搜索 EDIT 可见时，D2D 绘制剪裁排除 EDIT 矩形：HWND render
         // target 的 Clear/填充不受 WS_CLIPCHILDREN 约束，不排除就会
         // 把 EDIT 输入文字整块涂掉（子窗不失效、只剩光标闪）。
@@ -3465,16 +3492,23 @@ void JTApp::onPaint()
         if (catModeActive()) {
             drawCatFace(m_layout, m_buttons); // 大猫脸（列表不显示）
         } else {
-            drawLeftPanel(m_layout);
-            drawCenterPanel(m_layout);
-            drawRightPanel(m_layout);
-            drawTopBar(m_layout, m_buttons);
-            drawBottomBar(m_layout, m_buttons);
+            // 只画与脏区相交的分区，省掉无关区文本/波形/表盘命令
+            if (intersects(m_layout.left))
+                drawLeftPanel(m_layout);
+            if (intersects(m_layout.center))
+                drawCenterPanel(m_layout);
+            if (intersects(m_layout.right))
+                drawRightPanel(m_layout);
+            if (intersects(m_layout.topBar))
+                drawTopBar(m_layout, m_buttons);
+            if (intersects(m_layout.bottomBar))
+                drawBottomBar(m_layout, m_buttons);
             for (const Button &button : m_buttons) {
-                if (button.id == ButtonId::AddFiles ||
-                    button.id == ButtonId::AddFolder ||
-                    button.id == ButtonId::DeleteSelected ||
-                    button.id == ButtonId::ClearPlaylist)
+                if ((button.id == ButtonId::AddFiles ||
+                     button.id == ButtonId::AddFolder ||
+                     button.id == ButtonId::DeleteSelected ||
+                     button.id == ButtonId::ClearPlaylist) &&
+                    intersects(button.rect))
                     drawButton(button);
             }
         }
@@ -3483,18 +3517,30 @@ void JTApp::onPaint()
         // 有 EDIT 时回主层画，保证输入框剪裁逻辑不变。
         const bool panelOnOverlay = m_useDComp && !panelEditVisible;
         if (!panelOnOverlay) {
-            drawPanel(); // W4 浮层（EQ/设置）
-            drawOverlay(); // 右键菜单/属性/删除确认压在最上层
+            if (m_panel != Panel::None && intersects(panelRect()))
+                drawPanel(); // W4 浮层（EQ/设置）
+            if (m_overlay != Overlay::None && intersects(overlayRect()))
+                drawOverlay(); // 右键菜单/属性/删除确认压在最上层
         }
         if (clipPushed)
             m_renderTarget->PopLayer();
+        m_renderTarget->PopAxisAlignedClip();
         const HRESULT drawHr = m_renderTarget->EndDraw();
         if (drawHr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
             discardDeviceResources();
         } else if (m_useModern && m_swapChain) {
-            // 现代路径呈现：Present 失败（设备移除等）丢弃重建，
-            // 下次绘制现代优先、失败回退旧路径，不黑屏。
-            if (FAILED(m_swapChain->Present(1, 0)))
+            // 现代路径呈现：Present1 只报脏区（其余区域 DWM 保留），
+            // 同步间隔 0 不阻塞 UI 线程等垂直同步（窗口合成由 DWM
+            // 节拍，不撕裂）；此前 Present(1) 在 WM_PAINT 里阻塞，
+            // hover 事件排队是屏闪主因。失败丢弃重建，不黑屏。
+            RECT dirtyRect = {static_cast<LONG>(dirty.left),
+                              static_cast<LONG>(dirty.top),
+                              static_cast<LONG>(std::ceil(dirty.right)),
+                              static_cast<LONG>(std::ceil(dirty.bottom))};
+            DXGI_PRESENT_PARAMETERS presentParams = {};
+            presentParams.DirtyRectsCount = 1;
+            presentParams.pDirtyRects = &dirtyRect;
+            if (FAILED(m_swapChain->Present1(0, 0, &presentParams)))
                 discardDeviceResources();
             else if (panelOnOverlay)
                 drawOverlayLayer();
@@ -3530,7 +3576,7 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     m_renderTarget = mainTarget;
     m_brush = mainBrush;
     if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
-        FAILED(m_overlaySwapChain->Present(1, 0))) {
+        FAILED(m_overlaySwapChain->Present(0, 0))) // 不阻塞等垂直同步 {
         discardDeviceResources();
         invalidate();
         return;
@@ -4098,7 +4144,11 @@ void JTApp::setVolumeFromX(float x)
     const double volume = std::clamp(
         static_cast<double>((x - m_layout.volumeTrack.left) / width), 0.0, 1.0);
     m_controller.player()->setVolume(volume);
-    invalidate();
+    // 只刷音量区（含旋钮），拖动中不全窗重绘
+    invalidateRect(D2D1::RectF(m_layout.volumeTrack.left - dip(10.0),
+                               m_layout.volumeTrack.top - dip(28.0),
+                               m_layout.volumeTrack.right + dip(10.0),
+                               m_layout.volumeTrack.bottom + dip(28.0)));
 }
 
 void JTApp::activateButton(ButtonId id)
@@ -5992,7 +6042,10 @@ void JTApp::panelDragTo(float x, float y)
         }
         break;
     }
-    invalidate();
+    // 拖滑杆只刷面板（字号滑杆另刷歌词区、音量另刷底栏）
+    invalidateRect(panelRect());
+    invalidateRect(m_layout.lyricsStage);
+    invalidateRect(m_layout.bottomBar);
 }
 
 void JTApp::activatePanelHit(const PanelHit &hit)
@@ -6618,7 +6671,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 invalidateRect(m_layout.rightMeters);
                 invalidateRect(m_layout.spectrum);
                 invalidateRect(m_layout.rightCover); // 旋转碟
-                invalidateRect(m_layout.bottomBar);  // 时间读数
+                // 底栏时间只在秒变化时刷，不随 20fps tick 整栏重绘
+                const int bottomSecond = static_cast<int>(
+                    m_controller.player()->positionNow());
+                if (bottomSecond != m_lastBottomSecond) {
+                    m_lastBottomSecond = bottomSecond;
+                    invalidateRect(m_layout.bottomBar);
+                }
                 if (current != m_lastLyricsIndex ||
                     std::abs(m_lyricsDisplayIndex - target) > 0.002)
                     invalidateRect(m_layout.lyricsStage);
@@ -6948,28 +7007,40 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                      m_layout.list.top) / trackRange),
                 0.0, 1.0);
             m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
-            invalidate();
+            invalidateRect(m_layout.list); // 拖滚动条只刷列表
             return 0;
         }
         const Button *button = buttonAt(x, y);
         const ButtonId hover = button && button->enabled ? button->id : ButtonId::None;
         if (hover != m_hoverButton) {
+            // 只刷旧/新按钮矩形，不全窗重绘
+            for (const Button &b : m_buttons) {
+                if (b.id == m_hoverButton || b.id == hover)
+                    invalidateRect(b.rect);
+            }
             m_hoverButton = hover;
-            invalidate();
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         m_mouseTracking = false;
+        // 只刷原 hover 区域，不全窗重绘
+        for (const Button &b : m_buttons) {
+            if (b.id == m_hoverButton)
+                invalidateRect(b.rect);
+        }
         m_hoverButton = ButtonId::None;
+        if (m_overlayHover != 0)
+            invalidateRect(overlayRect());
         m_overlayHover = 0;
+        if (m_panelHoverAction != 0)
+            invalidateRect(panelRect());
         m_panelHoverAction = 0;
         m_panelHoverArg = -1;
         if (m_waveHoverRatio >= 0.0) {
             m_waveHoverRatio = -1.0;
             invalidateRect(m_layout.waveform);
         }
-        invalidate();
         return 0;
     case WM_LBUTTONDOWN: {
         ::SetFocus(hwnd);
@@ -7159,21 +7230,21 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (catModeActive()) {
             m_controller.player()->setVolume(
                 m_controller.player()->volume() + (delta > 0 ? 0.05 : -0.05));
-            invalidate();
+            invalidateRect(D2D1::RectF(m_layout.volumeTrack.left - dip(10.0), m_layout.volumeTrack.top - dip(28.0), m_layout.volumeTrack.right + dip(10.0), m_layout.volumeTrack.bottom + dip(28.0))); // 猫形音量区
             return 0;
         }
         if (contains(m_layout.list, static_cast<float>(pt.x),
                      static_cast<float>(pt.y))) {
             m_listScrollY -= delta / 120.0 * dip(m_theme.metrics.rowHeight) * 3.0;
             clampListScroll();
-            invalidate();
+            invalidateRect(m_layout.list); // 滚轮只刷列表
             return 0;
         }
         if (contains(m_layout.bottomBar, static_cast<float>(pt.x),
                      static_cast<float>(pt.y))) {
             m_controller.player()->setVolume(
                 m_controller.player()->volume() + (delta > 0 ? 0.05 : -0.05));
-            invalidate();
+            invalidateRect(m_layout.bottomBar); // 滚轮调音量只刷底栏
             return 0;
         }
         return 0;
