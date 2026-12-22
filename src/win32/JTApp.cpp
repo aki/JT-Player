@@ -2188,7 +2188,7 @@ void JTApp::drawWaveform(const Layout &layout)
 void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
 {
     // Accuphase 金嗓子式功率表（按照片样式）：黑玻璃表窗 + 琥珀背光，
-    // 水平金色直刻度带（两端斜切），数字在带上方、功率刻度在带下方，
+    // 水平金色直刻度带（水平矩形，刻度线竖直），数字在带上方、功率刻度在带下方，
     // 0 附近红色区段；细长指针枢轴在表盘下方，针尖越过数字行；
     // 下方居中 dB 大字 + PEAK POWER/WATTS 2 OHMS 全文。
     // 刻度 -60..+3 dB 非线性（右端密），经典双表与猫形眼表共用。
@@ -2236,7 +2236,7 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     const float englishY = rect.top + h * 0.90f;     // 英文行中心
     // 枢轴在表盘下方远处（原图针近竖直微倾）：枢轴越远针身越接近
     // 竖直，静止在左端时也不再大幅斜躺
-    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 3.2f);
+    const D2D1_POINT_2F pivot = D2D1::Point2F(cx, rect.bottom + h * 10.0f);
 
     // 表盘字号按表宽自适应（原图比例下右端刻度密，固定字号会叠字：
     // 10/5 挨成 105、功率行 0.01/0.1 与 1000/2000 重叠）。
@@ -2290,47 +2290,34 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     // 原图带横向占比 10.1%..87.8%
     const float stripLeft = fracX(0.101f);
     const float stripRight = fracX(0.878f);
-    const float slant = stripH * 0.9f;
+    // 刻度带严格水平：直角矩形，不做斜切（用户反馈刻度斜）
     auto fillStripSegment = [&](float x0, float x1, const theme::Color &color,
                                 float alpha) {
-        const int rows = 12;
-        for (int i = 0; i < rows; ++i) {
-            const float t0 = static_cast<float>(i) / rows;
-            const float t1 = static_cast<float>(i + 1) / rows;
-            // 斜切：顶边相对底边右移 slant（仿照片两端斜口）
-            const float shift0 = slant * (1.0f - t0);
-            const float shift1 = slant * (1.0f - t1);
-            fillRect(D2D1::RectF(x0 + shift0, stripTop + t0 * stripH,
-                                 x1 + shift1, stripTop + t1 * stripH + 0.5f),
-                     color, alpha);
-        }
+        fillRect(D2D1::RectF(x0, stripTop, x1, stripBottom), color, alpha);
     };
-    fillStripSegment(stripLeft, stripRight - slant, m_theme.colors.gold, 0.92f);
+    fillStripSegment(stripLeft, stripRight, m_theme.colors.gold, 0.92f);
     // 红色区段按原图占比 71.4%..80.4%（0 在 76.6%，红段跨 0 两侧）
     fillStripSegment(fracX(0.714f), fracX(0.804f), m_theme.colors.meterHigh,
                      0.95f);
 
-    // 主刻度线 + 数字（横条上方）。数字中心与刻度线下端严格同 x
-    // （不再做放射偏移）；刻度线按原图斜向：上端相对下端左移。
+    // 主刻度线 + 数字（横条上方）。刻度线竖直，数字水平同行，
+    // 数字中心与刻度线严格同 x。
     // 顺序按照片：- 60 40 30 20 10 5 0 3 +
     const int tickDb[] = {-60, -40, -30, -20, -10, -5, 0, 3};
     const float tickLen = std::max(dip(9.0), h * 0.11f);
-    const float tickSlant = tickLen * 0.55f; // 原图刻度线倾角
-    // 数字中心对齐刻度线下端（刻度带处）的 x，刻度线保持原图斜向
+    // 刻度线竖直（不斜）：上下端同 x，数字中心与刻度线同 x 同行
     const float numberShift = 0.0f;
     auto drawTick = [&](float x, float len, const theme::Color &color,
                         float width, float alpha = 1.0f) {
-        drawLine(x, stripTop, x - tickSlant * (len / tickLen),
-                 stripTop - len, color, width, alpha);
+        drawLine(x, stripTop, x, stripTop - len, color, width, alpha);
     };
     for (int i = 0; i < 8; ++i) {
         const int db = tickDb[i];
         const float x = scaleX(visual::powerMeterDbToNormalized(db));
         const theme::Color color = db > 0 ? m_theme.colors.meterHigh
                                           : m_theme.colors.gold;
-        // 原图 0 处无金色主刻度线（红斜纹代替），其余都有
-        if (db != 0)
-            drawTick(x, tickLen, color, dip(2.0));
+        // 0 处红色竖刻度，其余金色
+        drawTick(x, tickLen, color, dip(2.0));
         if (db == -60) {
             // 照片中 60 处为双刻度线（第二道在右侧）
             drawTick(x + w * 0.018f, tickLen, color, dip(2.0));
@@ -2357,13 +2344,13 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
                          fracX(0.874f) - numberShift + dip(14.0),
                          numberY + dip(11.0)),
              numberFormat, m_theme.colors.meterHigh);
-    // 小刻度（主刻度之间，短斜线；原图 -35/-25/-15 附近各一道）
+    // 小刻度（主刻度之间，短竖线）
     const double minorDb[] = {-35, -25, -15};
     for (double db : minorDb) {
         const float x = scaleX(visual::powerMeterDbToNormalized(db));
         drawTick(x, tickLen * 0.75f, m_theme.colors.gold, dip(1.4), 0.85f);
     }
-    // 红色区段上方四道红斜纹（原图占比约 73% / 75.5% / 78% / 80.5%）
+    // 红色区段上方四道红竖纹
     const float redTickFrac[] = {0.730f, 0.755f, 0.780f, 0.805f};
     for (float f : redTickFrac)
         drawTick(fracX(f), tickLen * 0.9f, m_theme.colors.meterHigh, dip(1.8));
@@ -2373,14 +2360,12 @@ void JTApp::drawPowerMeter(const D2D1_RECT_F &rect, int channel)
     {
         const wchar_t *powerLabel[] = {L"0.01", L"0.1", L"1",    L"10",
                                        L"100",  L"1000", L"2000"};
-        const float powerFrac[] = {0.302f, 0.364f, 0.447f, 0.519f,
-                                   0.590f, 0.698f, 0.745f};
+        const float powerFrac[] = {0.290f, 0.372f, 0.447f, 0.519f,
+                                   0.590f, 0.685f, 0.762f};
         for (int i = 0; i < 7; ++i) {
             const float x = fracX(powerFrac[i]);
-            // 相邻标签上下错开一行：0.01/0.1、1000/2000 间距仅
-            // 6.2%/4.7% 表宽，同行必叠字；小点仍在真实刻度位
-            const float labelY = powerY + ((i % 2 == 0) ? -dip(6.5)
-                                                        : dip(6.5));
+            // 功率数字水平同行（不上下错开），间距靠 frac 拉开
+            const float labelY = powerY;
             drawText(powerLabel[i],
                      D2D1::RectF(x - dip(21.0), labelY - dip(8.0),
                                  x + dip(21.0), labelY + dip(8.0)),
