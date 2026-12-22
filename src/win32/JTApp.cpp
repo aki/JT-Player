@@ -3576,7 +3576,7 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     m_renderTarget = mainTarget;
     m_brush = mainBrush;
     if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
-        FAILED(m_overlaySwapChain->Present(0, 0))) // 不阻塞等垂直同步 {
+        FAILED(m_overlaySwapChain->Present(0, 0))) { // 不阻塞等垂直同步
         discardDeviceResources();
         invalidate();
         return;
