@@ -943,7 +943,7 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
 
     if (catModeActive()) {
         // 猫形按钮：左耳在线搜索 / 右耳设置 / 嘴巴播放控制 /
-        // 左腮 EQ / 右脸侧最小化·最大化·关闭（竖排，保证能关窗）
+        // 左腮 EQ / 右脸侧最小化·关闭（竖排，无最大化，保证能关窗）
         const D2D1_RECT_F face = layout.catFace;
         const float faceW = rectWidth(face);
         const float faceH = rectHeight(face);
@@ -997,9 +997,8 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
             m_controller.player()->eqEnabled() ? L"EQ ON" : L"EQ",
             m_controller.player()->eqEnabled() || m_panel == Panel::Eq);
         const float capW = dip(38.0);
-        const ButtonId capIds[] = {ButtonId::Minimize, ButtonId::Maximize,
-                                   ButtonId::Close};
-        for (int i = 0; i < 3; ++i) {
+        const ButtonId capIds[] = {ButtonId::Minimize, ButtonId::Close};
+        for (int i = 0; i < 2; ++i) {
             const float cy = fy(0.34f + i * 0.075f);
             add(capIds[i],
                 D2D1::RectF(fx(0.905f) - capW * 0.5f, cy - capW * 0.5f,
