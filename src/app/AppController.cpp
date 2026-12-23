@@ -356,6 +356,14 @@ void AppController::setCloseToTray(bool enabled)
     saveState();
 }
 
+void AppController::setAutoPlayOnOpen(bool enabled)
+{
+    if (m_autoPlayOnOpen == enabled)
+        return;
+    m_autoPlayOnOpen = enabled;
+    saveState();
+}
+
 void AppController::setUiMode(const std::wstring &mode)
 {
     if (mode != L"classic" && mode != L"cat")
@@ -624,6 +632,7 @@ void AppController::saveState() const
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
     root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
+    root.set(L"autoPlayOnOpen", json::Value(m_autoPlayOnOpen));
     root.set(L"uiMode", json::Value(m_uiMode)); // 经典/猫形，Qt 版忽略
     // S0 在线音源（路径+启用状态，顺序即取链顺序）与下载设置
     json::Value sources = json::Value::array();
@@ -698,6 +707,7 @@ void AppController::restoreState()
             m_skinName = skin;
     }
     m_closeToTray = boolField(root, L"closeToTray", false);
+    m_autoPlayOnOpen = boolField(root, L"autoPlayOnOpen", false);
     {
         const std::wstring mode = stringField(root, L"uiMode");
         if (mode == L"classic" || mode == L"cat")
@@ -740,12 +750,13 @@ void AppController::restoreState()
     if (m_events.onSettingsChanged)
         m_events.onSettingsChanged();
 
-    // 断点续播：恢复当前曲并定位到上次位置，暂停状态等用户按播放
+    // 断点续播：恢复当前曲并定位到上次位置；打开播放开则直接续播，
+    // 关则暂停状态等用户按播放
     const int cur = m_playlist.currentIndex();
     const Track t = m_playlist.trackAt(cur);
     const std::wstring savedPath = stringField(root, L"currentPath");
     if (!t.path.empty() && t.path == savedPath) {
-        if (m_player.openPath(t.path, false)) {
+        if (m_player.openPath(t.path, m_autoPlayOnOpen)) {
             const double pos = numberField(root, L"position", 0.0);
             if (pos > 0.0 && pos < m_player.duration())
                 m_player.seek(pos);

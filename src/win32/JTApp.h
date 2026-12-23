@@ -262,6 +262,7 @@ private:
         kPanelUiMode,         // arg: 0 经典 / 1 猫形
         kPanelRepoLink,       // 设置底部：GitHub 仓库链接
         kPanelCheckUpdate,    // 设置底部：检查更新图标
+        kPanelAutoPlayToggle, // 通用/播放：打开播放开关
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -271,6 +272,14 @@ private:
     void drawPanel();
     void drawEqPanel(const D2D1_RECT_F &panel);
     void drawSettingsPanel(const D2D1_RECT_F &panel);
+    // 通用设置分类布局（播放/歌词/界面/关于）：命中与绘制共用行 Y（dip 偏移）
+    struct SettingsRows {
+        float playHeader, autoPlay, volume, repeat, eq;
+        float lyricsHeader, font, color, offset, online;
+        float uiHeader, skin, uiMode, tray;
+        float aboutHeader, aboutLine1, aboutLine2, repo;
+    };
+    SettingsRows settingsRows() const;
     void drawSourcesTab(const D2D1_RECT_F &panel);
     void drawOnlineSearchPanel(const D2D1_RECT_F &panel);
     void importSourcesDialog();

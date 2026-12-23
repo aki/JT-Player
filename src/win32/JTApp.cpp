@@ -4549,6 +4549,32 @@ D2D1_RECT_F JTApp::panelRect() const
     return D2D1::RectF(left, top, left + width, top + height);
 }
 
+JTApp::SettingsRows JTApp::settingsRows() const
+{
+    // 通用页四类：播放 / 歌词 / 界面 / 关于。类标题 22dip、行距 34dip、
+    // 控件高 28dip，整页塞进 700dip 面板（状态行在 repo 下方）。
+    SettingsRows r;
+    r.playHeader = 90.0f;
+    r.autoPlay = 114.0f;
+    r.volume = 148.0f;
+    r.repeat = 182.0f;
+    r.eq = 216.0f;
+    r.lyricsHeader = 252.0f;
+    r.font = 276.0f;
+    r.color = 310.0f;
+    r.offset = 344.0f;
+    r.online = 378.0f;
+    r.uiHeader = 414.0f;
+    r.skin = 438.0f;
+    r.uiMode = 472.0f;
+    r.tray = 506.0f;
+    r.aboutHeader = 542.0f;
+    r.aboutLine1 = 566.0f;
+    r.aboutLine2 = 590.0f;
+    r.repo = 618.0f;
+    return r;
+}
+
 std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
 {
     std::vector<PanelHit> hits;
@@ -4714,62 +4740,68 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
         return hits;
     }
 
-    // 设置面板（通用页）：每行 42dip，标签列 24..140，控件从 150 起
-    auto rowY = [&](int row) { return panel.top + dip(94.0 + row * 42.0); };
+    // 设置面板（通用页）：播放 / 歌词 / 界面 / 关于四类，
+    // 标签列 24..140，控件从 150 起，行 Y 见 settingsRows()
+    const SettingsRows rows = settingsRows();
     const float ctrlX = panel.left + dip(150.0);
     const float sliderRight = panel.left + dip(500.0);
-    auto sliderHit = [&](int row, int action) {
-        add(D2D1::RectF(ctrlX, rowY(row), sliderRight, rowY(row) + dip(34.0)),
+    const float ctrlH = dip(28.0);
+    auto rowTop = [&](float row) { return panel.top + dip(row); };
+    auto sliderHit = [&](float row, int action) {
+        add(D2D1::RectF(ctrlX, rowTop(row), sliderRight,
+                        rowTop(row) + ctrlH),
             action);
     };
-    sliderHit(0, kPanelFontSlider);
-    for (int i = 0; i < kLyricsColorPresetCount; ++i) {
-        const float left = ctrlX + i * dip(44.0);
-        add(D2D1::RectF(left, rowY(1) + dip(2.0), left + dip(36.0),
-                        rowY(1) + dip(32.0)),
-            kPanelColorSwatch, i);
-    }
-    add(D2D1::RectF(ctrlX + dip(272.0), rowY(1), ctrlX + dip(356.0),
-                    rowY(1) + dip(34.0)),
-        kPanelColorCustom);
-    sliderHit(2, kPanelOffsetSlider);
-    add(D2D1::RectF(ctrlX, rowY(3), ctrlX + dip(118.0),
-                    rowY(3) + dip(34.0)),
-        kPanelOnlineToggle);
-    sliderHit(4, kPanelVolumeSlider);
+    auto buttonHit = [&](float row, double width, int action, int arg = 0) {
+        add(D2D1::RectF(ctrlX, rowTop(row), ctrlX + dip(width),
+                        rowTop(row) + ctrlH),
+            action, arg);
+    };
+    // 播放：打开播放 / 音量 / 循环模式 / 均衡器
+    buttonHit(rows.autoPlay, 118.0, kPanelAutoPlayToggle);
+    sliderHit(rows.volume, kPanelVolumeSlider);
     for (int i = 0; i < 3; ++i) {
         const float left = ctrlX + i * dip(122.0);
-        add(D2D1::RectF(left, rowY(5), left + dip(114.0),
-                        rowY(5) + dip(34.0)),
+        add(D2D1::RectF(left, rowTop(rows.repeat), left + dip(114.0),
+                        rowTop(rows.repeat) + ctrlH),
             kPanelRepeatMode, i);
     }
-    // 皮肤：一行最多 4 个（随包 default + deepblue，用户可再加）
+    buttonHit(rows.eq, 160.0, kPanelOpenEq);
+    // 歌词：字号 / 当前行颜色 / 偏移 / 在线歌词
+    sliderHit(rows.font, kPanelFontSlider);
+    for (int i = 0; i < kLyricsColorPresetCount; ++i) {
+        const float left = ctrlX + i * dip(44.0);
+        add(D2D1::RectF(left, rowTop(rows.color) + dip(1.0),
+                        left + dip(36.0), rowTop(rows.color) + dip(27.0)),
+            kPanelColorSwatch, i);
+    }
+    add(D2D1::RectF(ctrlX + dip(272.0), rowTop(rows.color),
+                    ctrlX + dip(356.0), rowTop(rows.color) + ctrlH),
+        kPanelColorCustom);
+    sliderHit(rows.offset, kPanelOffsetSlider);
+    buttonHit(rows.online, 118.0, kPanelOnlineToggle);
+    // 界面：皮肤（一行最多 4 个）/ 界面模式 / 关闭到托盘
     const int skinCount =
         std::min<int>(static_cast<int>(m_skinStems.size()), 4);
     for (int i = 0; i < skinCount; ++i) {
         const float left = ctrlX + i * dip(122.0);
-        add(D2D1::RectF(left, rowY(6), left + dip(114.0),
-                        rowY(6) + dip(34.0)),
+        add(D2D1::RectF(left, rowTop(rows.skin), left + dip(114.0),
+                        rowTop(rows.skin) + ctrlH),
             kPanelSkinChoice, i);
     }
-    add(D2D1::RectF(ctrlX, rowY(7), ctrlX + dip(160.0),
-                    rowY(7) + dip(34.0)),
-        kPanelOpenEq);
-    add(D2D1::RectF(ctrlX, rowY(8), ctrlX + dip(118.0),
-                    rowY(8) + dip(34.0)),
-        kPanelCloseToTrayToggle);
     for (int i = 0; i < 2; ++i) {
         const float left = ctrlX + i * dip(122.0);
-        add(D2D1::RectF(left, rowY(9), left + dip(114.0),
-                        rowY(9) + dip(34.0)),
+        add(D2D1::RectF(left, rowTop(rows.uiMode), left + dip(114.0),
+                        rowTop(rows.uiMode) + ctrlH),
             kPanelUiMode, i);
     }
-    // 最下方：GitHub 仓库链接 + 检查更新图标（关于区下方一行）
-    const float repoY = panel.top + dip(94.0 + 10 * 42.0 + 6.0 + 88.0);
-    add(D2D1::RectF(ctrlX, repoY, ctrlX + dip(300.0), repoY + dip(34.0)),
+    buttonHit(rows.tray, 118.0, kPanelCloseToTrayToggle);
+    // 关于：GitHub 仓库链接 + 检查更新图标
+    add(D2D1::RectF(ctrlX, rowTop(rows.repo), ctrlX + dip(300.0),
+                    rowTop(rows.repo) + ctrlH),
         kPanelRepoLink);
-    add(D2D1::RectF(ctrlX + dip(312.0), repoY, ctrlX + dip(348.0),
-                    repoY + dip(34.0)),
+    add(D2D1::RectF(ctrlX + dip(312.0), rowTop(rows.repo),
+                    ctrlX + dip(348.0), rowTop(rows.repo) + ctrlH),
         kPanelCheckUpdate);
     return hits;
 }
@@ -4977,21 +5009,54 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
     auto hovered = [&](int action, int arg) {
         return m_panelHoverAction == action && m_panelHoverArg == arg;
     };
-    const wchar_t *const rowLabels[] = {
-        L"歌词字号", L"当前行颜色", L"歌词偏移", L"在线歌词",
-        L"音量",     L"循环模式",   L"皮肤",     L"均衡器",
-        L"关闭到托盘", L"界面模式",
-    };
-    for (int row = 0; row < 10; ++row) {
-        const float y = panel.top + dip(94.0 + row * 42.0);
-        drawText(rowLabels[row],
+    const SettingsRows rows = settingsRows();
+    // 分类标题：小字强调色 + 横线，与下方行区分开
+    auto sectionHeader = [&](const wchar_t *title, float row) {
+        const float y = panel.top + dip(row);
+        drawText(title,
                  D2D1::RectF(panel.left + dip(24.0), y,
-                             panel.left + dip(140.0), y + dip(34.0)),
+                             panel.left + dip(140.0), y + dip(22.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.signal);
+        drawLine(panel.left + dip(150.0), y + dip(11.0),
+                 panel.right - dip(24.0), y + dip(11.0),
+                 m_theme.colors.line, dip(m_theme.metrics.borderWidth),
+                 0.6f);
+    };
+    sectionHeader(L"播放", rows.playHeader);
+    sectionHeader(L"歌词", rows.lyricsHeader);
+    sectionHeader(L"界面", rows.uiHeader);
+    sectionHeader(L"关于", rows.aboutHeader);
+    const struct {
+        const wchar_t *label;
+        float row;
+    } rowLabels[] = {
+        {L"打开播放", rows.autoPlay}, {L"音量", rows.volume},
+        {L"循环模式", rows.repeat},   {L"均衡器", rows.eq},
+        {L"歌词字号", rows.font},     {L"当前行颜色", rows.color},
+        {L"歌词偏移", rows.offset},   {L"在线歌词", rows.online},
+        {L"皮肤", rows.skin},         {L"界面模式", rows.uiMode},
+        {L"关闭到托盘", rows.tray},
+    };
+    for (const auto &item : rowLabels) {
+        const float y = panel.top + dip(item.row);
+        drawText(item.label,
+                 D2D1::RectF(panel.left + dip(24.0), y,
+                             panel.left + dip(140.0), y + dip(28.0)),
                  m_formats.baseLeft.Get(), m_theme.colors.ink);
     }
     const float valueX = panel.left + dip(514.0);
     for (const PanelHit &hit : m_panelHits) {
         switch (hit.action) {
+        case kPanelAutoPlayToggle:
+            drawPanelButton(
+                hit.rect, m_controller.autoPlayOnOpen() ? L"开" : L"关",
+                m_controller.autoPlayOnOpen(),
+                hovered(hit.action, hit.arg));
+            drawText(L"启动时自动续播上次曲目",
+                     D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
         case kPanelFontSlider: {
             drawHSlider(hit.rect,
                         (m_controller.lyricsFontSize() - 14) / 26.0);
@@ -5115,33 +5180,31 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
             break;
         }
     }
-    // 关于
-    const float aboutY = panel.top + dip(94.0 + 10 * 42.0 + 6.0);
-    drawLine(panel.left + dip(24.0), aboutY - dip(8.0),
-             panel.right - dip(24.0), aboutY - dip(8.0),
-             m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-    drawText(L"关于",
-             D2D1::RectF(panel.left + dip(24.0), aboutY,
-                         panel.left + dip(140.0), aboutY + dip(30.0)),
-             m_formats.baseLeft.Get(), m_theme.colors.ink);
+    // 关于：标题行右侧版本号，下方两行引擎说明
     drawText(L"JT Player " JT_WIDEN(JT_PLAYER_VERSION)
              L"（Win32 + Direct2D）· 免费分发",
-             D2D1::RectF(panel.left + dip(150.0), aboutY,
-                         panel.right - dip(24.0), aboutY + dip(28.0)),
+             D2D1::RectF(panel.left + dip(150.0),
+                         panel.top + dip(rows.aboutHeader),
+                         panel.right - dip(24.0),
+                         panel.top + dip(rows.aboutHeader) + dip(22.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
     drawText(L"音频引擎 BASS / BASS_FX（Un4seen，非商业免费，商用需授权）",
-             D2D1::RectF(panel.left + dip(150.0), aboutY + dip(28.0),
-                         panel.right - dip(24.0), aboutY + dip(56.0)),
+             D2D1::RectF(panel.left + dip(150.0),
+                         panel.top + dip(rows.aboutLine1),
+                         panel.right - dip(24.0),
+                         panel.top + dip(rows.aboutLine1) + dip(24.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
     drawText(L"额外格式解码 FFmpeg（LGPL shared 构建，动态链接）",
-             D2D1::RectF(panel.left + dip(150.0), aboutY + dip(56.0),
-                         panel.right - dip(24.0), aboutY + dip(84.0)),
+             D2D1::RectF(panel.left + dip(150.0),
+                         panel.top + dip(rows.aboutLine2),
+                         panel.right - dip(24.0),
+                         panel.top + dip(rows.aboutLine2) + dip(24.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
     // 最下方：GitHub 仓库链接 + 检查更新图标 + 更新状态
-    const float repoY = aboutY + dip(88.0);
+    const float repoY = panel.top + dip(rows.repo);
     drawText(L"GitHub",
              D2D1::RectF(panel.left + dip(24.0), repoY,
-                         panel.left + dip(140.0), repoY + dip(34.0)),
+                         panel.left + dip(140.0), repoY + dip(28.0)),
              m_formats.baseLeft.Get(), m_theme.colors.ink);
     for (const PanelHit &hit : m_panelHits) {
         if (hit.action == kPanelRepoLink) {
@@ -5243,8 +5306,8 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         if (m_updatePercent >= 0)
             status += L" " + std::to_wstring(m_updatePercent) + L"%";
         drawText(status,
-                 D2D1::RectF(panel.left + dip(150.0), repoY + dip(34.0),
-                             panel.right - dip(24.0), repoY + dip(60.0)),
+                 D2D1::RectF(panel.left + dip(150.0), repoY + dip(30.0),
+                             panel.right - dip(24.0), repoY + dip(54.0)),
                  m_formats.smallLeft.Get(), m_theme.colors.muted);
     }
 }
@@ -6229,6 +6292,9 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelOpenEq:
         openPanel(Panel::Eq);
+        break;
+    case kPanelAutoPlayToggle:
+        m_controller.setAutoPlayOnOpen(!m_controller.autoPlayOnOpen());
         break;
     case kPanelCloseToTrayToggle:
         m_controller.setCloseToTray(!m_controller.closeToTray());

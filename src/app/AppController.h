@@ -60,6 +60,8 @@ public:
     std::wstring skinName() const { return m_skinName; }
     // W5：关闭按钮最小化到托盘（默认关，state.json closeToTray）
     bool closeToTray() const { return m_closeToTray; }
+    // 打开播放：启动恢复断点后自动续播（默认关，state.json autoPlayOnOpen）
+    bool autoPlayOnOpen() const { return m_autoPlayOnOpen; }
     // 界面模式：L"classic" 三栏机架 / L"cat" 大猫脸异形窗（state.json uiMode）
     std::wstring uiMode() const { return m_uiMode; }
     // S0 在线音源引擎（第三方音源脚本管理与取链，不内置音源）
@@ -89,6 +91,7 @@ public:
     void setOnlineLyricsEnabled(bool enabled);
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void setCloseToTray(bool enabled);
+    void setAutoPlayOnOpen(bool enabled);
     void setUiMode(const std::wstring &mode); // 仅 classic/cat，落盘
     void setDownloadDir(const std::wstring &dir);
     void setDownloadQuality(const std::wstring &quality); // 128k/320k/flac/flac24bit
@@ -104,7 +107,7 @@ public:
     void playPrevious();              // 播放 >3 秒时先回到本曲开头
     void togglePlayPause();
     void addPathsAndPlay(const std::vector<std::wstring> &paths);
-    void restoreState();              // 启动时恢复列表+断点（不自动播放）
+    void restoreState();              // 启动时恢复列表+断点（打开播放开则续播）
     void saveState() const;
     // 调用方周期调用（建议 <=250ms，与 Qt 版引擎位置定时器同频）：
     // 引擎 tick、在线歌词结果排空、歌词位置、防抖/断点保存
@@ -146,6 +149,7 @@ private:
     bool m_onlineLyricsEnabled = true;
     std::wstring m_skinName = L"default";
     bool m_closeToTray = false;
+    bool m_autoPlayOnOpen = false;
     std::wstring m_uiMode = L"classic";
     std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
     std::wstring m_downloadQuality = L"flac";
