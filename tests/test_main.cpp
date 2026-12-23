@@ -366,6 +366,18 @@ void testAppController()
             const int idx = app.nextIndex(false);
             CHECK(idx >= 0 && idx < 3 && idx != 2);
         }
+        // 随机上一首按播放历史回退，不是列表上一个：
+        // 依次播 0 -> 2 -> 1，上一首应回 2，再按回 0
+        app.playlist()->setCurrentIndex(1);
+        app.playAtIndex(0);
+        app.playAtIndex(2);
+        app.playAtIndex(1);
+        CHECK(app.previousIndex() == 2);
+        app.playPrevious();
+        CHECK(app.playlist()->currentIndex() == 2);
+        CHECK(app.previousIndex() == 0);
+        app.playPrevious();
+        CHECK(app.playlist()->currentIndex() == 0);
         app.playlist()->setCurrentIndex(1);
         app.player()->setVolume(0.33);
         app.setLyricsFontSize(30);

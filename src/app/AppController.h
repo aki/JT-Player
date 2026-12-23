@@ -77,6 +77,8 @@ public:
     std::wstring statePath() const { return m_statePath; }
     // 下一首的 source 索引（纯逻辑，供测试）：manual=true 为手动切歌
     int nextIndex(bool manual) const;
+    // 随机模式返回播放历史里上一次播放的曲目（无历史时回退列表上一首），
+    // 其余模式为列表上一首
     int previousIndex() const;
 
     void setRepeatMode(RepeatMode mode);
@@ -153,6 +155,10 @@ private:
     std::wstring m_previewTitle;
     std::wstring m_previewArtist;
     std::wstring m_previewAlbum;
+    // 播放历史（路径栈，back=当前曲之前播的那首）：切歌时压入旧曲，
+    // 随机模式「上一首」按历史回退而非列表顺序；存路径免列表增删错位
+    mutable std::vector<std::wstring> m_playHistory;
+    bool m_historyNav = false; // 历史回退切歌时不把当前曲再压回栈顶
     int m_savedLocalIndex = -1;
     double m_savedLocalPosition = 0.0;
     bool m_savedLocalPlaying = false;

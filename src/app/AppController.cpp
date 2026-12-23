@@ -411,6 +411,21 @@ int AppController::previousIndex() const
     if (n == 0)
         return -1;
     const int cur = m_playlist.currentIndex();
+    if (m_repeat == RepeatMode::Shuffle) {
+        // 随机上一首 = 历史里上一次播放的，不是列表上一个；
+        // 跳过已删/与当前相同的历史项，无可用历史才回退列表上一首
+        const std::wstring curPath =
+            cur >= 0 ? m_playlist.trackAt(cur).path : std::wstring();
+        for (auto it = m_playHistory.rbegin(); it != m_playHistory.rend();
+             ++it) {
+            if (*it == curPath)
+                continue;
+            for (int i = 0; i < n; ++i) {
+                if (m_playlist.trackAt(i).path == *it)
+                    return i;
+            }
+        }
+    }
     if (cur < 0)
         return n - 1;
     return (cur - 1 + n) % n;
@@ -480,6 +495,19 @@ void AppController::playAtIndex(int sourceIndex)
     const Track t = m_playlist.trackAt(sourceIndex);
     if (t.path.empty())
         return;
+    // 记播放历史：旧曲压栈，随机模式「上一首」据此回退；
+    // 历史回退本身不压栈（否则上一首在两首间来回跳）
+    const int old = m_playlist.currentIndex();
+    if (!m_historyNav && old >= 0 && old != sourceIndex) {
+        const std::wstring oldPath = m_playlist.trackAt(old).path;
+        if (!oldPath.empty() && oldPath != t.path) {
+            m_playHistory.push_back(oldPath);
+            if (m_playHistory.size() > 200)
+                m_playHistory.erase(m_playHistory.begin(),
+                                    m_playHistory.begin() +
+                                        (m_playHistory.size() - 200));
+        }
+    }
     m_previewActive = false; // 手动播本地曲目即退出试听（不恢复）
     m_coverSeq.fetch_add(1, std::memory_order_acq_rel);
     m_playlist.setCurrentIndex(sourceIndex);
@@ -501,6 +529,22 @@ void AppController::playPrevious()
     // 播放超过 3 秒时「上一首」先回到本曲开头（常见播放器行为）
     if (m_player.positionNow() > 3.0 && m_playlist.currentIndex() >= 0) {
         m_player.seek(0.0);
+        return;
+    }
+    if (m_repeat == RepeatMode::Shuffle) {
+        // 按历史回退：弹出目标及其上方失效项，连按逐首往回走
+        const int target = previousIndex();
+        const std::wstring targetPath =
+            target >= 0 ? m_playlist.trackAt(target).path : std::wstring();
+        while (!m_playHistory.empty()) {
+            const std::wstring top = m_playHistory.back();
+            m_playHistory.pop_back();
+            if (top == targetPath)
+                break;
+        }
+        m_historyNav = true;
+        playAtIndex(target);
+        m_historyNav = false;
         return;
     }
     playAtIndex(previousIndex());
