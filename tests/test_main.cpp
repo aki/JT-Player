@@ -591,11 +591,13 @@ void testUpdater()
         "{\"name\":\"Source code.zip\",\"browser_download_url\":"
         "\"https://example.com/src.zip\",\"size\":10},"
         "{\"name\":\"JT-Player-Win32.zip\",\"browser_download_url\":"
-        "\"https://example.com/JT-Player-Win32.zip\",\"size\":12345}]}";
+        "\"https://example.com/JT-Player-Win32.zip\",\"size\":12345},"
+        "{\"name\":\"JT-Player-x64.zip\",\"browser_download_url\":"
+        "\"https://example.com/JT-Player-x64.zip\",\"size\":23456}]}";
     auto info = updater::parseLatestRelease(release, L"1.0.0");
     CHECK(info.ok && info.hasUpdate && info.version == L"1.1.0");
-    CHECK(info.assetUrl == L"https://example.com/JT-Player-Win32.zip");
-    CHECK(info.assetSize == 12345);
+    CHECK(info.assetUrl == L"https://example.com/JT-Player-x64.zip");
+    CHECK(info.assetSize == 23456);
     auto same = updater::parseLatestRelease(release, L"1.1.0");
     CHECK(same.ok && !same.hasUpdate);
     auto noAsset = updater::parseLatestRelease(

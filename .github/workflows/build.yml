@@ -1,8 +1,9 @@
 # JT Player Win32 构建 + 发布 + 截图冒烟 workflow
 # 用法：把本文件全文替换到 win32-d2d 分支的 .github/workflows/build.yml。
-# - push 到 win32-d2d：构建 + 测试 + artifact（JT-Player-Win32）
+# - push 到 win32-d2d：构建 + 测试 + artifact（JT-Player-x64）
 #   + 冒烟截图 artifact（JT-Player-Smoke，smoke.png）
-# - push v* tag（如 v1.0.0）：同上，并发布 Release（单层 zip）
+# - push v* tag（如 v1.0.0）：同上，并发布 Release（x64 zip +
+#   内容相同的旧名 Win32 zip，兼容旧版应用内更新；均为 64 位）
 name: Build (Win32)
 
 on:
@@ -69,6 +70,15 @@ jobs:
           if ($dlls -ne 7) {
             throw "发布包 DLL 应为 7 个，实际 $dlls 个"
           }
+          # exe 与 DLL 必须都是 64 位（PE machine 0x8664 = AMD64）
+          Get-ChildItem dist -Include *.exe, *.dll | ForEach-Object {
+            $bytes = [IO.File]::ReadAllBytes($_.FullName)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+            if ($machine -ne 0x8664) {
+              throw "$($_.Name) 不是 x64（machine=0x$($machine.ToString('X4'))）"
+            }
+          }
           if (-not (Test-Path dist\skins\default.json)) {
             throw "发布包缺 skins\default.json"
           }
@@ -76,7 +86,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JT-Player-Win32
+          name: JT-Player-x64
           path: dist/*
           if-no-files-found: error
 
@@ -100,14 +110,18 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          Compress-Archive -Path dist\* -DestinationPath JT-Player-Win32.zip -Force
-          Get-Item JT-Player-Win32.zip | Select-Object Name, Length
+          Compress-Archive -Path dist\* -DestinationPath JT-Player-x64.zip -Force
+          Copy-Item JT-Player-x64.zip JT-Player-Win32.zip
+          Get-Item JT-Player-x64.zip, JT-Player-Win32.zip |
+            Select-Object Name, Length
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: JT Player ${{ github.ref_name }} (Win32)
-          files: JT-Player-Win32.zip
+          name: JT Player ${{ github.ref_name }} (x64)
+          files: |
+            JT-Player-x64.zip
+            JT-Player-Win32.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

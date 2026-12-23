@@ -1,6 +1,6 @@
 #pragma once
 // 在线更新：查 GitHub 最新 Release，与当前版本比较；有新版则下载
-// JT-Player-Win32.zip 到临时目录、校验（大小/CRC/含 JTPlayer.exe）
+// JT-Player-x64.zip 到临时目录、校验（大小/CRC/含 JTPlayer.exe）
 // 解压暂存，再替换程序目录文件（旧文件先改名 .old，失败回滚），
 // 最后由界面层启动新 exe 并退出旧进程完成重启。
 //
@@ -21,7 +21,9 @@ inline const wchar_t *latestReleaseApiUrl()
 {
     return L"https://api.github.com/repos/aki/JT-Player/releases/latest";
 }
-inline const wchar_t *assetName() { return L"JT-Player-Win32.zip"; }
+inline const wchar_t *assetName() { return L"JT-Player-x64.zip"; }
+// 旧版资产名（内容同为 x64），新 Release 仍附带以兼容旧版更新器。
+inline const wchar_t *legacyAssetName() { return L"JT-Player-Win32.zip"; }
 
 struct ReleaseInfo {
     bool ok = false;        // 检查本身成功（拿到并解析了 Release）
@@ -38,7 +40,8 @@ struct ReleaseInfo {
 int compareVersions(const std::wstring &a, const std::wstring &b);
 
 // 解析 releases/latest 响应（UTF-8 JSON），与 currentVersion 比较。
-// 优先选名为 JT-Player-Win32.zip 的资产，没有则退到第一个 .zip 资产。
+// 优先选 JT-Player-x64.zip，其次旧名 JT-Player-Win32.zip，
+// 再退到第一个 .zip 资产。
 ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                                const std::wstring &currentVersion);
 

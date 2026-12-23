@@ -96,8 +96,9 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                        L"）";
         return info;
     }
-    // 找更新包资产：优先约定名，其次任意 .zip
+    // 找更新包资产：优先 x64 名，其次旧名，再任意 .zip
     const json::Value *assets = doc->find(L"assets");
+    const json::Value *legacy = nullptr;
     const json::Value *fallback = nullptr;
     const json::Value *chosen = nullptr;
     if (assets && assets->isArray()) {
@@ -110,13 +111,15 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                 chosen = &asset;
                 break;
             }
+            if (!legacy && name->asString() == legacyAssetName())
+                legacy = &asset;
             if (!fallback &&
                 text::extensionLower(name->asString()) == L"zip")
                 fallback = &asset;
         }
     }
     if (!chosen)
-        chosen = fallback;
+        chosen = legacy ? legacy : fallback;
     if (!chosen) {
         info.message = L"发现新版 v" + info.version +
                        L"，但 Release 里没有更新包，请到仓库手动下载";

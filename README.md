@@ -1,4 +1,4 @@
-# JT Player 静听 1.0.9（Win32 + Direct2D 版）
+# JT Player 静听 1.0.10（Win32 + Direct2D 版，x64）
 
 本地 HiFi 音乐播放器，免费分发、禁止收费。纯 Win32 + Direct2D/DirectWrite
 自绘机架风格界面，无 Qt/Electron 依赖，占用对标 AIMP（约 20MB 内存、1% CPU）。
@@ -76,7 +76,7 @@ BASS 打开失败的格式自动回退 FFmpeg。标签与内嵌封面后台扫�
 
 ## 发布包内容
 
-`JT-Player-Win32.zip` 解压后（单层，无嵌套）：
+`JT-Player-x64.zip`（64 位）解压后（单层，无嵌套）：
 
 ```
 JTPlayer.exe          主程序（约 0.7MB，静态 CRT，不依赖 VC++ 运行库）
@@ -92,6 +92,8 @@ README.md             本文件
 LICENSE               MIT 许可证（本程序）
 LICENSE-FFmpeg.txt    FFmpeg LGPL 许可证文本
 ```
+
+Release 同时提供内容相同的 `JT-Player-Win32.zip`，仅为兼容旧版应用内更新的资产名；两个包均为 64 位（x64）。
 
 系统要求：Windows 10/11 x64。播放列表与设置保存在
 `%APPDATA%\JT Player\JT Player\`（`playlist.json` / `state.json` /
