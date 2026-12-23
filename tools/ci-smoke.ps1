@@ -182,9 +182,53 @@ function Capture-Screen([string]$Path, [string]$Label) {
     }
 }
 
-function Start-JTPlayer([string]$Label) {
-    Write-Host "smoke: [$Label] launching $exeFull (cwd=$workDir)"
-    $proc = Start-Process -FilePath $exeFull -WorkingDirectory $workDir -PassThru
+function Report-Memory($Proc, [string]$Label) {
+    # Working set is what Task Manager shows by default; private bytes is
+    # the committed private memory. Both in MB, one decimal.
+    try {
+        $Proc.Refresh()
+        $ws = [Math]::Round($Proc.WorkingSet64 / 1MB, 1)
+        $priv = [Math]::Round($Proc.PrivateMemorySize64 / 1MB, 1)
+        $peak = [Math]::Round($Proc.PeakWorkingSet64 / 1MB, 1)
+        Write-Host "memory: [$Label] workingSet=${ws}MB private=${priv}MB peakWorkingSet=${peak}MB"
+    } catch {
+        Write-Host "::warning::memory: [$Label] sample failed: $_"
+    }
+}
+
+function New-TestWav([string]$Path) {
+    # 30s 44.1kHz stereo 16-bit sine tone, written raw (no ffmpeg needed).
+    $rate = 44100; $seconds = 30; $channels = 2; $bits = 16
+    $frames = $rate * $seconds
+    $dataBytes = $frames * $channels * ($bits / 8)
+    $fs = [System.IO.File]::Create($Path)
+    try {
+        $bw = New-Object System.IO.BinaryWriter($fs)
+        try {
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("RIFF"))
+            $bw.Write([int](36 + $dataBytes))
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("WAVEfmt "))
+            $bw.Write([int]16); $bw.Write([short]1)
+            $bw.Write([short]$channels); $bw.Write([int]$rate)
+            $bw.Write([int]($rate * $channels * $bits / 8))
+            $bw.Write([short]($channels * $bits / 8)); $bw.Write([short]$bits)
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("data"))
+            $bw.Write([int]$dataBytes)
+            for ($i = 0; $i -lt $frames; $i++) {
+                $v = [short](8000 * [Math]::Sin(2 * [Math]::PI * 440 * $i / $rate))
+                $bw.Write($v); $bw.Write($v)
+            }
+        } finally { $bw.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
+function Start-JTPlayer([string]$Label, [string]$Argument = "") {
+    Write-Host "smoke: [$Label] launching $exeFull $Argument (cwd=$workDir)"
+    if ($Argument) {
+        $proc = Start-Process -FilePath $exeFull -WorkingDirectory $workDir -ArgumentList "`"$Argument`"" -PassThru
+    } else {
+        $proc = Start-Process -FilePath $exeFull -WorkingDirectory $workDir -PassThru
+    }
     Start-Sleep -Seconds $WaitSeconds
     $proc.Refresh()
     if ($proc.HasExited) {
@@ -264,6 +308,7 @@ try {
     Set-UiMode "classic"
     $proc = Start-JTPlayer "classic"
     try {
+        Report-Memory $proc "classic-startup"
         if ($proc.MainWindowHandle -ne 0) {
             $hwnd = $proc.MainWindowHandle
             $null = [SmokeNative]::ShowWindow($hwnd, 3) # SW_MAXIMIZE
@@ -277,6 +322,7 @@ try {
         } else {
             Write-Host "::warning::smoke: [classic] still no main window handle, skipping maximize"
         }
+        Report-Memory $proc "classic-maximized"
         Capture-Screen $tmpClassic "classic"
         # Open the settings panel (gear button, bottom-left) so panel
         # details such as the check-update icon are in the screenshot.
@@ -312,6 +358,7 @@ try {
         } else {
             Write-Host "::warning::smoke: [settings] no main window handle, screenshot may miss the panel"
         }
+        Report-Memory $proc "settings-open"
         Capture-Screen $tmpSettings "settings"
     } finally {
         Close-JTPlayer $proc "classic"
@@ -347,9 +394,26 @@ try {
         } else {
             Write-Host "::warning::smoke: [cat] still no main window handle, screenshot may miss the window"
         }
+        Report-Memory $proc "cat"
         Capture-Screen $tmpCat "cat"
     } finally {
         Close-JTPlayer $proc "cat"
+    }
+
+    # ---- Stage 3: playback memory (generated WAV passed on command line) ----
+    # No sound card on the runner: BASS_Init may fail and nothing audible
+    # plays, but the file-open/decode path still runs. Sample is labeled
+    # accordingly; treat as open-file memory, not true playback.
+    Set-UiMode "classic"
+    $wavPath = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-tone.wav"
+    New-TestWav $wavPath
+    $proc = Start-JTPlayer "playback" $wavPath
+    try {
+        Start-Sleep -Seconds 3
+        Report-Memory $proc "playback-wav"
+    } finally {
+        Close-JTPlayer $proc "playback"
+        Remove-Item $wavPath -Force -ErrorAction SilentlyContinue
     }
 
     # ---- Stitch: classic, settings, cat into the single smoke.png ----
