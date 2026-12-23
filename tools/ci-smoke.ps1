@@ -713,6 +713,38 @@ try {
         Remove-Item $aviPath -Force -ErrorAction SilentlyContinue
     }
 
+
+    # ---- Stage 6: other video formats (mp4/mkv/webm/...) ----
+    # Small generated samples in tools/testdata/video (testsrc2 + sine).
+    # Each format is launched, screenshot, and stitched as a labeled
+    # thumbnail grid under the AVI stage; visual check confirms the
+    # picture actually renders in the lyrics stage per container/codec.
+    $videoFormatShots = @()
+    $testDataDir = Join-Path (Get-Location) "tools\testdata\video"
+    foreach ($ext in @("mp4","mkv","webm","mov","m4v","flv","ts","wmv","mpg")) {
+        $sample = Join-Path $testDataDir "test.$ext"
+        if (-not (Test-Path $sample)) {
+            Write-Host "::warning::smoke: [video-$ext] sample missing: $sample"
+            continue
+        }
+        Set-ContentState
+        Set-Playlist 0
+        $proc = Start-JTPlayer "video-$ext" $sample
+        try {
+            Start-Sleep -Seconds 2
+            if ($proc.MainWindowHandle -ne 0) {
+                $null = [SmokeNative]::SetForegroundWindow($proc.MainWindowHandle)
+                Start-Sleep -Milliseconds 800
+            }
+            Report-Memory $proc "video-$ext"
+            $shot = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-video-$ext.png"
+            Capture-Screen $shot "video-$ext"
+            $videoFormatShots += @{ Ext = $ext; Path = $shot }
+        } finally {
+            Close-JTPlayer $proc "video-$ext"
+        }
+    }
+
     # ---- Stitch: classic, settings, cat into the single smoke.png ----
     $imgClassic = [System.Drawing.Image]::FromFile($tmpClassic)
     try {
@@ -724,8 +756,12 @@ try {
             $width = [Math]::Max($imgClassic.Width,
                         [Math]::Max($imgSettings.Width,
                         [Math]::Max($imgCat.Width, $imgVideo.Width)))
+            $thumbW = [int]($width / 3)
+            $thumbH = [int]($thumbW * $imgVideo.Height / $imgVideo.Width)
+            $gridRows = [Math]::Ceiling($videoFormatShots.Count / 3.0)
+            $gridH = $thumbH * $gridRows
             $height = $imgClassic.Height + $imgSettings.Height +
-                $imgCat.Height + $imgVideo.Height
+                $imgCat.Height + $imgVideo.Height + $gridH
             $combined = New-Object System.Drawing.Bitmap($width, $height)
             try {
                 $gfx = [System.Drawing.Graphics]::FromImage($combined)
@@ -735,6 +771,21 @@ try {
                     $gfx.DrawImage($imgSettings, 0, $imgClassic.Height, $imgSettings.Width, $imgSettings.Height)
                     $gfx.DrawImage($imgCat, 0, $imgClassic.Height + $imgSettings.Height, $imgCat.Width, $imgCat.Height)
                     $gfx.DrawImage($imgVideo, 0, $imgClassic.Height + $imgSettings.Height + $imgCat.Height, $imgVideo.Width, $imgVideo.Height)
+                    $gridY = $imgClassic.Height + $imgSettings.Height + $imgCat.Height + $imgVideo.Height
+                    $font = New-Object System.Drawing.Font("Arial", 36, [System.Drawing.FontStyle]::Bold)
+                    try {
+                        for ($i = 0; $i -lt $videoFormatShots.Count; $i++) {
+                            $img = [System.Drawing.Image]::FromFile($videoFormatShots[$i].Path)
+                            try {
+                                $tx = ($i % 3) * $thumbW
+                                $ty = $gridY + [Math]::Floor($i / 3) * $thumbH
+                                $gfx.DrawImage($img, $tx, $ty, $thumbW, $thumbH)
+                                $gfx.FillRectangle([System.Drawing.Brushes]::Black, $tx, $ty, 220, 64)
+                                $gfx.DrawString($videoFormatShots[$i].Ext, $font,
+                                    [System.Drawing.Brushes]::Yellow, $tx + 12, $ty + 8)
+                            } finally { $img.Dispose() }
+                        }
+                    } finally { $font.Dispose() }
                 } finally {
                     $gfx.Dispose()
                 }
