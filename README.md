@@ -88,7 +88,7 @@ avcodec-62.dll        FFmpeg（手动动态加载，播到相关格式才加载�
 avformat-62.dll
 avutil-60.dll
 swresample-6.dll
-skins\                default.json + deepblue.json
+skins\                default.json + deepblue.json + teal.json（青绿，与应用图标同配色）
 README.md             本文件
 LICENSE               MIT 许可证（本程序）
 LICENSE-FFmpeg.txt    FFmpeg LGPL 许可证文本
