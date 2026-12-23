@@ -82,6 +82,15 @@ enum MediaHotKeyId {
     kHotKeyNext,
     kHotKeyStop,
 };
+// 应用图标：exe 资源 ID 1（耳朵声波 .ico），窗口/任务栏/托盘与
+// Explorer 里打包程序图标同一个；资源缺失时回退 makeGlyphIcon。
+HICON loadAppIcon(int sizePx)
+{
+    return static_cast<HICON>(::LoadImageW(
+        ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+        sizePx, sizePx, LR_DEFAULTCOLOR));
+}
+
 // makeGlyphIcon 的 kind
 enum GlyphKind {
     kGlyphTray = 0, // accent 圆盘 + 播放三角
@@ -309,7 +318,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     wc.lpfnWndProc = &JTApp::wndProc;
     wc.hInstance = instance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-    m_trayIcon = makeGlyphIcon(kGlyphTray, 32); // 任务栏/Alt-Tab/托盘共用
+    m_trayIcon = loadAppIcon(32); // 任务栏/Alt-Tab/托盘共用，与 exe 图标一致
+    if (!m_trayIcon)
+        m_trayIcon = makeGlyphIcon(kGlyphTray, 32);
     wc.hIcon = m_trayIcon;
     wc.hIconSm = m_trayIcon;
     wc.hbrBackground = nullptr;
@@ -6686,6 +6697,8 @@ void JTApp::setupTray()
 {
     if (m_trayAdded || !m_hwnd)
         return;
+    if (!m_trayIcon)
+        m_trayIcon = loadAppIcon(32);
     if (!m_trayIcon)
         m_trayIcon = makeGlyphIcon(kGlyphTray, 32);
     NOTIFYICONDATAW data = {};

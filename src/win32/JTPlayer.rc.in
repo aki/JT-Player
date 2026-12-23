@@ -1,5 +1,9 @@
 ﻿// JT Player exe 版本资源（W6）：CMake configure_file 按 PROJECT_VERSION
 // 生成 JTPlayer.rc，改版本只改 CMakeLists.txt 的 project() 一处。
+// 应用图标（耳朵声波，ID 1，Explorer/任务栏/托盘共用）：
+// 路径由 CMake configure_file 注入绝对路径，rc 在 build 目录也能找到。
+1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/src/win32/JTPlayer.ico"
+
 // 常量用数值字面量，避免依赖 windows.h 的资源编译包含路径：
 // VOS_NT_WINDOWS32=0x00040004，VFT_APP=1，语言 0x0804=简体中文。
 1 VERSIONINFO

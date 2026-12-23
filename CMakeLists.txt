@@ -294,6 +294,9 @@ add_test(NAME jt_tests COMMAND jt_tests)
 # ---------------------------------------------------------------------------
 configure_file(src/win32/JTPlayer.rc.in
     "${CMAKE_CURRENT_BINARY_DIR}/JTPlayer.rc" @ONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/JTPlayer.rc"
+    PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/win32/JTPlayer.ico")
 add_executable(JTPlayer WIN32
     src/app_win32.cpp
     src/win32/JTApp.cpp
