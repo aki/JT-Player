@@ -103,7 +103,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: JT-Player-Smoke
-          path: smoke.png
+          path: |
+            smoke.png
+            memory.txt
           if-no-files-found: warn
 
       - name: Make release zip
