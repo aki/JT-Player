@@ -302,7 +302,10 @@ int JTApp::run(HINSTANCE instance, int showCmd)
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    // 不带 CS_HREDRAW/CS_VREDRAW：尺寸变化时系统会全窗失效，
+    // 拖动缩放每一步都整窗重绘+呈现，闪烁且费电；applyResize
+    // 已主动 invalidate，够用。
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = &JTApp::wndProc;
     wc.hInstance = instance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
@@ -347,6 +350,15 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     m_dcompHost = ::CreateWindowExW(
         0, L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
         m_hwnd, nullptr, instance, nullptr);
+    if (m_dcompHost) {
+        ::SetWindowLongPtrW(
+            m_dcompHost, GWLP_USERDATA,
+            static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(this)));
+        ::SetWindowLongPtrW(
+            m_dcompHost, GWLP_WNDPROC,
+            static_cast<LONG_PTR>(
+                reinterpret_cast<INT_PTR>(&JTApp::dcompHostProc)));
+    }
     m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
@@ -449,6 +461,35 @@ LRESULT CALLBACK JTApp::searchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         ::GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
     if (self)
         return self->handleSearchMessage(hwnd, msg, wp, lp);
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK JTApp::dcompHostProc(HWND hwnd, UINT msg, WPARAM wp,
+                                      LPARAM lp)
+{
+    // DComp 宿主是 STATIC 子窗：默认过程在 WM_ERASEBKGND 刷
+    // COLOR_WINDOW 白底。拖动缩放时交换链还没跟上新尺寸，露出的
+    // 宿主区域就是一圈白闪。改刷主题背景色，露出来也与界面同色。
+    if (msg == WM_ERASEBKGND) {
+        auto *self = reinterpret_cast<JTApp *>(static_cast<INT_PTR>(
+            ::GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
+        RECT rc = {};
+        ::GetClientRect(hwnd, &rc);
+        const theme::Color bg = self ? self->m_theme.colors.bg
+                                     : theme::Color{24, 26, 32, 255};
+        HBRUSH brush = ::CreateSolidBrush(RGB(bg.r, bg.g, bg.b));
+        if (brush) {
+            ::FillRect(reinterpret_cast<HDC>(wp), &rc, brush);
+            ::DeleteObject(brush);
+        }
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps = {};
+        ::BeginPaint(hwnd, &ps);
+        ::EndPaint(hwnd, &ps);
+        return 0;
+    }
     return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1544,6 +1585,10 @@ void JTApp::applyResize(UINT width, UINT height)
     refreshSearchEditVisibility(); // 最大化回经典显示搜索框，还原猫形隐藏
     applyWindowRegion(); // 缩放/最大化/还原后重算猫形轮廓
     invalidate();
+    // 拖动缩放中同步画完这一帧再返回：否则 DWM 先按新窗口尺寸
+    // 合成、交换链还是旧帧/未呈现的新缓冲，边缘露白闪一帧。
+    if (m_inSizeMove)
+        ::UpdateWindow(m_hwnd);
 }
 
 void JTApp::applyPendingResize()
@@ -3435,31 +3480,13 @@ void JTApp::onPaint()
     m_layout = computeLayout();
     if (createDeviceResources() && ensureTextFormats()) {
         m_buttons = buildButtons(m_layout);
-        // 脏区绘制：此前忽略 ps.rcPaint，任何局部失效（进度悬停/
-        // 按钮 hover/仪表 tick）都整窗 Clear+全量重绘+Present(1)
-        // 阻塞等垂直同步，鼠标移动事件排队叠加即屏闪。现代交换链
-        // 路径只画脏区并用 Present1 报脏区，DWM 保留其余区域；
-        // 旧 HwndRT 路径背缓冲不保证保留，仍整窗画。
-        const D2D1_SIZE_F targetSize = m_renderTarget->GetSize();
-        D2D1_RECT_F dirty = D2D1::RectF(0.0f, 0.0f, targetSize.width,
-                                        targetSize.height);
-        if (m_useModern && ps.rcPaint.right > ps.rcPaint.left &&
-            ps.rcPaint.bottom > ps.rcPaint.top) {
-            dirty = D2D1::RectF(
-                std::max(0.0f, static_cast<float>(ps.rcPaint.left)),
-                std::max(0.0f, static_cast<float>(ps.rcPaint.top)),
-                std::min(targetSize.width,
-                         static_cast<float>(ps.rcPaint.right)),
-                std::min(targetSize.height,
-                         static_cast<float>(ps.rcPaint.bottom)));
-        }
-        auto intersects = [&](const D2D1_RECT_F &r) {
-            return r.left < dirty.right && r.right > dirty.left &&
-                   r.top < dirty.bottom && r.bottom > dirty.top;
-        };
+        // 整帧绘制+整帧呈现：此前脏区绘制+Present1 脏区在
+        // FLIP_SEQUENTIAL 双缓冲下，背缓冲里是非脏区的两帧前旧
+        // 内容，DWM 合成时新旧区域交替出现——进度条 hover、
+        // 仪表 tick 这类高频局部失效就整窗闪。整帧画满再呈现，
+        // 每帧内容一致；WM_PAINT 本就低优先级合并，hover 的
+        // 多次失效只合成一次绘制，Present(0) 不阻塞 UI 线程。
         m_renderTarget->BeginDraw();
-        m_renderTarget->PushAxisAlignedClip(dirty,
-                                            D2D1_ANTIALIAS_MODE_ALIASED);
         // 搜索 EDIT 可见时，D2D 绘制剪裁排除 EDIT 矩形：HWND render
         // target 的 Clear/填充不受 WS_CLIPCHILDREN 约束，不排除就会
         // 把 EDIT 输入文字整块涂掉（子窗不失效、只剩光标闪）。
@@ -3515,23 +3542,16 @@ void JTApp::onPaint()
         if (catModeActive()) {
             drawCatFace(m_layout, m_buttons); // 大猫脸（列表不显示）
         } else {
-            // 只画与脏区相交的分区，省掉无关区文本/波形/表盘命令
-            if (intersects(m_layout.left))
-                drawLeftPanel(m_layout);
-            if (intersects(m_layout.center))
-                drawCenterPanel(m_layout);
-            if (intersects(m_layout.right))
-                drawRightPanel(m_layout);
-            if (intersects(m_layout.topBar))
-                drawTopBar(m_layout, m_buttons);
-            if (intersects(m_layout.bottomBar))
-                drawBottomBar(m_layout, m_buttons);
+            drawLeftPanel(m_layout);
+            drawCenterPanel(m_layout);
+            drawRightPanel(m_layout);
+            drawTopBar(m_layout, m_buttons);
+            drawBottomBar(m_layout, m_buttons);
             for (const Button &button : m_buttons) {
-                if ((button.id == ButtonId::AddFiles ||
-                     button.id == ButtonId::AddFolder ||
-                     button.id == ButtonId::DeleteSelected ||
-                     button.id == ButtonId::ClearPlaylist) &&
-                    intersects(button.rect))
+                if (button.id == ButtonId::AddFiles ||
+                    button.id == ButtonId::AddFolder ||
+                    button.id == ButtonId::DeleteSelected ||
+                    button.id == ButtonId::ClearPlaylist)
                     drawButton(button);
             }
         }
@@ -3540,30 +3560,21 @@ void JTApp::onPaint()
         // 有 EDIT 时回主层画，保证输入框剪裁逻辑不变。
         const bool panelOnOverlay = m_useDComp && !panelEditVisible;
         if (!panelOnOverlay) {
-            if (m_panel != Panel::None && intersects(panelRect()))
+            if (m_panel != Panel::None)
                 drawPanel(); // W4 浮层（EQ/设置）
-            if (m_overlay != Overlay::None && intersects(overlayRect()))
+            if (m_overlay != Overlay::None)
                 drawOverlay(); // 右键菜单/属性/删除确认压在最上层
         }
         if (clipPushed)
             m_renderTarget->PopLayer();
-        m_renderTarget->PopAxisAlignedClip();
         const HRESULT drawHr = m_renderTarget->EndDraw();
         if (drawHr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
             discardDeviceResources();
         } else if (m_useModern && m_swapChain) {
-            // 现代路径呈现：Present1 只报脏区（其余区域 DWM 保留），
-            // 同步间隔 0 不阻塞 UI 线程等垂直同步（窗口合成由 DWM
-            // 节拍，不撕裂）；此前 Present(1) 在 WM_PAINT 里阻塞，
-            // hover 事件排队是屏闪主因。失败丢弃重建，不黑屏。
-            RECT dirtyRect = {static_cast<LONG>(dirty.left),
-                              static_cast<LONG>(dirty.top),
-                              static_cast<LONG>(std::ceil(dirty.right)),
-                              static_cast<LONG>(std::ceil(dirty.bottom))};
-            DXGI_PRESENT_PARAMETERS presentParams = {};
-            presentParams.DirtyRectsCount = 1;
-            presentParams.pDirtyRects = &dirtyRect;
-            if (FAILED(m_swapChain->Present1(0, 0, &presentParams)))
+            // 现代路径呈现：整帧 Present，同步间隔 0 不阻塞 UI
+            // 线程等垂直同步（DWM 合成节拍，不撕裂）。失败丢弃
+            // 重建，不黑屏。
+            if (FAILED(m_swapChain->Present(0, 0)))
                 discardDeviceResources();
             else if (panelOnOverlay)
                 drawOverlayLayer();
@@ -7204,7 +7215,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 hoverRatio = std::clamp(
                     static_cast<double>((x - left) / width), 0.0, 1.0);
             }
-            if (std::abs(hoverRatio - m_waveHoverRatio) > 0.0005) {
+            if (std::abs(hoverRatio - m_waveHoverRatio) > 0.0015) { // 约 1px 量化
                 m_waveHoverRatio = hoverRatio;
                 invalidateRect(m_layout.waveform);
             }
@@ -7318,23 +7329,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             invalidate();
             return 0;
         }
-        if (contains(m_layout.lyricsStage, x, y) &&
-            m_controller.lyrics()->hasLyrics()) {
-            const double fontPx = std::clamp(
-                static_cast<double>(m_controller.lyricsFontSize()), 14.0, 60.0);
-            const float lineH = dip(fontPx * 1.62);
-            const float centerY =
-                (m_layout.lyricsStage.top + m_layout.lyricsStage.bottom) * 0.5f;
-            const int index = static_cast<int>(std::llround(
-                m_lyricsDisplayIndex + (y - centerY) / lineH));
-            if (index >= 0 && index < m_controller.lyrics()->lineCount()) {
-                const double target = m_controller.lyrics()->lines()[index].time -
-                    m_controller.lyricsOffsetMs() / 1000.0;
-                m_controller.player()->seek(std::max(0.0, target));
-                invalidate();
-            }
-            return 0;
-        }
+        // 点击歌词不 seek：误触会跳进度，定位只走波形/进度条
         if (contains(m_layout.waveform, x, y) &&
             m_controller.player()->duration() > 0.0) {
             m_draggingWaveform = true;
