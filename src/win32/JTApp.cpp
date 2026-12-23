@@ -1415,6 +1415,9 @@ void JTApp::discardDeviceResources()
     m_useModern = false;
     m_useDComp = false;
     m_overlayShown = false;
+    m_overlayWidth = 0;
+    m_overlayHeight = 0;
+    m_drawingOverlayLayer = false;
     if (m_dcompHost)
         ::ShowWindow(m_dcompHost, SW_HIDE); // 回退旧路径时不遮父窗绘制
 }
@@ -1555,15 +1558,12 @@ void JTApp::applyResize(UINT width, UINT height)
                 // 失败则丢弃设备资源，下次绘制重建（现代优先回退旧）
                 m_deviceContext->SetTarget(nullptr);
                 m_targetBitmap.Reset();
-                if (m_overlayContext) {
-                    m_overlayContext->SetTarget(nullptr);
-                    m_overlayBitmap.Reset();
-                }
+                // 浮层只建内容大小，窗口尺寸变了内容矩形也变：
+                // 直接销毁，下一次绘制按新矩形懒重建，不再
+                // ResizeBuffers 到全窗尺寸。
+                releaseOverlayResources();
                 bool ok = SUCCEEDED(m_swapChain->ResizeBuffers(
                     0, width, height, DXGI_FORMAT_UNKNOWN, 0));
-                if (ok && m_overlaySwapChain)
-                    ok = SUCCEEDED(m_overlaySwapChain->ResizeBuffers(
-                        0, width, height, DXGI_FORMAT_UNKNOWN, 0));
                 if (!ok || !createSwapChainTargets(width, height))
                     discardDeviceResources();
                 else if (m_dcompDevice)
@@ -3559,6 +3559,19 @@ void JTApp::onPaint()
         // 改画独立浮层（drawOverlayLayer），主层不重复画；
         // 有 EDIT 时回主层画，保证输入框剪裁逻辑不变。
         const bool panelOnOverlay = m_useDComp && !panelEditVisible;
+        if (panelOnOverlay) {
+            // 全窗遮罩在主层画：浮层交换链只建面板大小，
+            // 遮罩若画浮层会被裁掉。面板+模态菜单叠加时
+            // 原来两层遮罩叠两遍，这里同样叠两遍保持明暗。
+            int dims = 0;
+            if (m_panel != Panel::None)
+                ++dims;
+            if (m_overlay != Overlay::None &&
+                m_overlay != Overlay::ContextMenu)
+                ++dims;
+            for (int i = 0; i < dims; ++i)
+                fillRect(m_layout.client, m_theme.colors.bg, 0.62f);
+        }
         if (!panelOnOverlay) {
             if (m_panel != Panel::None)
                 drawPanel(); // W4 浮层（EQ/设置）
@@ -3585,18 +3598,63 @@ void JTApp::onPaint()
     ::EndPaint(m_hwnd, &ps);
 }
 
+D2D1_RECT_F JTApp::overlayContentRect() const
+{
+    // 浮层实际要画的区域：面板与菜单/属性框的并集，外扩阴影边距
+    // （阴影偏移 dip(4/5)），再钳到客户区。交换链只建这么大。
+    D2D1_RECT_F r = D2D1::RectF(0, 0, 0, 0);
+    bool have = false;
+    auto unite = [&](const D2D1_RECT_F &b) {
+        if (!have) {
+            r = b;
+            have = true;
+        } else {
+            r.left = std::min(r.left, b.left);
+            r.top = std::min(r.top, b.top);
+            r.right = std::max(r.right, b.right);
+            r.bottom = std::max(r.bottom, b.bottom);
+        }
+    };
+    if (m_panel != Panel::None)
+        unite(panelRect());
+    if (m_overlay != Overlay::None)
+        unite(overlayRect());
+    if (!have)
+        return r;
+    const float m = dip(10.0);
+    const D2D1_RECT_F client = m_layout.client;
+    r.left = std::max(client.left, std::floor(r.left - m));
+    r.top = std::max(client.top, std::floor(r.top - m));
+    r.right = std::min(client.right, std::ceil(r.right + m));
+    r.bottom = std::min(client.bottom, std::ceil(r.bottom + m));
+    return r;
+}
+
 bool JTApp::ensureOverlayResources()
 {
-    if (m_overlaySwapChain && m_overlayContext && m_overlayBitmap)
-        return true;
     if (!m_useDComp || !m_dxgiFactory || !m_d2dDevice || !m_overlayVisual)
         return false;
-    RECT rc = {};
-    ::GetClientRect(m_hwnd, &rc);
-    const UINT width =
-        static_cast<UINT>(std::max(1L, rc.right - rc.left));
-    const UINT height =
-        static_cast<UINT>(std::max(1L, rc.bottom - rc.top));
+    const D2D1_RECT_F content = overlayContentRect();
+    const UINT width = static_cast<UINT>(
+        std::max(1.0f, content.right - content.left));
+    const UINT height = static_cast<UINT>(
+        std::max(1.0f, content.bottom - content.top));
+    if (m_overlaySwapChain && m_overlayContext && m_overlayBitmap) {
+        if (width == m_overlayWidth && height == m_overlayHeight) {
+            // 尺寸不变、位置变了（如菜单换处打开）：只挪视觉
+            if (content.left != m_overlayOriginX ||
+                content.top != m_overlayOriginY) {
+                m_overlayOriginX = content.left;
+                m_overlayOriginY = content.top;
+                m_overlayVisual->SetOffsetX(content.left);
+                m_overlayVisual->SetOffsetY(content.top);
+                if (m_dcompDevice)
+                    m_dcompDevice->Commit();
+            }
+            return true;
+        }
+        releaseOverlayResources(); // 尺寸变了：销毁后按新尺寸重建
+    }
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = width;
     desc.Height = height;
@@ -3633,7 +3691,13 @@ bool JTApp::ensureOverlayResources()
     m_overlayContext = context;
     m_overlayBitmap = bitmap;
     m_overlayBrush = brush;
+    m_overlayOriginX = content.left;
+    m_overlayOriginY = content.top;
+    m_overlayWidth = width;
+    m_overlayHeight = height;
     m_overlayVisual->SetContent(m_overlaySwapChain.Get());
+    m_overlayVisual->SetOffsetX(content.left);
+    m_overlayVisual->SetOffsetY(content.top);
     if (m_dcompDevice)
         m_dcompDevice->Commit();
     return true;
@@ -3656,6 +3720,17 @@ void JTApp::releaseOverlayResources()
     m_overlayContext.Reset();
     m_overlaySwapChain.Reset();
     m_overlayShown = false;
+    m_overlayOriginX = 0.0f;
+    m_overlayOriginY = 0.0f;
+    m_overlayWidth = 0;
+    m_overlayHeight = 0;
+    // Trim 让驱动把刚释放的背缓冲页还给系统，而不是留在
+    // 驱动缓存里让工作集一直挂在峰值附近。
+    if (m_d3dDevice) {
+        Microsoft::WRL::ComPtr<IDXGIDevice3> dxgiDevice3;
+        if (SUCCEEDED(m_d3dDevice.As(&dxgiDevice3)) && dxgiDevice3)
+            dxgiDevice3->Trim();
+    }
 }
 
 void JTApp::trimGraphicsMemory()
@@ -3698,8 +3773,15 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     m_brush = m_overlayBrush;
     m_overlayContext->BeginDraw();
     m_overlayContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    // 交换链只有内容大小：平移 -原点后 draw* 仍用全窗坐标；
+    // 遮罩已由主层画（m_drawingOverlayLayer 让 draw* 跳过）。
+    m_overlayContext->SetTransform(D2D1::Matrix3x2F::Translation(
+        -m_overlayOriginX, -m_overlayOriginY));
+    m_drawingOverlayLayer = true;
     drawPanel();
     drawOverlay();
+    m_drawingOverlayLayer = false;
+    m_overlayContext->SetTransform(D2D1::Matrix3x2F::Identity());
     const HRESULT hr = m_overlayContext->EndDraw();
     m_renderTarget = mainTarget;
     m_brush = mainBrush;
@@ -4111,7 +4193,7 @@ void JTApp::drawOverlay()
     m_overlayHits = buildOverlayHits();
     const D2D1_RECT_F box = overlayRect();
 
-    if (m_overlay != Overlay::ContextMenu)
+    if (m_overlay != Overlay::ContextMenu && !m_drawingOverlayLayer)
         fillRect(m_layout.client, m_theme.colors.bg, 0.62f); // 模态遮罩
     // 阴影 + 机架面板底
     D2D1_RECT_F shadow = box;
@@ -4860,8 +4942,9 @@ void JTApp::drawPanel()
     if (m_panel == Panel::None)
         return;
     m_panelHits = buildPanelHits();
-    // 遮罩压暗主界面
-    fillRect(m_layout.client, m_theme.colors.bg, 0.62f);
+    // 遮罩压暗主界面（浮层绘制时遮罩已由主层画，见 onPaint）
+    if (!m_drawingOverlayLayer)
+        fillRect(m_layout.client, m_theme.colors.bg, 0.62f);
     const D2D1_RECT_F panel = panelRect();
     fillRoundRect(panel, m_theme.colors.panel);
     strokeRoundRect(panel, m_theme.colors.line,

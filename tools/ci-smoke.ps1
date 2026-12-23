@@ -364,6 +364,24 @@ try {
         }
         Report-Memory $proc "settings-open"
         Capture-Screen $tmpSettings "settings"
+        # Close the panel again (click outside it, bottom-left corner)
+        # and sample: overlay swap chain should be released + trimmed,
+        # so memory should fall back near classic-maximized.
+        if ($proc.MainWindowHandle -ne 0) {
+            $hwnd = $proc.MainWindowHandle
+            $client = New-Object SmokeNative+RECT
+            if ([SmokeNative]::GetClientRect($hwnd, [ref]$client)) {
+                $cw = $client.Right - $client.Left
+                $ch = $client.Bottom - $client.Top
+                $lParam = [IntPtr]((($ch - 10) -shl 16) -bor 10)
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0201,
+                    [IntPtr]1, $lParam) # WM_LBUTTONDOWN
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0202,
+                    [IntPtr]0, $lParam) # WM_LBUTTONUP
+                Start-Sleep -Milliseconds 1500
+            }
+        }
+        Report-Memory $proc "settings-closed"
     } finally {
         Close-JTPlayer $proc "classic"
     }

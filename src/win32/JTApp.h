@@ -131,8 +131,11 @@ private:
     // 任一步失败回退旧 ID2D1HwndRenderTarget 路径，绝不黑屏。
     bool createModernResources(UINT width, UINT height);
     bool createSwapChainTargets(UINT width, UINT height);
-    // 浮层交换链懒创建/关闭即销毁：全窗双缓冲常驻是内存大头
-    // （1440x860@150% 一块约 11MB，两块 22MB），面板不开就不占。
+    // 浮层交换链懒创建/关闭即销毁，且只建面板/菜单大小（不再全窗）：
+    // 全窗双缓冲是内存大头（最大化 1920x1080 两块约 17MB，CI 实测
+    // 开设置 +27MB），面板 700x700dip 时两块只占约 4-7MB。
+    // 全窗遮罩改由主层绘制（onPaint），浮层只画内容本身。
+    D2D1_RECT_F overlayContentRect() const; // 面板/菜单并集+阴影边距
     bool ensureOverlayResources();
     void releaseOverlayResources();
     void trimGraphicsMemory(); // 最小化/藏托盘时回收驱动与缓存
@@ -418,6 +421,13 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_overlayBitmap;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_overlayBrush;
     bool m_overlayShown = false; // 浮层当前是否有内容（关闭时清一次）
+    // 浮层交换链的窗口坐标原点/像素尺寸：视觉偏移到原点，
+    // 绘制时平移 -原点，draw* 代码仍用全窗坐标。
+    float m_overlayOriginX = 0.0f;
+    float m_overlayOriginY = 0.0f;
+    UINT m_overlayWidth = 0;
+    UINT m_overlayHeight = 0;
+    bool m_drawingOverlayLayer = false; // 浮层绘制中跳过全窗遮罩
     // P1-1 文本布局缓存：key=文本+格式+宽高，LRU 上限淘汰；
     // 格式重建（DPI/换肤/字号）时整表清空。
     struct TextLayoutKey {
