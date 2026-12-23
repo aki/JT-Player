@@ -75,7 +75,11 @@ std::int64_t fileSizeOf(const std::wstring &path)
 
 PlayerEngine::PlayerEngine()
 {
-    if (BASS_Init(-1, 44100, 0, nullptr, nullptr)) {
+    // 无音频设备（CI runner / 远程桌面无声卡）时回退 BASS 的
+    // no-sound 设备（device 0）：静音播放，但打开文件、标签/封面/
+    // 歌词/波形链路照常走，不再整机 ERROR。
+    if (BASS_Init(-1, 44100, 0, nullptr, nullptr)
+        || BASS_Init(0, 44100, 0, nullptr, nullptr)) {
         m_bassReady = true;
         const std::wstring pluginPath = exeDir() + L"\\bassflac.dll";
         m_flacPlugin = BASS_PluginLoad(pluginPath.c_str(), BASS_UNICODE);
