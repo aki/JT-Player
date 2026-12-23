@@ -1,4 +1,4 @@
-# JT Player 静听 1.0.7（Win32 + Direct2D 版）
+# JT Player 静听 1.0.8（Win32 + Direct2D 版）
 
 本地 HiFi 音乐播放器，免费分发、禁止收费。纯 Win32 + Direct2D/DirectWrite
 自绘机架风格界面，无 Qt/Electron 依赖，占用对标 AIMP（约 20MB 内存、1% CPU）。
