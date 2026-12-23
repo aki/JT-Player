@@ -1215,10 +1215,8 @@ bool JTApp::createSwapChainTargets(UINT width, UINT height)
     (void)width; (void)height;
     if (!makeTarget(m_swapChain.Get(), m_deviceContext.Get(), m_targetBitmap))
         return false;
-    if (m_overlaySwapChain && m_overlayContext &&
-        !makeTarget(m_overlaySwapChain.Get(), m_overlayContext.Get(),
-                    m_overlayBitmap))
-        return false;
+    // 浮层位图由 ensureOverlayResources 按内容大小建，
+    // 这里只管主层（缩放时浮层已先销毁）。
     return true;
 }
 
@@ -1317,7 +1315,6 @@ bool JTApp::createModernResources(UINT width, UINT height)
     if (!dcompOk) {
         // 无 DComp：主交换链改绑窗口（需重建为 ForHwnd），浮层关闭
         m_overlaySwapChain.Reset();
-        m_overlayContext.Reset();
         m_dcompDevice.Reset();
         m_dcompTarget.Reset();
         m_rootVisual.Reset();
@@ -1346,7 +1343,7 @@ bool JTApp::createModernResources(UINT width, UINT height)
     if (FAILED(m_renderTarget->CreateSolidColorBrush(
             toD2D(m_theme.colors.ink), &m_brush)))
         return false;
-    // 浮层画刷随浮层交换链懒建（ensureOverlayResources）
+    // 浮层交换链懒建（ensureOverlayResources），绘制复用此上下文/画刷
     m_useModern = true;
     return true;
 }
@@ -1392,16 +1389,12 @@ void JTApp::discardDeviceResources()
     m_coverKey.clear();
     ++m_coverGeneration; // 在途封面解码结果作废
     m_brush.Reset();
-    m_overlayBrush.Reset();
     m_targetBitmap.Reset();
     m_overlayBitmap.Reset();
     if (m_deviceContext)
         m_deviceContext->SetTarget(nullptr);
-    if (m_overlayContext)
-        m_overlayContext->SetTarget(nullptr);
     m_renderTarget.Reset();
     m_deviceContext.Reset();
-    m_overlayContext.Reset();
     m_swapChain.Reset();
     m_overlaySwapChain.Reset();
     m_d2dDevice.Reset();
@@ -3639,7 +3632,7 @@ bool JTApp::ensureOverlayResources()
         std::max(1.0f, content.right - content.left));
     const UINT height = static_cast<UINT>(
         std::max(1.0f, content.bottom - content.top));
-    if (m_overlaySwapChain && m_overlayContext && m_overlayBitmap) {
+    if (m_overlaySwapChain && m_overlayBitmap) {
         if (width == m_overlayWidth && height == m_overlayHeight) {
             // 尺寸不变、位置变了（如菜单换处打开）：只挪视觉
             if (content.left != m_overlayOriginX ||
@@ -3664,15 +3657,15 @@ bool JTApp::ensureOverlayResources()
     desc.BufferCount = 2;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    // 复用主设备上下文/画刷画浮层（绘制时临时 SetTarget 切过去）：
+    // 第二个 D2D 上下文会再带一份字形/驱动缓存，没必要。
+    if (!m_deviceContext)
+        return false;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain;
-    Microsoft::WRL::ComPtr<ID2D1DeviceContext> context;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
     Microsoft::WRL::ComPtr<IDXGISurface> surface;
     if (FAILED(m_dxgiFactory->CreateSwapChainForComposition(
             m_d3dDevice.Get(), &desc, nullptr, &swapChain)) ||
-        FAILED(m_d2dDevice->CreateDeviceContext(
-            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context)) ||
         FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&surface)))) {
         return false;
     }
@@ -3680,17 +3673,12 @@ bool JTApp::ensureOverlayResources()
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                           D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(context->CreateBitmapFromDxgiSurface(surface.Get(), &props,
-                                                    &bitmap)) ||
-        FAILED(context->CreateSolidColorBrush(toD2D(m_theme.colors.ink),
-                                              &brush))) {
+    if (FAILED(m_deviceContext->CreateBitmapFromDxgiSurface(
+            surface.Get(), &props, &bitmap))) {
         return false;
     }
-    context->SetTarget(bitmap.Get());
     m_overlaySwapChain = swapChain;
-    m_overlayContext = context;
     m_overlayBitmap = bitmap;
-    m_overlayBrush = brush;
     m_overlayOriginX = content.left;
     m_overlayOriginY = content.top;
     m_overlayWidth = width;
@@ -3707,17 +3695,13 @@ void JTApp::releaseOverlayResources()
 {
     // 面板/菜单关闭即销毁浮层交换链，把两块全窗背缓冲还给系统；
     // 视觉摘掉内容后提交，残影随之消失，无需先清一帧再呈现。
-    if (!m_overlaySwapChain && !m_overlayContext)
+    if (!m_overlaySwapChain && !m_overlayBitmap)
         return;
     if (m_overlayVisual)
         m_overlayVisual->SetContent(nullptr);
     if (m_dcompDevice)
         m_dcompDevice->Commit();
-    if (m_overlayContext)
-        m_overlayContext->SetTarget(nullptr);
     m_overlayBitmap.Reset();
-    m_overlayBrush.Reset();
-    m_overlayContext.Reset();
     m_overlaySwapChain.Reset();
     m_overlayShown = false;
     m_overlayOriginX = 0.0f;
@@ -3766,25 +3750,22 @@ void JTApp::drawOverlayLayer(bool clearOnly)
         invalidate();
         return;
     }
-    // 临时把绘制目标/画刷切到浮层，全部 draw* 代码共用
-    auto mainTarget = m_renderTarget;
-    auto mainBrush = m_brush;
-    m_renderTarget = m_overlayContext;
-    m_brush = m_overlayBrush;
-    m_overlayContext->BeginDraw();
-    m_overlayContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    // 临时把共享上下文的目标切到浮层位图，全部 draw* 代码共用；
+    // 画完切回主层位图。
+    m_deviceContext->SetTarget(m_overlayBitmap.Get());
+    m_deviceContext->BeginDraw();
+    m_deviceContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     // 交换链只有内容大小：平移 -原点后 draw* 仍用全窗坐标；
     // 遮罩已由主层画（m_drawingOverlayLayer 让 draw* 跳过）。
-    m_overlayContext->SetTransform(D2D1::Matrix3x2F::Translation(
+    m_deviceContext->SetTransform(D2D1::Matrix3x2F::Translation(
         -m_overlayOriginX, -m_overlayOriginY));
     m_drawingOverlayLayer = true;
     drawPanel();
     drawOverlay();
     m_drawingOverlayLayer = false;
-    m_overlayContext->SetTransform(D2D1::Matrix3x2F::Identity());
-    const HRESULT hr = m_overlayContext->EndDraw();
-    m_renderTarget = mainTarget;
-    m_brush = mainBrush;
+    m_deviceContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    const HRESULT hr = m_deviceContext->EndDraw();
+    m_deviceContext->SetTarget(m_targetBitmap.Get());
     if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
         FAILED(m_overlaySwapChain->Present(0, 0))) { // 不阻塞等垂直同步
         discardDeviceResources();

@@ -417,9 +417,8 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionVisual> m_mainVisual;
     Microsoft::WRL::ComPtr<IDCompositionVisual> m_overlayVisual;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_overlaySwapChain;
-    Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_overlayContext;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_overlayBitmap;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_overlayBrush;
+    // 浮层绘制复用主设备上下文/画刷，只多一块目标位图
     bool m_overlayShown = false; // 浮层当前是否有内容（关闭时清一次）
     // 浮层交换链的窗口坐标原点/像素尺寸：视觉偏移到原点，
     // 绘制时平移 -原点，draw* 代码仍用全窗坐标。
