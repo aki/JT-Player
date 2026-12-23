@@ -226,6 +226,103 @@ function New-TestWav([string]$Path) {
     } finally { $fs.Dispose() }
 }
 
+function Set-ContentState {
+    # Deterministic state for the content-memory stages: classic mode,
+    # no online-lyrics network search, no restore of a previous track.
+    $dir = Join-Path $env:APPDATA "JT Player\JT Player"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $path = Join-Path $dir "state.json"
+    $state = @{}
+    if (Test-Path $path) {
+        try {
+            $parsed = Get-Content $path -Raw | ConvertFrom-Json
+            foreach ($prop in $parsed.PSObject.Properties) {
+                $state[$prop.Name] = $prop.Value
+            }
+        } catch {
+            $state = @{}
+        }
+    }
+    $state["uiMode"] = "classic"
+    $state["onlineLyricsEnabled"] = $false
+    $state["autoPlayOnOpen"] = $false
+    $state["currentPath"] = ""
+    $json = $state | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($path, $json,
+        [System.Text.UTF8Encoding]::new($false))
+}
+
+function Set-Playlist([int]$Count) {
+    # Realistic-length fields; artist+duration present so the tag-scan
+    # thread stays idle and only the in-memory list is measured.
+    $dir = Join-Path $env:APPDATA "JT Player\JT Player"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $tracks = @()
+    for ($i = 1; $i -le $Count; $i++) {
+        $n = "{0:D5}" -f $i
+        $tracks += [ordered]@{
+            album = "Album Name Number $n Extended Edition"
+            artist = "Artist Name $n"
+            duration = 213.5
+            path = "C:/Users/Test/Music/Artist Name $n/Album Name Number $n/Song Title Number $n.flac"
+            title = "Song Title Number $n Remastered"
+        }
+    }
+    $root = [ordered]@{
+        currentIndex = -1
+        tracks = $tracks
+        version = 1
+    }
+    $json = $root | ConvertTo-Json -Depth 5 -Compress
+    [System.IO.File]::WriteAllText((Join-Path $dir "playlist.json"),
+        $json, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "smoke: playlist.json tracks=$Count bytes=$($json.Length)"
+}
+
+function New-TestCover([string]$Path) {
+    # 2000x2000 cover; the app decodes it down to max 384px.
+    $bmp = New-Object System.Drawing.Bitmap(2000, 2000)
+    try {
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            for ($y = 0; $y -lt 2000; $y += 40) {
+                for ($x = 0; $x -lt 2000; $x += 40) {
+                    $brush = New-Object System.Drawing.SolidBrush(
+                        [System.Drawing.Color]::FromArgb(
+                            ($x * 7 + $y) % 256, ($y * 5 + $x) % 256,
+                            ($x + $y * 3) % 256))
+                    try {
+                        $gfx.FillRectangle($brush, $x, $y, 40, 40)
+                    } finally {
+                        $brush.Dispose()
+                    }
+                }
+            }
+        } finally {
+            $gfx.Dispose()
+        }
+        $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $bmp.Dispose()
+    }
+    Write-Host "smoke: cover $Path bytes=$((Get-Item $Path).Length)"
+}
+
+function New-TestLyrics([string]$Path, [int]$Lines) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("[ti:Test Song]")
+    [void]$sb.AppendLine("[ar:Test Artist]")
+    for ($i = 0; $i -lt $Lines; $i++) {
+        $t = $i * 0.15
+        $mm = [int][Math]::Floor($t / 60)
+        $ss = $t - $mm * 60
+        [void]$sb.AppendLine(("[{0:D2}:{1:00.00}]Lyric line number {2} with some words to sing along" -f $mm, $ss, $i))
+    }
+    [System.IO.File]::WriteAllText($Path, $sb.ToString(),
+        [System.Text.UTF8Encoding]::new($false))
+    Write-Host "smoke: lyrics $Path lines=$Lines bytes=$((Get-Item $Path).Length)"
+}
+
 function Start-JTPlayer([string]$Label, [string]$Argument = "") {
     Write-Host "smoke: [$Label] launching $exeFull $Argument (cwd=$workDir)"
     if ($Argument) {
@@ -437,6 +534,62 @@ try {
         Close-JTPlayer $proc "playback"
         Remove-Item $wavPath -Force -ErrorAction SilentlyContinue
     }
+
+    # ---- Stage 4: content memory (playlist / cover / lyrics) ----
+    # Differential samples, same default window, private bytes is the
+    # meaningful column: empty list vs 1000 vs 10000 tracks, then one
+    # WAV alone, + folder cover (2000x2000), + 200-line .lrc.
+    Set-ContentState
+    foreach ($count in @(0, 1000, 10000)) {
+        Set-Playlist $count
+        $proc = Start-JTPlayer "content-playlist-$count"
+        try {
+            Start-Sleep -Seconds 2
+            Report-Memory $proc "content-playlist-$count"
+            if ($count -eq 10000 -and $proc.MainWindowHandle -ne 0) {
+                # Scroll the list to fill the text-layout cache (cap 256).
+                $hwnd = $proc.MainWindowHandle
+                $rect = New-Object SmokeNative+RECT
+                if ([SmokeNative]::GetWindowRect($hwnd, [ref]$rect)) {
+                    $sx = $rect.Left + 220
+                    $sy = $rect.Top + 320
+                    $lParam = [IntPtr](($sy -shl 16) -bor $sx)
+                    $wParam = [IntPtr]((-120 -shl 16) -band 0xFFFFFFFF)
+                    for ($i = 0; $i -lt 60; $i++) {
+                        $null = [SmokeNative]::SendMessage($hwnd, 0x020A,
+                            $wParam, $lParam) # WM_MOUSEWHEEL
+                        Start-Sleep -Milliseconds 60
+                    }
+                    Start-Sleep -Seconds 1
+                    Report-Memory $proc "content-playlist-10000-scrolled"
+                }
+            }
+        } finally {
+            Close-JTPlayer $proc "content-playlist-$count"
+        }
+    }
+
+    $contentDir = Join-Path ([System.IO.Path]::GetTempPath()) "jt-content"
+    New-Item -ItemType Directory -Force $contentDir | Out-Null
+    $contentWav = Join-Path $contentDir "tone.wav"
+    $contentCover = Join-Path $contentDir "tone.png"
+    $contentLrc = Join-Path $contentDir "tone.lrc"
+    New-TestWav $contentWav
+    Remove-Item $contentCover, $contentLrc -Force -ErrorAction SilentlyContinue
+    foreach ($stage in @("wav", "cover", "lyrics")) {
+        if ($stage -eq "cover") { New-TestCover $contentCover }
+        if ($stage -eq "lyrics") { New-TestLyrics $contentLrc 200 }
+        Set-ContentState
+        Set-Playlist 0
+        $proc = Start-JTPlayer "content-$stage" $contentWav
+        try {
+            Start-Sleep -Seconds 3
+            Report-Memory $proc "content-$stage"
+        } finally {
+            Close-JTPlayer $proc "content-$stage"
+        }
+    }
+    Remove-Item $contentDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ---- Stitch: classic, settings, cat into the single smoke.png ----
     $imgClassic = [System.Drawing.Image]::FromFile($tmpClassic)
