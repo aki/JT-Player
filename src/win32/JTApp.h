@@ -16,6 +16,7 @@
 #include <d2d1helper.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h> // IDXGIDevice3::Trim（最小化回收驱动分配）
 #include <dcomp.h> // DirectComposition 浮层（P2-6）
 #include <dwrite.h>
 #include <wincodec.h>
@@ -129,6 +130,11 @@ private:
     // 任一步失败回退旧 ID2D1HwndRenderTarget 路径，绝不黑屏。
     bool createModernResources(UINT width, UINT height);
     bool createSwapChainTargets(UINT width, UINT height);
+    // 浮层交换链懒创建/关闭即销毁：全窗双缓冲常驻是内存大头
+    // （1440x860@150% 一块约 11MB，两块 22MB），面板不开就不占。
+    bool ensureOverlayResources();
+    void releaseOverlayResources();
+    void trimGraphicsMemory(); // 最小化/藏托盘时回收驱动与缓存
     void discardDeviceResources();
     bool ensureTextFormats(bool force = false);
     void onPaint();
@@ -387,6 +393,7 @@ private:
     bool m_useDComp = false;
     Microsoft::WRL::ComPtr<ID2D1Factory1> m_d2dFactory1;
     Microsoft::WRL::ComPtr<ID3D11Device> m_d3dDevice;
+    Microsoft::WRL::ComPtr<IDXGIFactory2> m_dxgiFactory; // 浮层懒建用
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_swapChain;
     Microsoft::WRL::ComPtr<ID2D1Device> m_d2dDevice;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_deviceContext;

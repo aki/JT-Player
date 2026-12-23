@@ -6,6 +6,7 @@
 #include <d2d1helper.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dcomp.h> // D2D1::ColorF/RectF 等辅助函数
 // 不要包含 windowsx.h：它的 Get/SetWindowLongPtr 等宏会污染
 // LONG_PTR/WNDPROC 转换（MSVC 报 C2632 'long' followed by 'long'、
@@ -1203,11 +1204,17 @@ bool JTApp::createModernResources(UINT width, UINT height)
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
     if (FAILED(m_d3dDevice.As(&dxgiDevice)))
         return false;
+    // 帧延迟默认 3 会让 DXGI 排队多帧呈现；20fps 仪表只需 1，
+    // 减少驱动侧排队缓冲。失败不致命。
+    Microsoft::WRL::ComPtr<IDXGIDevice1> dxgiDevice1;
+    if (SUCCEEDED(dxgiDevice.As(&dxgiDevice1)) && dxgiDevice1)
+        dxgiDevice1->SetMaximumFrameLatency(1);
     Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
     Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory;
     if (FAILED(dxgiDevice->GetAdapter(&adapter)) ||
         FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory))))
         return false;
+    m_dxgiFactory = dxgiFactory; // 浮层交换链懒创建时复用
     if (FAILED(m_d2dFactory1->CreateDevice(dxgiDevice.Get(), &m_d2dDevice)))
         return false;
     if (FAILED(m_d2dDevice->CreateDeviceContext(
@@ -1231,9 +1238,12 @@ bool JTApp::createModernResources(UINT width, UINT height)
     if (!makeSwapChain(DXGI_ALPHA_MODE_IGNORE, m_swapChain))
         return false;
 
-    // DirectComposition：主层 + 浮层（面板/菜单独立视觉层，
-    // 打开/关闭只重绘浮层，不重绘主窗）。DComp 失败不致命：
-    // 退到交换链直绑窗口呈现（仍是 D2D 1.1 路径，无浮层分离）。
+    // DirectComposition：主层 + 浮层视觉（面板/菜单独立视觉层，
+    // 打开/关闭只重绘浮层，不重绘主窗）。浮层交换链不在此创建：
+    // 全窗双缓冲常驻约占两块背缓冲，面板首次打开才懒建、
+    // 关闭即销毁（ensure/releaseOverlayResources）。
+    // DComp 失败不致命：退到交换链直绑窗口呈现（仍是 D2D 1.1
+    // 路径，无浮层分离）。
     bool dcompOk = false;
     if (m_dcompHost &&
         SUCCEEDED(::DCompositionCreateDevice(
@@ -1242,12 +1252,9 @@ bool JTApp::createModernResources(UINT width, UINT height)
                                                      &m_dcompTarget)) &&
         SUCCEEDED(m_dcompDevice->CreateVisual(&m_rootVisual)) &&
         SUCCEEDED(m_dcompDevice->CreateVisual(&m_mainVisual)) &&
-        SUCCEEDED(m_dcompDevice->CreateVisual(&m_overlayVisual)) &&
-        makeSwapChain(DXGI_ALPHA_MODE_PREMULTIPLIED, m_overlaySwapChain) &&
-        SUCCEEDED(m_d2dDevice->CreateDeviceContext(
-            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_overlayContext))) {
+        SUCCEEDED(m_dcompDevice->CreateVisual(&m_overlayVisual))) {
         m_mainVisual->SetContent(m_swapChain.Get());
-        m_overlayVisual->SetContent(m_overlaySwapChain.Get());
+        // 浮层视觉先空着，ensureOverlayResources 时再 SetContent
         m_rootVisual->AddVisual(m_mainVisual.Get(), FALSE, nullptr);
         m_rootVisual->AddVisual(m_overlayVisual.Get(), TRUE, m_mainVisual.Get());
         m_dcompTarget->SetRoot(m_rootVisual.Get());
@@ -1298,11 +1305,7 @@ bool JTApp::createModernResources(UINT width, UINT height)
     if (FAILED(m_renderTarget->CreateSolidColorBrush(
             toD2D(m_theme.colors.ink), &m_brush)))
         return false;
-    if (m_overlayContext &&
-        FAILED(m_overlayContext->CreateSolidColorBrush(
-            toD2D(m_theme.colors.ink), &m_overlayBrush))) {
-        m_useDComp = false; // 浮层不可用则面板回主层绘制
-    }
+    // 浮层画刷随浮层交换链懒建（ensureOverlayResources）
     m_useModern = true;
     return true;
 }
@@ -1361,6 +1364,7 @@ void JTApp::discardDeviceResources()
     m_swapChain.Reset();
     m_overlaySwapChain.Reset();
     m_d2dDevice.Reset();
+    m_dxgiFactory.Reset();
     m_d3dDevice.Reset();
     m_mainVisual.Reset();
     m_overlayVisual.Reset();
@@ -1799,8 +1803,9 @@ void JTApp::drawText(const std::wstring &text, const D2D1_RECT_F &rect,
             if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
                     text.c_str(), static_cast<UINT32>(text.size()), format,
                     w, h, &layout)) && layout) {
-                if (m_textLayoutCache.size() >= 512) {
-                    // 淘汰最旧四分之一，避免逐条删的抖动
+                if (m_textLayoutCache.size() >= 256) {
+                    // 淘汰最旧四分之一，避免逐条删的抖动（上限 256，
+                    // 列表滚动时布局对象不无限堆积占内存）
                     uint64_t threshold = m_textLayoutClock;
                     // 找第 128 旧的 lastUse 作为阈值（近似即可）
                     uint64_t oldest = UINT64_MAX;
@@ -3569,16 +3574,112 @@ void JTApp::onPaint()
     ::EndPaint(m_hwnd, &ps);
 }
 
+bool JTApp::ensureOverlayResources()
+{
+    if (m_overlaySwapChain && m_overlayContext && m_overlayBitmap)
+        return true;
+    if (!m_useDComp || !m_dxgiFactory || !m_d2dDevice || !m_overlayVisual)
+        return false;
+    RECT rc = {};
+    ::GetClientRect(m_hwnd, &rc);
+    const UINT width =
+        static_cast<UINT>(std::max(1L, rc.right - rc.left));
+    const UINT height =
+        static_cast<UINT>(std::max(1L, rc.bottom - rc.top));
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> context;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+    Microsoft::WRL::ComPtr<IDXGISurface> surface;
+    if (FAILED(m_dxgiFactory->CreateSwapChainForComposition(
+            m_d3dDevice.Get(), &desc, nullptr, &swapChain)) ||
+        FAILED(m_d2dDevice->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context)) ||
+        FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&surface)))) {
+        return false;
+    }
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(context->CreateBitmapFromDxgiSurface(surface.Get(), &props,
+                                                    &bitmap)) ||
+        FAILED(context->CreateSolidColorBrush(toD2D(m_theme.colors.ink),
+                                              &brush))) {
+        return false;
+    }
+    context->SetTarget(bitmap.Get());
+    m_overlaySwapChain = swapChain;
+    m_overlayContext = context;
+    m_overlayBitmap = bitmap;
+    m_overlayBrush = brush;
+    m_overlayVisual->SetContent(m_overlaySwapChain.Get());
+    if (m_dcompDevice)
+        m_dcompDevice->Commit();
+    return true;
+}
+
+void JTApp::releaseOverlayResources()
+{
+    // 面板/菜单关闭即销毁浮层交换链，把两块全窗背缓冲还给系统；
+    // 视觉摘掉内容后提交，残影随之消失，无需先清一帧再呈现。
+    if (!m_overlaySwapChain && !m_overlayContext)
+        return;
+    if (m_overlayVisual)
+        m_overlayVisual->SetContent(nullptr);
+    if (m_dcompDevice)
+        m_dcompDevice->Commit();
+    if (m_overlayContext)
+        m_overlayContext->SetTarget(nullptr);
+    m_overlayBitmap.Reset();
+    m_overlayBrush.Reset();
+    m_overlayContext.Reset();
+    m_overlaySwapChain.Reset();
+    m_overlayShown = false;
+}
+
+void JTApp::trimGraphicsMemory()
+{
+    // 最小化/藏托盘：DXGI Trim 释放驱动侧缓存分配，文本布局缓存
+    // 清空（恢复时按需重排），堆空闲块回收。工作集回收由调用方
+    // 的 trimWorkingSet 负责。
+    if (m_d3dDevice) {
+        Microsoft::WRL::ComPtr<IDXGIDevice3> dxgiDevice3;
+        if (SUCCEEDED(m_d3dDevice.As(&dxgiDevice3)) && dxgiDevice3)
+            dxgiDevice3->Trim();
+    }
+    m_textLayoutCache.clear();
+    ::HeapCompact(::GetProcessHeap(), 0);
+}
+
 void JTApp::drawOverlayLayer(bool clearOnly)
 {
     // P2-6 DirectComposition 浮层：面板/菜单画在独立交换链上，
-    // 透明底叠在主层之上；无浮层内容时清一次后不再呈现。
-    if (!m_useDComp || !m_overlayContext || !m_overlaySwapChain)
+    // 透明底叠在主层之上。无内容时销毁浮层交换链释放背缓冲
+    // （不再常驻），有内容时懒创建。
+    if (!m_useDComp)
         return;
     const bool hasContent = !clearOnly && (m_panel != Panel::None ||
                             m_overlay != Overlay::None);
-    if (!hasContent && !m_overlayShown)
+    if (!hasContent) {
+        releaseOverlayResources();
         return;
+    }
+    if (!ensureOverlayResources()) {
+        // 浮层建不起来：关掉 DComp 浮层，下一帧面板回主层绘制
+        m_useDComp = false;
+        invalidate();
+        return;
+    }
     // 临时把绘制目标/画刷切到浮层，全部 draw* 代码共用
     auto mainTarget = m_renderTarget;
     auto mainBrush = m_brush;
@@ -3586,10 +3687,8 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     m_brush = m_overlayBrush;
     m_overlayContext->BeginDraw();
     m_overlayContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    if (hasContent) {
-        drawPanel();
-        drawOverlay();
-    }
+    drawPanel();
+    drawOverlay();
     const HRESULT hr = m_overlayContext->EndDraw();
     m_renderTarget = mainTarget;
     m_brush = mainBrush;
@@ -3599,7 +3698,7 @@ void JTApp::drawOverlayLayer(bool clearOnly)
         invalidate();
         return;
     }
-    m_overlayShown = hasContent;
+    m_overlayShown = true;
     if (m_dcompDevice)
         m_dcompDevice->Commit();
 }
@@ -6445,6 +6544,8 @@ void JTApp::hideToTray()
 {
     setupTray(); // 托盘图标不在时先补上，避免窗口隐藏后无入口
     ::ShowWindow(m_hwnd, SW_HIDE);
+    releaseOverlayResources();
+    trimGraphicsMemory();
     trimWorkingSet();
 }
 
@@ -6897,8 +6998,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_SIZE:
         onResize(LOWORD(lp), HIWORD(lp));
-        if (wp == SIZE_MINIMIZED)
+        if (wp == SIZE_MINIMIZED) {
+            releaseOverlayResources();
+            trimGraphicsMemory();
             trimWorkingSet();
+        }
         return 0;
     case WM_DPICHANGED:
         onDpiChanged(HIWORD(wp), reinterpret_cast<const RECT *>(lp));

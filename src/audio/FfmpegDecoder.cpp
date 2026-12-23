@@ -290,11 +290,19 @@ struct FormatCtx {
     }
 };
 
-bool openInput(const std::wstring &path, FormatCtx &ctx, int &audioIdx)
+bool openInput(const std::wstring &path, FormatCtx &ctx, int &audioIdx,
+               bool lightProbe = false)
 {
     const std::string utf8 = text::wideToUtf8(path);
     if (avformat_open_input(&ctx.fmt, utf8.c_str(), nullptr, nullptr) < 0)
         return false;
+    if (lightProbe) {
+        // 只读标签时限制探测：默认 probesize 5MB + 分析 5 秒，
+        // 批量扫列表时堆反复膨胀、空闲块滞留工作集。2MB 足够
+        // 覆盖 ID3/FLAC 头部标签与内嵌封面。
+        ctx.fmt->probesize = 2 * 1024 * 1024;
+        ctx.fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    }
     if (avformat_find_stream_info(ctx.fmt, nullptr) < 0)
         return false;
     audioIdx = av_find_best_stream(ctx.fmt, AVMEDIA_TYPE_AUDIO, -1, -1,
@@ -556,7 +564,7 @@ bool ffmpeg::readTags(const std::wstring &path, TrackTags &out, bool wantCover)
         return false;
     FormatCtx ctx;
     int audioIdx = -1;
-    if (!openInput(path, ctx, audioIdx))
+    if (!openInput(path, ctx, audioIdx, true))
         return false;
     out = TrackTags{};
     fillTags(ctx.fmt, audioIdx, path, wantCover, out);
