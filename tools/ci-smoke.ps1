@@ -190,7 +190,11 @@ function Report-Memory($Proc, [string]$Label) {
         $ws = [Math]::Round($Proc.WorkingSet64 / 1MB, 1)
         $priv = [Math]::Round($Proc.PrivateMemorySize64 / 1MB, 1)
         $peak = [Math]::Round($Proc.PeakWorkingSet64 / 1MB, 1)
-        Write-Host "memory: [$Label] workingSet=${ws}MB private=${priv}MB peakWorkingSet=${peak}MB"
+        $line = "memory: [$Label] workingSet=${ws}MB private=${priv}MB peakWorkingSet=${peak}MB"
+        Write-Host $line
+        # Also to memory.txt beside smoke.png so the workflow artifact
+        # carries the numbers (job logs are not API-readable here).
+        Add-Content -Path (Join-Path (Get-Location) "memory.txt") -Value $line
     } catch {
         Write-Host "::warning::memory: [$Label] sample failed: $_"
     }
