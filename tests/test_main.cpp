@@ -380,7 +380,7 @@ void testAppController()
         CHECK(app.playlist()->currentIndex() == 0);
         app.playlist()->setCurrentIndex(1);
         app.player()->setVolume(0.33);
-        app.setLyricsFontSize(30);
+        app.setLyricsFontSize(60); // 字号上限 60px
         app.setLyricsColor(L"#D4A84B");
         app.setLyricsOffsetMs(-500);
         app.setOnlineLyricsEnabled(false);
@@ -398,7 +398,7 @@ void testAppController()
     CHECK(restored.playlist()->currentIndex() == 1);
     CHECK(restored.repeatMode() == AppController::RepeatMode::Shuffle);
     CHECK_NEAR(restored.player()->volume(), 0.33, 1e-9);
-    CHECK(restored.lyricsFontSize() == 30);
+    CHECK(restored.lyricsFontSize() == 60);
     CHECK(restored.lyricsColor() == L"#D4A84B");
     CHECK(restored.lyricsOffsetMs() == -500);
     CHECK(!restored.onlineLyricsEnabled());

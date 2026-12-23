@@ -85,7 +85,7 @@ public:
 
     void setRepeatMode(RepeatMode mode);
     void cycleRepeatMode();
-    void setLyricsFontSize(int px);                    // 钳制 14..40
+    void setLyricsFontSize(int px);                    // 钳制 14..60
     void setLyricsColor(const std::wstring &color);    // L"#RRGGBB"
     void setLyricsOffsetMs(int ms);                    // 钳制 -5000..5000
     void setOnlineLyricsEnabled(bool enabled);

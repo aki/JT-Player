@@ -296,7 +296,7 @@ void AppController::loadLyricsForCurrent()
 
 void AppController::setLyricsFontSize(int px)
 {
-    px = std::clamp(px, 14, 40);
+    px = std::clamp(px, 14, 60);
     if (m_lyricsFontSize == px)
         return;
     m_lyricsFontSize = px;
@@ -694,7 +694,7 @@ void AppController::restoreState()
     }
 
     m_lyricsFontSize =
-        std::clamp(intField(root, L"lyricsFontSize", 24), 14, 40);
+        std::clamp(intField(root, L"lyricsFontSize", 24), 14, 60);
     const std::wstring color = stringField(root, L"lyricsColor");
     if (!color.empty())
         m_lyricsColor = color;

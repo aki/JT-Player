@@ -1127,7 +1127,7 @@ bool JTApp::ensureTextFormats(bool force)
     const auto &fonts = m_theme.fonts;
     const double smallSize = std::max(10.0, fonts.baseSize - 1.0);
     const double lyrics = std::clamp(
-        static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+        static_cast<double>(m_controller.lyricsFontSize()), 14.0, 60.0);
     bool ok = true;
     ok = make(m_formats.smallLeft, fonts.family, smallSize, DWRITE_TEXT_ALIGNMENT_LEADING) && ok;
     ok = make(m_formats.smallCenter, fonts.family, smallSize, DWRITE_TEXT_ALIGNMENT_CENTER) && ok;
@@ -3124,7 +3124,7 @@ void JTApp::drawLyricsStage(const Layout &layout)
         theme::Color currentColor = m_theme.colors.signal;
         theme::parseColor(m_controller.lyricsColor(), currentColor);
         const double fontPx = std::clamp(
-            static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+            static_cast<double>(m_controller.lyricsFontSize()), 14.0, 60.0);
         const float lineH = dip(fontPx * 1.62);
         const float centerY = (stageInner.top + stageInner.bottom) * 0.5f;
         const int current = lyrics->currentIndex();
@@ -5059,7 +5059,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
             break;
         case kPanelFontSlider: {
             drawHSlider(hit.rect,
-                        (m_controller.lyricsFontSize() - 14) / 26.0);
+                        (m_controller.lyricsFontSize() - 14) / 46.0);
             drawText(std::to_wstring(m_controller.lyricsFontSize()) + L" px",
                      D2D1::RectF(valueX, hit.rect.top, panel.right - dip(24.0),
                                  hit.rect.bottom),
@@ -6240,7 +6240,7 @@ void JTApp::panelDragTo(float x, float y)
                 0.0, 1.0);
             if (hit.action == kPanelFontSlider)
                 m_controller.setLyricsFontSize(
-                    static_cast<int>(std::llround(14.0 + ratio * 26.0)));
+                    static_cast<int>(std::llround(14.0 + ratio * 46.0)));
             else if (hit.action == kPanelOffsetSlider)
                 m_controller.setLyricsOffsetMs(static_cast<int>(
                     std::llround((-3000.0 + ratio * 6000.0) / 50.0) * 50));
@@ -7321,7 +7321,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (contains(m_layout.lyricsStage, x, y) &&
             m_controller.lyrics()->hasLyrics()) {
             const double fontPx = std::clamp(
-                static_cast<double>(m_controller.lyricsFontSize()), 14.0, 40.0);
+                static_cast<double>(m_controller.lyricsFontSize()), 14.0, 60.0);
             const float lineH = dip(fontPx * 1.62);
             const float centerY =
                 (m_layout.lyricsStage.top + m_layout.lyricsStage.bottom) * 0.5f;
