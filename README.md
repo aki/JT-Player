@@ -50,6 +50,7 @@
 |---|---|
 | BASS 原生 | MP3、WAV、OGG/OGA、FLAC、AIFF/AIF |
 | FFmpeg 解码 | M4A/M4B、AAC、Opus、WebM、MP4/MKA、WMA、APE、DSD（DSF/DFF）、ALAC |
+| 视频（画面在歌词区） | MP4、MKV、AVI、MOV、WebM、FLV、TS、M4V、MPG/MPEG、WMV、3GP（需有音轨；歌词叠加底部一行） |
 
 BASS 打开失败的格式自动回退 FFmpeg。标签与内嵌封面后台扫描补全。
 

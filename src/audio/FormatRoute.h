@@ -24,7 +24,11 @@ inline std::vector<std::wstring> bassExtensions()
 inline std::vector<std::wstring> ffmpegExtensions()
 {
     return {L"m4a", L"m4b", L"aac", L"opus", L"webm", L"mp4",
-            L"mka", L"wma", L"ape", L"dsf", L"dff", L"alac"};
+            L"mka", L"wma", L"ape", L"dsf", L"dff", L"alac",
+            // 视频容器：音轨走 FFmpeg 喂 BASS，画面由 VideoDecoder
+            // 独立解码画进歌词区（无音轨的纯视频暂不支持）
+            L"mkv", L"avi", L"mov", L"flv", L"ts", L"m4v",
+            L"mpg", L"mpeg", L"wmv", L"3gp"};
 }
 
 inline std::vector<std::wstring> supportedExtensions()

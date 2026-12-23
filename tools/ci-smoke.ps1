@@ -27,6 +27,7 @@ $outFull = Join-Path (Get-Location) $Out
 $tmpClassic = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-classic.png"
 $tmpSettings = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-settings.png"
 $tmpCat = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-cat.png"
+$tmpVideo = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-video.png"
 
 # Native helpers: display-mode change, window placement, wallpaper via user32.
 Add-Type -TypeDefinition @"
@@ -221,6 +222,107 @@ function New-TestWav([string]$Path) {
             for ($i = 0; $i -lt $frames; $i++) {
                 $v = [short](8000 * [Math]::Sin(2 * [Math]::PI * 440 * $i / $rate))
                 $bw.Write($v); $bw.Write($v)
+            }
+        } finally { $bw.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
+function New-TestAvi([string]$Path) {
+    # 12s uncompressed BGR24 AVI (320x180@10fps gradient) + PCM sine,
+    # written raw so the video-in-lyrics-stage path can be screenshot
+    # without an ffmpeg binary on the runner.
+    $w = 320; $h = 180; $fps = 10; $seconds = 12
+    $frames = $fps * $seconds
+    $rate = 44100; $channels = 2
+    $samplesPerFrame = [int]($rate / $fps)
+    $audioChunk = $samplesPerFrame * $channels * 2
+    $frameBytes = $w * $h * 3
+    $moviBytes = 4 + $frames * (8 + $frameBytes + 8 + $audioChunk)
+    $idxBytes = $frames * 2 * 16
+    $fs = [System.IO.File]::Create($Path)
+    try {
+        $bw = New-Object System.IO.BinaryWriter($fs)
+        try {
+            $ascii = [System.Text.Encoding]::ASCII
+            $bw.Write($ascii.GetBytes("RIFF"))
+            $bw.Write([int](4 + 8 + 294 + 8 + $moviBytes + 8 + $idxBytes))
+            $bw.Write($ascii.GetBytes("AVI "))
+            $bw.Write($ascii.GetBytes("LIST")); $bw.Write([int]294)
+            $bw.Write($ascii.GetBytes("hdrl"))
+            $bw.Write($ascii.GetBytes("avih")); $bw.Write([int]56)
+            $bw.Write([int](1000000 / $fps)); $bw.Write([int]($frameBytes * $fps))
+            $bw.Write([int]0); $bw.Write([int]0x10) # AVIF_HASINDEX
+            $bw.Write([int]$frames); $bw.Write([int]0)
+            $bw.Write([int]2); $bw.Write([int]0)
+            $bw.Write([int]$w); $bw.Write([int]$h)
+            1..4 | ForEach-Object { $bw.Write([int]0) }
+            # video stream header + format (64 + 48)
+            $bw.Write($ascii.GetBytes("LIST")); $bw.Write([int]116)
+            $bw.Write($ascii.GetBytes("strl"))
+            $bw.Write($ascii.GetBytes("strh")); $bw.Write([int]56)
+            $bw.Write($ascii.GetBytes("vids")); $bw.Write($ascii.GetBytes("DIB "))
+            $bw.Write([int]0); $bw.Write([short]0); $bw.Write([short]0)
+            $bw.Write([int]0); $bw.Write([int]1); $bw.Write([int]$fps)
+            $bw.Write([int]0); $bw.Write([int]$frames)
+            $bw.Write([int]$frameBytes); $bw.Write([int]-1)
+            $bw.Write([int]0)
+            $bw.Write([short]0); $bw.Write([short]0)
+            $bw.Write([short]$w); $bw.Write([short]$h)
+            $bw.Write($ascii.GetBytes("strf")); $bw.Write([int]40)
+            $bw.Write([int]40); $bw.Write([int]$w); $bw.Write([int]$h)
+            $bw.Write([short]1); $bw.Write([short]24)
+            $bw.Write([int]0); $bw.Write([int]$frameBytes)
+            $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0)
+            # audio stream header + format (64 + 26 -> padded in list size)
+            $bw.Write($ascii.GetBytes("LIST")); $bw.Write([int]94)
+            $bw.Write($ascii.GetBytes("strl"))
+            $bw.Write($ascii.GetBytes("strh")); $bw.Write([int]56)
+            $bw.Write($ascii.GetBytes("auds")); $bw.Write([int]0)
+            $bw.Write([int]0); $bw.Write([short]0); $bw.Write([short]0)
+            $bw.Write([int]0); $bw.Write([int]4)
+            $bw.Write([int]($rate * $channels * 2))
+            $bw.Write([int]0); $bw.Write([int]($rate * $seconds))
+            $bw.Write([int]$audioChunk); $bw.Write([int]-1)
+            $bw.Write([int]4)
+            $bw.Write([short]0); $bw.Write([short]0)
+            $bw.Write([short]0); $bw.Write([short]0)
+            $bw.Write($ascii.GetBytes("strf")); $bw.Write([int]18)
+            $bw.Write([short]1); $bw.Write([short]$channels)
+            $bw.Write([int]$rate); $bw.Write([int]($rate * $channels * 2))
+            $bw.Write([short]4); $bw.Write([short]16); $bw.Write([short]0)
+            # movi
+            $bw.Write($ascii.GetBytes("LIST")); $bw.Write([int]$moviBytes)
+            $bw.Write($ascii.GetBytes("movi"))
+            $index = New-Object System.Collections.ArrayList
+            $offset = 4
+            for ($f = 0; $f -lt $frames; $f++) {
+                $bw.Write($ascii.GetBytes("00dc")); $bw.Write([int]$frameBytes)
+                $null = $index.Add(@("00dc", $offset, $frameBytes))
+                $offset += 8 + $frameBytes
+                # bottom-up BGR gradient, hue shifts with time
+                for ($y = $h - 1; $y -ge 0; $y--) {
+                    $row = New-Object byte[] ($w * 3)
+                    for ($x = 0; $x -lt $w; $x++) {
+                        $row[$x * 3]     = [byte](($x + $f * 8) % 256)
+                        $row[$x * 3 + 1] = [byte](($y * 255 / $h) % 256)
+                        $row[$x * 3 + 2] = [byte]((255 - $x * 255 / $w) % 256)
+                    }
+                    $bw.Write($row)
+                }
+                $bw.Write($ascii.GetBytes("01wb")); $bw.Write([int]$audioChunk)
+                $null = $index.Add(@("01wb", $offset, $audioChunk))
+                $offset += 8 + $audioChunk
+                for ($i = 0; $i -lt $samplesPerFrame; $i++) {
+                    $t = ($f * $samplesPerFrame + $i) / $rate
+                    $v = [short](8000 * [Math]::Sin(2 * [Math]::PI * 440 * $t))
+                    $bw.Write($v); $bw.Write($v)
+                }
+            }
+            $bw.Write($ascii.GetBytes("idx1")); $bw.Write([int]$idxBytes)
+            foreach ($e in $index) {
+                $bw.Write($ascii.GetBytes($e[0]))
+                $bw.Write([int]0x10)
+                $bw.Write([int]$e[1]); $bw.Write([int]$e[2])
             }
         } finally { $bw.Dispose() }
     } finally { $fs.Dispose() }
@@ -591,6 +693,26 @@ try {
     }
     Remove-Item $contentDir -Recurse -Force -ErrorAction SilentlyContinue
 
+
+    # ---- Stage 5: video in lyrics stage (generated AVI) ----
+    Set-ContentState
+    Set-Playlist 0
+    $aviPath = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-video.avi"
+    New-TestAvi $aviPath
+    $proc = Start-JTPlayer "video" $aviPath
+    try {
+        Start-Sleep -Seconds 2
+        if ($proc.MainWindowHandle -ne 0) {
+            $null = [SmokeNative]::SetForegroundWindow($proc.MainWindowHandle)
+            Start-Sleep -Milliseconds 800
+        }
+        Report-Memory $proc "video-avi"
+        Capture-Screen $tmpVideo "video"
+    } finally {
+        Close-JTPlayer $proc "video"
+        Remove-Item $aviPath -Force -ErrorAction SilentlyContinue
+    }
+
     # ---- Stitch: classic, settings, cat into the single smoke.png ----
     $imgClassic = [System.Drawing.Image]::FromFile($tmpClassic)
     try {
@@ -598,10 +720,12 @@ try {
       try {
         $imgCat = [System.Drawing.Image]::FromFile($tmpCat)
         try {
+            $imgVideo = [System.Drawing.Image]::FromFile($tmpVideo)
             $width = [Math]::Max($imgClassic.Width,
-                        [Math]::Max($imgSettings.Width, $imgCat.Width))
+                        [Math]::Max($imgSettings.Width,
+                        [Math]::Max($imgCat.Width, $imgVideo.Width)))
             $height = $imgClassic.Height + $imgSettings.Height +
-                $imgCat.Height
+                $imgCat.Height + $imgVideo.Height
             $combined = New-Object System.Drawing.Bitmap($width, $height)
             try {
                 $gfx = [System.Drawing.Graphics]::FromImage($combined)
@@ -610,6 +734,7 @@ try {
                     $gfx.DrawImage($imgClassic, 0, 0, $imgClassic.Width, $imgClassic.Height)
                     $gfx.DrawImage($imgSettings, 0, $imgClassic.Height, $imgSettings.Width, $imgSettings.Height)
                     $gfx.DrawImage($imgCat, 0, $imgClassic.Height + $imgSettings.Height, $imgCat.Width, $imgCat.Height)
+                    $gfx.DrawImage($imgVideo, 0, $imgClassic.Height + $imgSettings.Height + $imgCat.Height, $imgVideo.Width, $imgVideo.Height)
                 } finally {
                     $gfx.Dispose()
                 }
@@ -633,7 +758,7 @@ try {
     Write-Host "::error::smoke: $_"
     exit 1
 } finally {
-    Remove-Item $tmpClassic, $tmpSettings, $tmpCat -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpClassic, $tmpSettings, $tmpCat, $tmpVideo -Force -ErrorAction SilentlyContinue
 }
 Write-Host "smoke: OK"
 exit 0

@@ -1387,6 +1387,9 @@ void JTApp::discardDeviceResources()
     // （现代优先，仍失败回退旧路径，不黑屏）。
     m_coverBitmap.Reset();
     m_coverKey.clear();
+    m_videoBitmap.Reset();
+    m_videoW = m_videoH = 0;
+    m_videoFramePts = -1.0;
     ++m_coverGeneration; // 在途封面解码结果作废
     m_brush.Reset();
     m_targetBitmap.Reset();
@@ -3108,6 +3111,71 @@ void JTApp::drawCenterPanel(const Layout &layout)
     drawWaveform(layout);
 }
 
+void JTApp::syncVideo()
+{
+    PlayerEngine *player = m_controller.player();
+    const std::wstring path = player->currentPath();
+    if (path != m_videoPath) {
+        m_videoPath = path;
+        m_videoBitmap.Reset();
+        m_videoFramePts = -1.0;
+        m_videoW = m_videoH = 0;
+        m_video.stop();
+        if (!path.empty() && !catModeActive())
+            m_video.start(path); // 无视频流时线程自行退出
+        invalidate();
+    }
+    if (!m_video.hasVideo())
+        return;
+    m_video.setTarget(player->positionNow(), player->playing());
+    VideoFrame frame;
+    if (m_video.takeFrameIfNewer(m_videoFramePts, frame)
+        && m_renderTarget) {
+        m_videoFramePts = frame.pts;
+        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_IGNORE));
+        if (frame.width != m_videoW || frame.height != m_videoH
+            || !m_videoBitmap) {
+            Microsoft::WRL::ComPtr<ID2D1Bitmap> bmp;
+            if (SUCCEEDED(m_renderTarget->CreateBitmap(
+                    D2D1::SizeU(UINT(frame.width), UINT(frame.height)),
+                    frame.bgra.data(), UINT(frame.width * 4), props, &bmp))) {
+                m_videoBitmap = bmp;
+                m_videoW = frame.width;
+                m_videoH = frame.height;
+            }
+        } else {
+            D2D1_RECT_U dirty = D2D1::RectU(0, 0, UINT(frame.width),
+                                            UINT(frame.height));
+            m_videoBitmap->CopyFromMemory(&dirty, frame.bgra.data(),
+                                          UINT(frame.width * 4));
+        }
+        if (::IsWindowVisible(m_hwnd) && !::IsIconic(m_hwnd)
+            && !m_inSizeMove) {
+            m_layout = computeLayout();
+            invalidateRect(m_layout.lyricsStage);
+        }
+    }
+}
+
+bool JTApp::drawVideoFrame(const D2D1_RECT_F &rect)
+{
+    if (!m_videoBitmap || !m_video.hasVideo())
+        return false;
+    fillRect(rect, theme::Color{0, 0, 0, 255});
+    const D2D1_SIZE_F bmp = m_videoBitmap->GetSize();
+    const float scale = std::min(rectWidth(rect) / std::max(1.0f, bmp.width),
+                                 rectHeight(rect) / std::max(1.0f, bmp.height));
+    const float w = bmp.width * scale, h = bmp.height * scale;
+    const float x = rect.left + (rectWidth(rect) - w) * 0.5f;
+    const float y = rect.top + (rectHeight(rect) - h) * 0.5f;
+    m_renderTarget->DrawBitmap(m_videoBitmap.Get(),
+                               D2D1::RectF(x, y, x + w, y + h), 1.0f,
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    return true;
+}
+
 void JTApp::drawLyricsStage(const Layout &layout)
 {
     const float pad = dip(m_theme.metrics.padding);
@@ -3118,7 +3186,9 @@ void JTApp::drawLyricsStage(const Layout &layout)
     D2D1_RECT_F stageInner = insetRect(layout.lyricsStage, dip(1.0), dip(1.0));
     m_renderTarget->PushAxisAlignedClip(stageInner,
                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    drawCover(stageInner, true);
+    const bool hasVideo = drawVideoFrame(stageInner);
+    if (!hasVideo)
+        drawCover(stageInner, true);
 
     LyricsModel *lyrics = m_controller.lyrics();
     std::wstring source = lyrics->sourceLabel();
@@ -3142,7 +3212,22 @@ void JTApp::drawLyricsStage(const Layout &layout)
                          stageInner.right - pad, stageInner.bottom - dip(6.0)),
              m_formats.monoRight.Get(), m_theme.colors.muted);
 
-    if (!lyrics->hasLyrics()) {
+    if (hasVideo) {
+        // 视频模式：只叠当前歌词一行（底部字幕式），无歌词不叠
+        if (lyrics->hasLyrics() && lyrics->currentIndex() >= 0) {
+            theme::Color currentColor = m_theme.colors.signal;
+            theme::parseColor(m_controller.lyricsColor(), currentColor);
+            D2D1_RECT_F lineRect = D2D1::RectF(
+                stageInner.left + pad * 2,
+                stageInner.bottom - dip(64.0),
+                stageInner.right - pad * 2,
+                stageInner.bottom - dip(14.0));
+            fillRoundRect(lineRect, m_theme.colors.bg, 0.45f);
+            drawText(lyrics->lines()[std::size_t(lyrics->currentIndex())].text,
+                     lineRect, m_formats.lyricsCurrent.Get(), currentColor,
+                     1.0f);
+        }
+    } else if (!lyrics->hasLyrics()) {
         std::wstring title = m_controller.currentTitle();
         if (title.empty())
             title = L"JT Player";
@@ -6932,6 +7017,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 nowMs - m_lastResizeApplyMs >= 33)
                 applyPendingResize();
             m_controller.tick();
+            syncVideo();
             ensureWaveformScan();
             updateTrayTip();   // 曲名变化才真正发 NIM_MODIFY
             updateTaskbar();   // 百分比/播放状态变化才更新

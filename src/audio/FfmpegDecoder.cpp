@@ -16,6 +16,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cwctype>
 #include <map>
@@ -34,6 +35,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
+#include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 }
@@ -670,4 +672,272 @@ void FfmpegDecoder::threadMain(double startPos, PcmCallback onPcm,
     m_running.store(false);
     if (finishedNaturally && !m_stop.load() && onFinished)
         onFinished();
+}
+
+
+// ---------------------------------------------------------------------------
+// VideoDecoder：视频流软解 -> BGRA 最新帧（歌词区呈现）
+// ---------------------------------------------------------------------------
+namespace {
+
+inline std::uint8_t clampByte(int v)
+{
+    return static_cast<std::uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// YUV -> BGRA（BT.601，limited/full 按格式名 j 前缀区分），
+// 最近邻降采样到 maxW。支持常见软解输出格式，其余返回 false。
+bool frameToBgra(AVFrame *f, VideoFrame &out, int maxW)
+{
+    const int sw = f->width, sh = f->height;
+    if (sw <= 0 || sh <= 0)
+        return false;
+    const int dw = sw > maxW ? maxW : sw;
+    const int dh = sw > maxW ? std::max(1, sh * maxW / sw) : sh;
+    out.width = dw;
+    out.height = dh;
+    out.bgra.assign(std::size_t(dw) * dh * 4, 255);
+    const AVPixelFormat fmt = static_cast<AVPixelFormat>(f->format);
+    const bool full = fmt == AV_PIX_FMT_YUVJ420P
+        || fmt == AV_PIX_FMT_YUVJ422P || fmt == AV_PIX_FMT_YUVJ444P;
+    auto putYuv = [&](int dx, int dy, int y, int u, int v) {
+        int yy, uu, vv;
+        if (full) {
+            yy = y; uu = u - 128; vv = v - 128;
+            const int r = yy + ((359 * vv) >> 8);
+            const int g = yy - ((88 * uu + 183 * vv) >> 8);
+            const int b = yy + ((454 * uu) >> 8);
+            std::uint8_t *px = &out.bgra[(std::size_t(dy) * dw + dx) * 4];
+            px[0] = clampByte(b); px[1] = clampByte(g); px[2] = clampByte(r);
+        } else {
+            yy = std::max(0, y - 16) * 76309 >> 16; // 255/219 定点
+            uu = u - 128; vv = v - 128;
+            const int r = yy + ((104597 * vv) >> 16);
+            const int g = yy - ((25675 * uu + 53279 * vv) >> 16);
+            const int b = yy + ((132252 * uu) >> 16);
+            std::uint8_t *px = &out.bgra[(std::size_t(dy) * dw + dx) * 4];
+            px[0] = clampByte(b); px[1] = clampByte(g); px[2] = clampByte(r);
+        }
+    };
+    for (int dy = 0; dy < dh; ++dy) {
+        const int sy = dy * sh / dh;
+        for (int dx = 0; dx < dw; ++dx) {
+            const int sx = dx * sw / dw;
+            std::uint8_t *px = &out.bgra[(std::size_t(dy) * dw + dx) * 4];
+            switch (fmt) {
+            case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P:
+                putYuv(dx, dy, f->data[0][sy * f->linesize[0] + sx],
+                       f->data[1][(sy / 2) * f->linesize[1] + sx / 2],
+                       f->data[2][(sy / 2) * f->linesize[2] + sx / 2]);
+                break;
+            case AV_PIX_FMT_YUV422P: case AV_PIX_FMT_YUVJ422P:
+                putYuv(dx, dy, f->data[0][sy * f->linesize[0] + sx],
+                       f->data[1][sy * f->linesize[1] + sx / 2],
+                       f->data[2][sy * f->linesize[2] + sx / 2]);
+                break;
+            case AV_PIX_FMT_YUV444P: case AV_PIX_FMT_YUVJ444P:
+                putYuv(dx, dy, f->data[0][sy * f->linesize[0] + sx],
+                       f->data[1][sy * f->linesize[1] + sx],
+                       f->data[2][sy * f->linesize[2] + sx]);
+                break;
+            case AV_PIX_FMT_NV12: case AV_PIX_FMT_NV21: {
+                const std::uint8_t *uv = f->data[1]
+                    + (sy / 2) * f->linesize[1] + (sx / 2) * 2;
+                const int u = fmt == AV_PIX_FMT_NV12 ? uv[0] : uv[1];
+                const int v = fmt == AV_PIX_FMT_NV12 ? uv[1] : uv[0];
+                putYuv(dx, dy, f->data[0][sy * f->linesize[0] + sx], u, v);
+                break;
+            }
+            case AV_PIX_FMT_GRAY8: {
+                const std::uint8_t y = f->data[0][sy * f->linesize[0] + sx];
+                px[0] = px[1] = px[2] = y;
+                break;
+            }
+            case AV_PIX_FMT_BGRA: case AV_PIX_FMT_BGR0: {
+                const std::uint8_t *src = f->data[0] + sy * f->linesize[0] + sx * 4;
+                px[0] = src[0]; px[1] = src[1]; px[2] = src[2];
+                break;
+            }
+            case AV_PIX_FMT_RGBA: case AV_PIX_FMT_RGB0: {
+                const std::uint8_t *src = f->data[0] + sy * f->linesize[0] + sx * 4;
+                px[0] = src[2]; px[1] = src[1]; px[2] = src[0];
+                break;
+            }
+            case AV_PIX_FMT_BGR24: {
+                const std::uint8_t *src = f->data[0] + sy * f->linesize[0] + sx * 3;
+                px[0] = src[0]; px[1] = src[1]; px[2] = src[2];
+                break;
+            }
+            case AV_PIX_FMT_RGB24: {
+                const std::uint8_t *src = f->data[0] + sy * f->linesize[0] + sx * 3;
+                px[0] = src[2]; px[1] = src[1]; px[2] = src[0];
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+VideoDecoder::~VideoDecoder()
+{
+    stop();
+    ffload::release(static_cast<ffload::UseGuard *>(m_ffGuard));
+    m_ffGuard = nullptr;
+}
+
+bool VideoDecoder::start(const std::wstring &path)
+{
+    stop();
+    {
+        std::lock_guard<std::mutex> lock(m_frameMutex);
+        m_latest = VideoFrame{};
+    }
+    m_hasVideo.store(false);
+    if (path.empty() || !ffmpeg::available())
+        return false;
+    if (!m_ffGuard)
+        m_ffGuard = ffload::acquire();
+    if (!m_ffGuard)
+        return false;
+    m_stop.store(false);
+    m_targetPos.store(0.0);
+    m_thread = std::thread(&VideoDecoder::threadMain, this, path);
+    return true;
+}
+
+void VideoDecoder::stop()
+{
+    m_stop.store(true);
+    if (m_thread.joinable())
+        m_thread.join();
+    m_hasVideo.store(false);
+}
+
+bool VideoDecoder::takeFrameIfNewer(double lastPts, VideoFrame &out)
+{
+    std::lock_guard<std::mutex> lock(m_frameMutex);
+    if (m_latest.empty() || m_latest.pts <= lastPts)
+        return false;
+    out = m_latest; // 拷贝一份，UI 建位图期间线程可继续写下一帧
+    return true;
+}
+
+void VideoDecoder::threadMain(std::wstring path)
+{
+    FormatCtx ctx;
+    const std::string utf8 = text::wideToUtf8(path);
+    if (avformat_open_input(&ctx.fmt, utf8.c_str(), nullptr, nullptr) < 0)
+        return;
+    if (avformat_find_stream_info(ctx.fmt, nullptr) < 0)
+        return;
+    int videoIdx = -1;
+    for (unsigned i = 0; i < ctx.fmt->nb_streams; ++i) {
+        AVStream *st = ctx.fmt->streams[i];
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO
+            && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)
+            && st->codecpar->width > 0) {
+            videoIdx = int(i);
+            break;
+        }
+    }
+    if (videoIdx < 0)
+        return; // 纯音频：无画面
+    AVStream *video = ctx.fmt->streams[videoIdx];
+    const AVCodec *dec = avcodec_find_decoder(video->codecpar->codec_id);
+    if (!dec)
+        return;
+    AVCodecContext *codec = avcodec_alloc_context3(dec);
+    if (!codec
+        || avcodec_parameters_to_context(codec, video->codecpar) < 0) {
+        if (codec)
+            avcodec_free_context(&codec);
+        return;
+    }
+    codec->thread_count = 2; // 软解限 2 线程，省 CPU/内存
+    if (avcodec_open2(codec, dec, nullptr) < 0) {
+        avcodec_free_context(&codec);
+        return;
+    }
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    if (!pkt || !frame) {
+        if (pkt) av_packet_free(&pkt);
+        if (frame) av_frame_free(&frame);
+        avcodec_free_context(&codec);
+        return;
+    }
+    m_hasVideo.store(true);
+    const double tb = av_q2d(video->time_base);
+    double lastTarget = -1.0;
+    bool eof = false;
+    while (!m_stop.load()) {
+        const double target = m_targetPos.load();
+        // seek 检测：目标位置与上次相差 >1.5s（拖进度/切歌回零）
+        if (lastTarget >= 0.0 && std::abs(target - lastTarget) > 1.5) {
+            const std::int64_t ts = std::int64_t(target / tb);
+            avformat_seek_file(ctx.fmt, videoIdx, INT64_MIN, ts, ts,
+                               AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(codec);
+            eof = false;
+        }
+        lastTarget = target;
+        if (eof) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        const int readRet = av_read_frame(ctx.fmt, pkt);
+        if (readRet < 0) {
+            eof = true;
+            avcodec_send_packet(codec, nullptr);
+        } else if (pkt->stream_index != videoIdx) {
+            av_packet_unref(pkt);
+            continue;
+        } else {
+            avcodec_send_packet(codec, pkt);
+            av_packet_unref(pkt);
+        }
+        for (;;) {
+            if (m_stop.load())
+                break;
+            const int recvRet = avcodec_receive_frame(codec, frame);
+            if (recvRet == AVERROR(EAGAIN) || recvRet == AVERROR_EOF)
+                break;
+            if (recvRet < 0)
+                break;
+            const double pts = frame->best_effort_timestamp == AV_NOPTS_VALUE
+                ? target
+                : double(frame->best_effort_timestamp) * tb;
+            const double now = m_targetPos.load();
+            if (pts < now - 0.6) { // 落后太多：丢帧追赶
+                av_frame_unref(frame);
+                continue;
+            }
+            // 超前：等播放位置追上来（暂停时停在当前帧）
+            while (!m_stop.load() && pts > m_targetPos.load() + 0.25) {
+                if (std::abs(m_targetPos.load() - lastTarget) > 1.5)
+                    break; // seek 了，外层处理
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (std::abs(m_targetPos.load() - lastTarget) > 1.5) {
+                av_frame_unref(frame);
+                break;
+            }
+            VideoFrame vf;
+            vf.pts = pts;
+            if (frameToBgra(frame, vf, 1280)) {
+                std::lock_guard<std::mutex> lock(m_frameMutex);
+                m_latest = std::move(vf);
+            }
+            av_frame_unref(frame);
+        }
+    }
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&codec);
+    m_hasVideo.store(false);
 }

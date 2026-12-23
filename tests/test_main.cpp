@@ -65,6 +65,9 @@ void testFormats()
     CHECK(PlayerEngine::isSupportedFile(L"a.m4a"));
     CHECK(PlayerEngine::isSupportedFile(L"a.opus"));
     CHECK(PlayerEngine::isSupportedFile(L"a.dsf"));
+    CHECK(PlayerEngine::isSupportedFile(L"movie.mkv"));
+    CHECK(PlayerEngine::isSupportedFile(L"movie.MP4"));
+    CHECK(PlayerEngine::isSupportedFile(L"movie.avi"));
     CHECK(!PlayerEngine::isSupportedFile(L"cover.jpg"));
     CHECK(!PlayerEngine::isSupportedFile(L"noext"));
 
@@ -73,6 +76,7 @@ void testFormats()
     CHECK(formatroute::routeForPath(L"a.FLAC") == Route::BassFirst);
     CHECK(formatroute::routeForPath(L"a.m4a") == Route::FfmpegOnly);
     CHECK(formatroute::routeForPath(L"a.wma") == Route::FfmpegOnly);
+    CHECK(formatroute::routeForPath(L"a.mkv") == Route::FfmpegOnly);
     CHECK(formatroute::routeForPath(L"a.txt") == Route::Unsupported);
     CHECK(formatroute::isLosslessCodec(L"flac"));
     CHECK(formatroute::isLosslessCodec(L"pcm_s24le"));

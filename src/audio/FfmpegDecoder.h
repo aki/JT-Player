@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -94,4 +95,49 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_running{false};
+};
+
+// 视频帧（BGRA，行距 width*4，alpha=255）
+struct VideoFrame {
+    int width = 0;
+    int height = 0;
+    double pts = 0.0; // 秒
+    std::vector<std::uint8_t> bgra;
+    bool empty() const { return width <= 0 || bgra.empty(); }
+};
+
+// 视频解码线程：与音频解码各自打开同一文件（互不干扰），只解视频流，
+// 软解 + 手工 YUV->BGRA（不引入 swscale DLL），输出宽封顶 1280。
+// 同步：UI 每 tick 调 setTarget(播放位置, 是否播放)；线程按 PTS 对齐，
+// 超前等待、落后丢帧、位置跳变（seek/切歌）自动 seek。只保留最新帧，
+// UI 用 takeFrameIfNewer 轮询。无视频流时 open 返回 false，静默无画面。
+class VideoDecoder {
+public:
+    VideoDecoder() = default;
+    ~VideoDecoder();
+    VideoDecoder(const VideoDecoder &) = delete;
+    VideoDecoder &operator=(const VideoDecoder &) = delete;
+
+    // 同步探查有无视频流（跳过封面 attached_pic）；有则启动线程。
+    bool start(const std::wstring &path);
+    void stop();
+    bool hasVideo() const { return m_hasVideo.load(); }
+    void setTarget(double positionSec, bool playing)
+    {
+        m_targetPos.store(positionSec);
+        m_playing.store(playing);
+    }
+    // 有比 lastPts 更新的帧时拷出并返回 true
+    bool takeFrameIfNewer(double lastPts, VideoFrame &out);
+
+private:
+    void threadMain(std::wstring path);
+    void *m_ffGuard = nullptr;
+    std::thread m_thread;
+    std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_hasVideo{false};
+    std::atomic<double> m_targetPos{0.0};
+    std::atomic<bool> m_playing{false};
+    std::mutex m_frameMutex;
+    VideoFrame m_latest;
 };

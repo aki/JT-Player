@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "app/AppController.h"
+#include "audio/FfmpegDecoder.h"
 #include "audio/WaveformScanner.h"
 #include "online/Updater.h"
 #include "ui/Theme.h"
@@ -181,6 +182,8 @@ private:
     void drawCatSpectrum(const D2D1_RECT_F &rect); // 胡须区横向频谱带
     void drawCatProgress(const Layout &layout);    // 下巴进度条（可拖 seek）
     void drawLyricsStage(const Layout &layout);    // 经典/猫形共用歌词区
+    void syncVideo(); // tick：切歌启停视频解码 + 同步播放位置
+    bool drawVideoFrame(const D2D1_RECT_F &rect); // 有画面返回 true
     void drawTopBar(const Layout &layout, const std::vector<Button> &buttons);
     void drawLeftPanel(const Layout &layout);
     void drawCenterPanel(const Layout &layout);
@@ -574,6 +577,14 @@ private:
     std::vector<int> m_pendingDeleteRows;
     std::wstring m_propertyTitle;
     std::vector<std::pair<std::wstring, std::wstring>> m_propertyRows;
+
+    // 视频（歌词区呈现）：独立解码线程，最新帧建 D2D 位图
+    VideoDecoder m_video;
+    std::wstring m_videoPath;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_videoBitmap;
+    double m_videoFramePts = -1.0;
+    int m_videoW = 0;
+    int m_videoH = 0;
 
     std::set<int> m_selectedRows;
     int m_anchorRow = -1;
