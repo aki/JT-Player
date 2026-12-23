@@ -358,6 +358,7 @@ private:
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
     HWND m_dcompHost = nullptr; // DComp 专用子窗（EDIT 的下层兄弟）
+    int m_frameShapedState = -1; // applyFrameStyle 上次的异形状态（-1 未应用）
     HWND m_searchEdit = nullptr;
     HWND m_panelEdit = nullptr; // 在线关键词 / 音源 URL 输入
     WNDPROC m_searchEditOldProc = nullptr;

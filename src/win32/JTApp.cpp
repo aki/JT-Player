@@ -531,13 +531,31 @@ void JTApp::applyFrameStyle()
 {
     if (!m_hwnd)
         return;
+    // 猫形异形（region 裁剪）时 DWM 仍按窗口矩形画边框/阴影，
+    // 猫头外会剩一圈透明四边形外框。异形时撤掉帧延伸、边框色
+    // 与圆角并禁用非客户区渲染；经典/最大化/面板（矩形）恢复。
+    const bool shaped = catModeActive() && m_panel == Panel::None &&
+                        m_overlay == Overlay::None;
+    if (m_frameShapedState == (shaped ? 1 : 0))
+        return; // 状态没变不重复调 DWM（缩放时 applyWindowRegion 高频）
+    m_frameShapedState = shaped ? 1 : 0;
     // 顶部延伸 1px 帧：保留 DWM 投影（无边框窗口没这步就没有阴影）
-    const MARGINS margins = {0, 0, 1, 0};
+    const MARGINS margins = shaped ? MARGINS{0, 0, 0, 0}
+                                   : MARGINS{0, 0, 1, 0};
     ::DwmExtendFrameIntoClientArea(m_hwnd, &margins);
-    // Win11 圆角（旧系统忽略失败）
-    const DWORD cornerPreference = 2; // DWMWCP_ROUND
+    // Win11 圆角（旧系统忽略失败）：异形时不圆角
+    const DWORD cornerPreference = shaped ? 1 : 2; // DONOTROUND / ROUND
     ::DwmSetWindowAttribute(m_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
                             &cornerPreference, sizeof(cornerPreference));
+    // Win11 边框色：异形时无边框，矩形时恢复系统默认
+    const DWORD borderColor = shaped ? 0xFFFFFFFEu /* DWMWA_COLOR_NONE */
+                                     : 0xFFFFFFFFu /* DWMWA_COLOR_DEFAULT */;
+    ::DwmSetWindowAttribute(m_hwnd, 34 /* DWMWA_BORDER_COLOR */,
+                            &borderColor, sizeof(borderColor));
+    // 非客户区渲染（边框/阴影来源）：异形时禁用，矩形时跟随窗口样式
+    const DWORD ncPolicy = shaped ? 1 : 0; // DWMNCRP_DISABLED / USEWINDOWSTYLE
+    ::DwmSetWindowAttribute(m_hwnd, 2 /* DWMWA_NCRENDERING_POLICY */,
+                            &ncPolicy, sizeof(ncPolicy));
 }
 
 LRESULT JTApp::hitTestFrame(HWND hwnd, LPARAM lp)
@@ -695,6 +713,7 @@ void JTApp::applyWindowRegion()
 {
     if (!m_hwnd)
         return;
+    applyFrameStyle(); // 异形/矩形切换时同步 DWM 边框/阴影（内部有缓存）
     const bool shaped = catModeActive() && m_panel == Panel::None &&
                         m_overlay == Overlay::None;
     if (!shaped) {
@@ -6866,6 +6885,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         invalidateRect(m_layout.topBar);
         break;
     case WM_DWMCOMPOSITIONCHANGED:
+        m_frameShapedState = -1; // 合成重启后强制重应用帧样式
         applyFrameStyle();
         invalidate();
         return 0;
