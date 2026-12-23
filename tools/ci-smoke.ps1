@@ -1,7 +1,8 @@
 # CI smoke test: launch JTPlayer.exe on the Windows runner twice and
-# screenshot both UI modes, stacked into one smoke.png (the workflow only
-# uploads that single file):
-#   stage 1 (top)    classic mode, window maximized (full-screen)
+# screenshot both UI modes plus the settings panel, stacked into one
+# smoke.png (the workflow only uploads that single file):
+#   stage 1 (top)    classic mode, window maximized (full-screen), then
+#                    the settings panel opened via the gear button
 #   stage 2 (bottom) cat-face mode (state.json uiMode=cat), window centered
 #                    and NOT maximized (maximized falls back to classic)
 # Usage (from repo root): pwsh tools/ci-smoke.ps1 [-Exe dist\JTPlayer.exe] [-Out smoke.png]
@@ -24,6 +25,7 @@ $exeFull = (Resolve-Path $Exe).Path
 $workDir = Split-Path $exeFull -Parent
 $outFull = Join-Path (Get-Location) $Out
 $tmpClassic = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-classic.png"
+$tmpSettings = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-settings.png"
 $tmpCat = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-cat.png"
 
 # Native helpers: display-mode change, window placement, wallpaper via user32.
@@ -53,6 +55,16 @@ public static class SmokeNative
 
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, uint msg,
+        IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
@@ -266,6 +278,41 @@ try {
             Write-Host "::warning::smoke: [classic] still no main window handle, skipping maximize"
         }
         Capture-Screen $tmpClassic "classic"
+        # Open the settings panel (gear button, bottom-left) so panel
+        # details such as the check-update icon are in the screenshot.
+        # Gear center in client coords mirrors the app layout: pad 12 +
+        # half of the 42-wide button, bottom bar 84 tall, all scaled by
+        # dpiScale * uiScale (uiScale from the 1440x860 design baseline).
+        if ($proc.MainWindowHandle -ne 0) {
+            $hwnd = $proc.MainWindowHandle
+            $client = New-Object SmokeNative+RECT
+            if ([SmokeNative]::GetClientRect($hwnd, [ref]$client)) {
+                $cw = $client.Right - $client.Left
+                $ch = $client.Bottom - $client.Top
+                $dpi = [SmokeNative]::GetDpiForWindow($hwnd)
+                if ($dpi -le 0) { $dpi = 96 }
+                $dpiScale = $dpi / 96.0
+                $raw = [Math]::Min(($cw / $dpiScale) / 1440.0,
+                                   ($ch / $dpiScale) / 860.0)
+                $uiScale = [Math]::Round(
+                    [Math]::Max(0.9, [Math]::Min(1.5, $raw)) * 50) / 50
+                $dipScale = $dpiScale * $uiScale
+                $gx = [int](33 * $dipScale)
+                $gy = [int]($ch - 42 * $dipScale)
+                $lParam = [IntPtr](($gy -shl 16) -bor $gx)
+                Write-Host "smoke: [settings] clicking gear at ($gx,$gy) client ${cw}x${ch} dpiScale=$dpiScale uiScale=$uiScale"
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0201,
+                    [IntPtr]1, $lParam) # WM_LBUTTONDOWN, MK_LBUTTON
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0202,
+                    [IntPtr]0, $lParam) # WM_LBUTTONUP
+                Start-Sleep -Milliseconds 1500
+            } else {
+                Write-Host "::warning::smoke: [settings] GetClientRect failed, screenshot may show classic instead of the panel"
+            }
+        } else {
+            Write-Host "::warning::smoke: [settings] no main window handle, screenshot may miss the panel"
+        }
+        Capture-Screen $tmpSettings "settings"
     } finally {
         Close-JTPlayer $proc "classic"
     }
@@ -305,20 +352,25 @@ try {
         Close-JTPlayer $proc "cat"
     }
 
-    # ---- Stitch: classic on top, cat below, into the single smoke.png ----
+    # ---- Stitch: classic, settings, cat into the single smoke.png ----
     $imgClassic = [System.Drawing.Image]::FromFile($tmpClassic)
     try {
+      $imgSettings = [System.Drawing.Image]::FromFile($tmpSettings)
+      try {
         $imgCat = [System.Drawing.Image]::FromFile($tmpCat)
         try {
-            $width = [Math]::Max($imgClassic.Width, $imgCat.Width)
-            $height = $imgClassic.Height + $imgCat.Height
+            $width = [Math]::Max($imgClassic.Width,
+                        [Math]::Max($imgSettings.Width, $imgCat.Width))
+            $height = $imgClassic.Height + $imgSettings.Height +
+                $imgCat.Height
             $combined = New-Object System.Drawing.Bitmap($width, $height)
             try {
                 $gfx = [System.Drawing.Graphics]::FromImage($combined)
                 try {
                     $gfx.Clear([System.Drawing.Color]::Black)
                     $gfx.DrawImage($imgClassic, 0, 0, $imgClassic.Width, $imgClassic.Height)
-                    $gfx.DrawImage($imgCat, 0, $imgClassic.Height, $imgCat.Width, $imgCat.Height)
+                    $gfx.DrawImage($imgSettings, 0, $imgClassic.Height, $imgSettings.Width, $imgSettings.Height)
+                    $gfx.DrawImage($imgCat, 0, $imgClassic.Height + $imgSettings.Height, $imgCat.Width, $imgCat.Height)
                 } finally {
                     $gfx.Dispose()
                 }
@@ -326,10 +378,13 @@ try {
             } finally {
                 $combined.Dispose()
             }
-            Write-Host "smoke: combined ${width}x${height} (classic $($imgClassic.Width)x$($imgClassic.Height) + cat $($imgCat.Width)x$($imgCat.Height))"
+            Write-Host "smoke: combined ${width}x${height} (classic $($imgClassic.Width)x$($imgClassic.Height) + settings $($imgSettings.Width)x$($imgSettings.Height) + cat $($imgCat.Width)x$($imgCat.Height))"
         } finally {
             $imgCat.Dispose()
         }
+      } finally {
+        $imgSettings.Dispose()
+      }
     } finally {
         $imgClassic.Dispose()
     }
@@ -339,7 +394,7 @@ try {
     Write-Host "::error::smoke: $_"
     exit 1
 } finally {
-    Remove-Item $tmpClassic, $tmpCat -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpClassic, $tmpSettings, $tmpCat -Force -ErrorAction SilentlyContinue
 }
 Write-Host "smoke: OK"
 exit 0

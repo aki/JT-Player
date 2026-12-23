@@ -5061,25 +5061,37 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                                   : m_theme.colors.line,
                             dip(m_theme.metrics.borderWidth));
             // 更新图标：270° 圆弧 + 箭头（自绘，不依赖字体字形）。
-            // 箭头向右探出弧外 dip(5)，圆心左移一半探出量，
-            // 使图标整体包围盒在按钮内居中，不偏右。
-            const float cx =
-                (hit.rect.left + hit.rect.right) * 0.5f - dip(2.5);
-            const float cy = (hit.rect.top + hit.rect.bottom) * 0.5f;
+            // 旧画法用单个大弧段连接正上方与正右方两点，D2D 推导出的
+            // 圆心并不在按钮中心，图标实际偏上。改为逐点生成以按钮
+            // 中心为圆心的弧线；缺口在正上方，箭头在左上端沿顺时针
+            // 切线指向右上。含描边与箭头的包围盒约为中心 ±dip(9)，
+            // cy 下移 dip(0.1) 抵消箭头尖端多出的约 dip(0.2)。
+            const float cx = (hit.rect.left + hit.rect.right) * 0.5f;
+            const float cy =
+                (hit.rect.top + hit.rect.bottom) * 0.5f + dip(0.1);
             const float r = dip(8.0);
             const theme::Color iconColor =
                 m_updateBusy ? m_theme.colors.muted : m_theme.colors.signal;
+            constexpr double kPi = 3.141592653589793;
+            auto arcPoint = [&](double degrees) {
+                const double rad = degrees * kPi / 180.0;
+                return D2D1::Point2F(
+                    cx + r * static_cast<float>(std::cos(rad)),
+                    cy + r * static_cast<float>(std::sin(rad)));
+            };
             Microsoft::WRL::ComPtr<ID2D1PathGeometry> arc;
             if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&arc))) {
                 Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
                 if (SUCCEEDED(arc->Open(&sink))) {
-                    // 从正上方起顺时针 270°，缺口在右上，箭头指右下
-                    sink->BeginFigure(D2D1::Point2F(cx, cy - r),
+                    // 右上 -45° 起顺时针 270° 到左上 225°，逐点连线
+                    // 保证圆心恒为 (cx, cy)，不靠弧段参数反推圆心。
+                    constexpr int kSegments = 64;
+                    sink->BeginFigure(arcPoint(-45.0),
                                       D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink->AddArc(D2D1::ArcSegment(
-                        D2D1::Point2F(cx + r, cy), D2D1::SizeF(r, r), 0.0f,
-                        D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        D2D1_ARC_SIZE_LARGE));
+                    for (int i = 1; i <= kSegments; ++i) {
+                        sink->AddLine(
+                            arcPoint(-45.0 + 270.0 * i / kSegments));
+                    }
                     sink->EndFigure(D2D1_FIGURE_END_OPEN);
                     sink->Close();
                     m_brush->SetColor(toD2D(iconColor));
@@ -5087,11 +5099,26 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                                                  dip(2.0));
                 }
             }
-            // 箭头：弧线末端（右点，顺时针到达时朝上）的折线箭头
-            drawLine(cx + r - dip(5.0), cy + dip(1.0), cx + r,
-                     cy - dip(5.0), iconColor, dip(2.0));
-            drawLine(cx + r + dip(5.0), cy + dip(1.0), cx + r,
-                     cy - dip(5.0), iconColor, dip(2.0));
+            // 箭头：弧线末端（左上 225°）沿顺时针切线方向的折线箭头。
+            // 切线 t=(√2/2,-√2/2)，径向 n=(-√2/2,-√2/2)；
+            // 尖端、翼尖均收在中心 ±dip(9) 的包围盒内。
+            const D2D1_POINT_2F end = arcPoint(225.0);
+            const float diag = 0.70710678f;
+            const D2D1_POINT_2F tip =
+                D2D1::Point2F(end.x + dip(3.6) * diag,
+                              end.y - dip(3.6) * diag);
+            const D2D1_POINT_2F base =
+                D2D1::Point2F(tip.x - dip(4.2) * diag,
+                              tip.y + dip(4.2) * diag);
+            drawLine(base.x - dip(2.8) * diag, base.y - dip(2.8) * diag,
+                     tip.x, tip.y, iconColor, dip(2.0));
+            drawLine(base.x + dip(2.8) * diag, base.y + dip(2.8) * diag,
+                     tip.x, tip.y, iconColor, dip(2.0));
+            // 图标右侧显示当前版本号（与关于区同源，CMake 注入）。
+            drawText(L"v" JT_WIDEN(JT_PLAYER_VERSION),
+                     D2D1::RectF(hit.rect.right + dip(8.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
         }
     }
     if (!m_updateStatus.empty()) {
