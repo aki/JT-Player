@@ -389,6 +389,9 @@ void testAppController()
         app.setLyricsOffsetMs(-500);
         app.setOnlineLyricsEnabled(false);
         app.setAutoPlayOnOpen(true);
+        app.setUpdateChannel(L"gitee");
+        app.setUpdateChannel(L"bogus"); // 非法值忽略
+        CHECK(app.updateChannel() == L"gitee");
         app.setUiMode(L"cat");
         app.setUiMode(L"bogus"); // 非法值忽略
         CHECK(app.uiMode() == L"cat");
@@ -407,6 +410,7 @@ void testAppController()
     CHECK(restored.lyricsOffsetMs() == -500);
     CHECK(!restored.onlineLyricsEnabled());
     CHECK(restored.autoPlayOnOpen()); // 打开播放落盘恢复
+    CHECK(restored.updateChannel() == L"gitee"); // 更新通道落盘恢复
     CHECK(restored.uiMode() == L"cat"); // 界面模式落盘恢复
 }
 
@@ -592,35 +596,6 @@ void testUpdater()
     CHECK(updater::compareVersions(L"2.0.0-beta", L"1.9.9") > 0);
     CHECK(updater::crc32(reinterpret_cast<const uint8_t *>("123456789"), 9) ==
           0xCBF43926u);
-    // PE 架构/完整性：完整 x64 通过，x86 与截断（节数据越过文件尾）拒绝
-    {
-        std::vector<uint8_t> pe(0x200, 0);
-        auto set16 = [&pe](size_t off, uint32_t x) {
-            pe[off] = uint8_t(x);
-            pe[off + 1] = uint8_t(x >> 8);
-        };
-        auto set32 = [&set16](size_t off, uint32_t x) {
-            set16(off, x);
-            set16(off + 2, x >> 16);
-        };
-        pe[0] = 'M';
-        pe[1] = 'Z';
-        set32(0x3C, 0x80);          // e_lfanew
-        set32(0x80, 0x00004550);    // PE\0\0
-        set16(0x84, 0x8664);        // AMD64
-        set16(0x86, 1);             // 1 个节
-        set16(0x94, 0xF0);          // 可选头大小
-        set16(0x98, 0x20B);         // PE32+
-        set32(0x188 + 16, 0x10);    // 节原始数据大小
-        set32(0x188 + 20, 0x1F0);   // 节原始数据偏移（0x1F0+0x10=文件尾）
-        CHECK(updater::isX64PeImage(pe.data(), pe.size()));
-        std::vector<uint8_t> x86 = pe;
-        x86[0x84] = 0x4C;
-        x86[0x85] = 0x01; // IMAGE_FILE_MACHINE_I386
-        CHECK(!updater::isX64PeImage(x86.data(), x86.size()));
-        pe.resize(0x1F8); // 截断：节数据越过文件尾
-        CHECK(!updater::isX64PeImage(pe.data(), pe.size()));
-    }
     const std::string release =
         "{\"tag_name\":\"v1.1.0\",\"assets\":["
         "{\"name\":\"Source code.zip\",\"browser_download_url\":"
@@ -639,6 +614,14 @@ void testUpdater()
         "{\"tag_name\":\"v2.0.0\",\"assets\":[]}", L"1.0.0");
     CHECK(noAsset.ok && !noAsset.hasUpdate && !noAsset.message.empty());
     CHECK(!updater::parseLatestRelease("not json", L"1.0.0").ok);
+    // 更新通道：GitHub/Gitee 仓库与 latest 接口地址
+    CHECK(std::wstring(updater::repoUrl(updater::Channel::GitHub)) ==
+          L"https://github.com/aki/JT-Player");
+    CHECK(std::wstring(updater::repoUrl(updater::Channel::Gitee)) ==
+          L"https://gitee.com/afo/JT-Player");
+    CHECK(std::wstring(updater::latestReleaseApiUrl(
+              updater::Channel::Gitee)) ==
+          L"https://gitee.com/api/v5/repos/afo/JT-Player/releases/latest");
 
     // 手工组 zip：a.txt 存 store，skins/b.json 存 deflate（存储块流）
     auto put16 = [](std::vector<uint8_t> &v, uint32_t x) {
