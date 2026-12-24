@@ -481,6 +481,12 @@ LRESULT CALLBACK JTApp::dcompHostProc(HWND hwnd, UINT msg, WPARAM wp,
     // DComp 宿主是 STATIC 子窗：默认过程在 WM_ERASEBKGND 刷
     // COLOR_WINDOW 白底。拖动缩放时交换链还没跟上新尺寸，露出的
     // 宿主区域就是一圈白闪。改刷主题背景色，露出来也与界面同色。
+    // 命中必须穿透：STATIC 无 SS_NOTIFY 时默认过程对 WM_NCHITTEST
+    // 返回 HTTRANSPARENT，鼠标落到父窗；子类化后若走 DefWindowProc
+    // 会返回 HTCLIENT，铺满客户区的宿主就把主界面所有点击全吞了
+    // （v1.0.11 起控件点不动即此因，EDIT 在宿主上层不受影响）。
+    if (msg == WM_NCHITTEST)
+        return HTTRANSPARENT;
     if (msg == WM_ERASEBKGND) {
         auto *self = reinterpret_cast<JTApp *>(static_cast<INT_PTR>(
             ::GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
