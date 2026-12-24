@@ -96,10 +96,10 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                        L"）";
         return info;
     }
-    // 找更新包资产：优先 x64 名，其次旧名，再任意 .zip
+    // 找更新包资产：只认 x64 名与旧名。不能退到任意 .zip，
+    // Gitee Release 自带源码包 vX.Y.Z.zip，误选会把源码当更新包。
     const json::Value *assets = doc->find(L"assets");
     const json::Value *legacy = nullptr;
-    const json::Value *fallback = nullptr;
     const json::Value *chosen = nullptr;
     if (assets && assets->isArray()) {
         for (const json::Value &asset : assets->asArray()) {
@@ -113,13 +113,10 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
             }
             if (!legacy && name->asString() == legacyAssetName())
                 legacy = &asset;
-            if (!fallback &&
-                text::extensionLower(name->asString()) == L"zip")
-                fallback = &asset;
         }
     }
     if (!chosen)
-        chosen = legacy ? legacy : fallback;
+        chosen = legacy;
     if (!chosen) {
         info.message = L"发现新版 v" + info.version +
                        L"，但 Release 里没有更新包，请到仓库手动下载";
