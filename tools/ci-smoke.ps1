@@ -67,6 +67,19 @@ public static class SmokeNative
     public static extern IntPtr SendMessage(IntPtr hWnd, uint msg,
         IntPtr wParam, IntPtr lParam);
 
+    public delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumChildWindows(IntPtr hWndParent,
+        EnumChildProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern int GetClassName(IntPtr hWnd,
+        System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
         int x, int y, int cx, int cy, uint flags);
@@ -527,6 +540,46 @@ try {
         }
         Report-Memory $proc "classic-maximized"
         Capture-Screen $tmpClassic "classic"
+        # Regression: the DComp host is a full-client-area STATIC child.
+        # It must answer WM_NCHITTEST with HTTRANSPARENT (-1) so real
+        # mouse clicks fall through to the main window. Subclassing it
+        # without preserving that made every main-window control
+        # unclickable (v1.0.11), which SendMessage-based clicks below
+        # cannot catch because they bypass hit testing entirely.
+        if ($proc.MainWindowHandle -ne 0) {
+            $hwnd = $proc.MainWindowHandle
+            $script:childWindows = @()
+            $enumProc = [SmokeNative+EnumChildProc]{
+                param($child, $lParam)
+                $script:childWindows += $child
+                return $true
+            }
+            $null = [SmokeNative]::EnumChildWindows($hwnd, $enumProc,
+                [IntPtr]::Zero)
+            $hostChecked = $false
+            foreach ($child in $script:childWindows) {
+                $className = New-Object System.Text.StringBuilder 64
+                $null = [SmokeNative]::GetClassName($child, $className, 64)
+                if ($className.ToString() -ne "Static") { continue }
+                if (-not [SmokeNative]::IsWindowVisible($child)) { continue }
+                $hostRect = New-Object SmokeNative+RECT
+                if (-not [SmokeNative]::GetWindowRect($child,
+                        [ref]$hostRect)) { continue }
+                $hx = [int](($hostRect.Left + $hostRect.Right) / 2)
+                $hy = [int](($hostRect.Top + $hostRect.Bottom) / 2)
+                $hitLParam = [IntPtr](($hy -shl 16) -bor ($hx -band 0xFFFF))
+                $hit = [SmokeNative]::SendMessage($child, 0x0084,
+                    [IntPtr]::Zero, $hitLParam) # WM_NCHITTEST
+                Write-Host "smoke: [hittest] DComp host WM_NCHITTEST -> $hit (expect -1 HTTRANSPARENT)"
+                if ($hit.ToInt64() -ne -1) {
+                    throw "[hittest] DComp host swallows mouse clicks (WM_NCHITTEST=$hit, expect HTTRANSPARENT=-1)"
+                }
+                $hostChecked = $true
+            }
+            if (-not $hostChecked) {
+                Write-Host "::warning::smoke: [hittest] no visible Static DComp host found, hit-test check skipped"
+            }
+        }
         # Open the settings panel (gear button, bottom-left) so panel
         # details such as the check-update icon are in the screenshot.
         # Gear center in client coords mirrors the app layout: pad 12 +
