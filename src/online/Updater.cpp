@@ -432,86 +432,6 @@ std::uint32_t crc32(const std::uint8_t *data, std::size_t len)
     return crc ^ 0xFFFFFFFFu;
 }
 
-namespace {
-
-// data 只需包含 PE 头与节表；fileSize 是文件真实大小，用于查截断。
-bool isX64PeImageSized(const std::uint8_t *data, std::size_t len,
-                       std::uint64_t fileSize)
-{
-    if (!data || len < 0x40 || fileSize < len || data[0] != 'M' ||
-        data[1] != 'Z')
-        return false;
-    const std::uint32_t peOff = read32(data + 0x3C);
-    // PE 签名(4) + COFF 头(20) 必须完整落在已读范围内
-    if (peOff > len || len - peOff < 24)
-        return false;
-    const std::uint8_t *pe = data + peOff;
-    if (read32(pe) != 0x00004550u) // "PE\0\0"
-        return false;
-    if (read16(pe + 4) != 0x8664) // IMAGE_FILE_MACHINE_AMD64
-        return false;
-    const std::uint16_t sectionCount = read16(pe + 6);
-    const std::uint16_t optionalSize = read16(pe + 20);
-    if (sectionCount == 0 || sectionCount > 96 || optionalSize < 2)
-        return false;
-    const std::size_t optionalOff = std::size_t(peOff) + 24;
-    if (optionalOff > len || len - optionalOff < optionalSize ||
-        read16(data + optionalOff) != 0x20B) // PE32+
-        return false;
-    const std::size_t sectionOff = optionalOff + optionalSize;
-    const std::size_t sectionBytes = std::size_t(sectionCount) * 40;
-    if (sectionOff > len || len - sectionOff < sectionBytes)
-        return false;
-    for (std::uint16_t i = 0; i < sectionCount; ++i) {
-        const std::uint8_t *section = data + sectionOff + std::size_t(i) * 40;
-        const std::uint32_t rawSize = read32(section + 16);
-        const std::uint32_t rawOff = read32(section + 20);
-        if (rawSize == 0)
-            continue;
-        if (rawOff == 0 || std::uint64_t(rawOff) + rawSize > fileSize)
-            return false; // 文件被截断/写坏
-    }
-    return true;
-}
-
-} // namespace
-
-bool isX64PeImage(const std::uint8_t *data, std::size_t len)
-{
-    return isX64PeImageSized(data, len, len);
-}
-
-bool isX64PeFile(const std::wstring &path)
-{
-#ifdef _WIN32
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                  FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    LARGE_INTEGER size = {};
-    std::vector<std::uint8_t> head;
-    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0;
-    if (ok) {
-        // PE 头 + 节表远小于 1MB；只读头部，避免整份读入大 DLL。
-        const std::size_t want = static_cast<std::size_t>(
-            std::min<std::int64_t>(size.QuadPart, 1024 * 1024));
-        head.resize(want);
-        DWORD got = 0;
-        ok = ReadFile(file, head.data(), DWORD(want), &got, nullptr) &&
-             got == want;
-    }
-    CloseHandle(file);
-    return ok && isX64PeImageSized(head.data(), head.size(),
-                                   std::uint64_t(size.QuadPart));
-#else
-    (void)path;
-    return false;
-#endif
-}
-
 bool extractZip(const std::vector<std::uint8_t> &zip,
                 const std::wstring &destDir, std::wstring &error)
 {
@@ -703,7 +623,7 @@ HttpResult httpGet(const std::wstring &url, std::size_t maxBytes,
     WinHttpHandle connect;
     connect.h = WinHttpConnect(session.h, host, parts.nPort, 0);
     if (!connect) {
-        resp.error = L"无法连接 GitHub";
+        resp.error = L"无法连接更新服务器";
         return resp;
     }
     WinHttpHandle request;
@@ -778,7 +698,7 @@ HttpResult httpGet(const std::wstring &url, std::size_t maxBytes,
     }
     resp.ok = status >= 200 && status < 300;
     if (!resp.ok && resp.error.empty())
-        resp.error = L"GitHub 返回 " + std::to_wstring(status);
+        resp.error = L"更新服务器返回 " + std::to_wstring(status);
     return resp;
 }
 #else
@@ -809,13 +729,13 @@ std::wstring tempStageDir()
 
 } // namespace
 
-void checkAsync(const std::wstring &currentVersion,
+void checkAsync(const std::wstring &currentVersion, Channel channel,
                 std::function<void(ReleaseInfo)> callback)
 {
-    std::thread([currentVersion, callback = std::move(callback)] {
+    std::thread([currentVersion, channel, callback = std::move(callback)] {
         ReleaseInfo info;
         const HttpResult resp =
-            httpGet(latestReleaseApiUrl(), 4u << 20, nullptr);
+            httpGet(latestReleaseApiUrl(channel), 4u << 20, nullptr);
         if (!resp.ok) {
             info.message =
                 resp.status == 404
@@ -925,9 +845,12 @@ void downloadAndStageAsync(
             finish();
             return;
         }
-        // 完整性：必须含 x64 主程序，且 PE 节数据未被截断
-        if (!isX64PeFile(text::joinPath(extractDir, L"JTPlayer.exe"))) {
-            result.message = L"更新包主程序损坏或架构不符，已中止";
+        // 完整性：必须含主程序，且大小正常
+        std::vector<std::uint8_t> exe;
+        if (!text::readFileBytes(
+                text::joinPath(extractDir, L"JTPlayer.exe"), exe) ||
+            exe.size() < 100 * 1024) {
+            result.message = L"更新包缺少 JTPlayer.exe，已中止";
             finish();
             return;
         }
@@ -963,53 +886,6 @@ void listFilesRecursive(const std::wstring &root, const std::wstring &rel,
             out.push_back(childRel);
     } while (FindNextFileW(find, &findData));
     FindClose(find);
-}
-
-bool isPeRelPath(const std::wstring &rel)
-{
-    const std::wstring ext = text::extensionLower(rel);
-    return ext == L"exe" || ext == L"dll";
-}
-
-// 流式算文件大小 + CRC32（avcodec 约 93MB，不整份读入内存）
-bool fileSizeCrc(const std::wstring &path, std::uint64_t &size,
-                 std::uint32_t &crc)
-{
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                  FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    const std::uint32_t *table = crcTable();
-    std::vector<std::uint8_t> buf(1024 * 1024);
-    size = 0;
-    crc = 0xFFFFFFFFu;
-    bool ok = true;
-    for (;;) {
-        DWORD got = 0;
-        if (!ReadFile(file, buf.data(), DWORD(buf.size()), &got, nullptr)) {
-            ok = false;
-            break;
-        }
-        if (got == 0)
-            break;
-        size += got;
-        for (DWORD i = 0; i < got; ++i)
-            crc = table[(crc ^ buf[i]) & 0xFF] ^ (crc >> 8);
-    }
-    CloseHandle(file);
-    crc ^= 0xFFFFFFFFu;
-    return ok;
-}
-
-bool sameFileContent(const std::wstring &a, const std::wstring &b)
-{
-    std::uint64_t sizeA = 0, sizeB = 0;
-    std::uint32_t crcA = 0, crcB = 0;
-    return fileSizeCrc(a, sizeA, crcA) && fileSizeCrc(b, sizeB, crcB) &&
-           sizeA == sizeB && crcA == crcB;
 }
 
 void cleanupOldInDir(const std::wstring &dir)
@@ -1048,15 +924,6 @@ bool applyStagedUpdate(const std::wstring &stagedDir,
                       return bExe;
                   return a < b;
               });
-    // 动现有安装前先验暂存包：exe/DLL 必须全是完整 x64 PE，
-    // 架构混杂或截断的包直接中止，旧版本原样保留。
-    for (const std::wstring &rel : files) {
-        if (isPeRelPath(rel) &&
-            !isX64PeFile(text::joinPath(stagedDir, rel))) {
-            error = L"更新包文件损坏或架构不符：" + rel + L"（已中止）";
-            return false;
-        }
-    }
     struct Done {
         std::wstring dest;
         std::wstring backup; // 空 = 原本不存在
@@ -1096,19 +963,6 @@ bool applyStagedUpdate(const std::wstring &stagedDir,
         if (!CopyFileW(src.c_str(), dest.c_str(), FALSE)) {
             error = L"替换文件失败：" + rel;
             // 本文件备份先还原，再回滚之前的
-            if (!entry.backup.empty())
-                MoveFileExW(entry.backup.c_str(), dest.c_str(),
-                            MOVEFILE_REPLACE_EXISTING);
-            rollback();
-            return false;
-        }
-        // CopyFile 返回成功不等于落盘内容完整（杀软/磁盘异常可截断，
-        // 截断的 avcodec 会在下次启动报 0xc000007b）。逐文件比大小+CRC，
-        // exe/DLL 再验 x64 PE；不符就删坏文件、还原备份并整体回滚。
-        if (!sameFileContent(src, dest) ||
-            (isPeRelPath(rel) && !isX64PeFile(dest))) {
-            error = L"替换后校验失败：" + rel + L"（已回滚旧版本）";
-            DeleteFileW(dest.c_str());
             if (!entry.backup.empty())
                 MoveFileExW(entry.backup.c_str(), dest.c_str(),
                             MOVEFILE_REPLACE_EXISTING);
