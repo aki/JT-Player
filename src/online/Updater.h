@@ -52,8 +52,8 @@ struct ReleaseInfo {
 int compareVersions(const std::wstring &a, const std::wstring &b);
 
 // 解析 releases/latest 响应（UTF-8 JSON），与 currentVersion 比较。
-// 优先选 JT-Player-x64.zip，其次旧名 JT-Player-Win32.zip，
-// 再退到第一个 .zip 资产。
+// 只认 JT-Player-x64.zip 与旧名 JT-Player-Win32.zip，
+// 不退到任意 .zip（Gitee 源码包不能当更新包）。
 ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                                const std::wstring &currentVersion);
 
