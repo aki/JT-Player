@@ -88,5 +88,10 @@ void cleanupOldFiles(const std::wstring &exeDir);
 bool extractZip(const std::vector<std::uint8_t> &zip,
                 const std::wstring &destDir, std::wstring &error);
 std::uint32_t crc32(const std::uint8_t *data, std::size_t len);
+// PE 完整性：MZ/PE 签名、AMD64 machine、PE32+，且节表与各节原始数据
+// 都不越过文件尾（截断的 DLL 在 LoadLibrary 前就能拦下）。
+bool isX64PeImage(const std::uint8_t *data, std::size_t len);
+// 只读文件头校验上项，不把 93MB 的 avcodec 整份读进内存。非 Windows 返回 false。
+bool isX64PeFile(const std::wstring &path);
 
 } // namespace updater
