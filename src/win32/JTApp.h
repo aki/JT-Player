@@ -270,7 +270,6 @@ private:
         kPanelRepoLink,       // 设置底部：GitHub 仓库链接
         kPanelCheckUpdate,    // 设置底部：检查更新图标
         kPanelAutoPlayToggle, // 通用/播放：打开播放开关
-        kPanelUpdateChannel,  // 通用/关于：更新通道 GitHub/Gitee（arg 0/1）
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -285,7 +284,7 @@ private:
         float playHeader, autoPlay, volume, repeat, eq;
         float lyricsHeader, font, color, offset, online;
         float uiHeader, skin, uiMode, tray;
-        float aboutHeader, aboutLine1, channel, repo;
+        float aboutHeader, aboutLine1, repo;
     };
     SettingsRows settingsRows() const;
     void drawSourcesTab(const D2D1_RECT_F &panel);

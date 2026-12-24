@@ -389,9 +389,6 @@ void testAppController()
         app.setLyricsOffsetMs(-500);
         app.setOnlineLyricsEnabled(false);
         app.setAutoPlayOnOpen(true);
-        app.setUpdateChannel(L"gitee");
-        app.setUpdateChannel(L"bogus"); // 非法值忽略
-        CHECK(app.updateChannel() == L"gitee");
         app.setUiMode(L"cat");
         app.setUiMode(L"bogus"); // 非法值忽略
         CHECK(app.uiMode() == L"cat");
@@ -410,7 +407,6 @@ void testAppController()
     CHECK(restored.lyricsOffsetMs() == -500);
     CHECK(!restored.onlineLyricsEnabled());
     CHECK(restored.autoPlayOnOpen()); // 打开播放落盘恢复
-    CHECK(restored.updateChannel() == L"gitee"); // 更新通道落盘恢复
     CHECK(restored.uiMode() == L"cat"); // 界面模式落盘恢复
 }
 
@@ -639,10 +635,10 @@ void testUpdater()
     CHECK(info.assetSize == 23456);
     auto same = updater::parseLatestRelease(release, L"1.1.0");
     CHECK(same.ok && !same.hasUpdate);
-    // Gitee 源码包不能当更新包
+    // 源码包不能当更新包
     auto srcOnly = updater::parseLatestRelease(
         "{\"tag_name\":\"v2.0.0\",\"assets\":[{\"name\":\"v2.0.0.zip\","
-        "\"browser_download_url\":\"https://gitee.com/afo/JT-Player/"
+        "\"browser_download_url\":\"https://example.com/"
         "archive/refs/tags/v2.0.0.zip\"}]}",
         L"1.0.0");
     CHECK(srcOnly.ok && !srcOnly.hasUpdate);
@@ -650,14 +646,11 @@ void testUpdater()
         "{\"tag_name\":\"v2.0.0\",\"assets\":[]}", L"1.0.0");
     CHECK(noAsset.ok && !noAsset.hasUpdate && !noAsset.message.empty());
     CHECK(!updater::parseLatestRelease("not json", L"1.0.0").ok);
-    // 更新通道：GitHub/Gitee 仓库与 latest 接口地址
-    CHECK(std::wstring(updater::repoUrl(updater::Channel::GitHub)) ==
+    // 更新源：GitHub 仓库与 latest 接口地址
+    CHECK(std::wstring(updater::repoUrl()) ==
           L"https://github.com/aki/JT-Player");
-    CHECK(std::wstring(updater::repoUrl(updater::Channel::Gitee)) ==
-          L"https://gitee.com/afo/JT-Player");
-    CHECK(std::wstring(updater::latestReleaseApiUrl(
-              updater::Channel::Gitee)) ==
-          L"https://gitee.com/api/v5/repos/afo/JT-Player/releases/latest");
+    CHECK(std::wstring(updater::latestReleaseApiUrl()) ==
+          L"https://api.github.com/repos/aki/JT-Player/releases/latest");
 
     // 手工组 zip：a.txt 存 store，skins/b.json 存 deflate（存储块流）
     auto put16 = [](std::vector<uint8_t> &v, uint32_t x) {

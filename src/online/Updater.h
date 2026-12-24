@@ -15,23 +15,11 @@
 
 namespace updater {
 
-// 更新通道：GitHub（aki/JT-Player）/ Gitee（afo/JT-Player 镜像），
-// 设置「关于」可切换，默认 GitHub。两边 Release 资产约定一致。
-enum class Channel { GitHub, Gitee };
-inline const wchar_t *channelName(Channel c)
+// 更新源：GitHub（aki/JT-Player）。
+inline const wchar_t *repoUrl() { return L"https://github.com/aki/JT-Player"; }
+inline const wchar_t *latestReleaseApiUrl()
 {
-    return c == Channel::Gitee ? L"Gitee" : L"GitHub";
-}
-inline const wchar_t *repoUrl(Channel c = Channel::GitHub)
-{
-    return c == Channel::Gitee ? L"https://gitee.com/afo/JT-Player"
-                               : L"https://github.com/aki/JT-Player";
-}
-inline const wchar_t *latestReleaseApiUrl(Channel c = Channel::GitHub)
-{
-    return c == Channel::Gitee
-               ? L"https://gitee.com/api/v5/repos/afo/JT-Player/releases/latest"
-               : L"https://api.github.com/repos/aki/JT-Player/releases/latest";
+    return L"https://api.github.com/repos/aki/JT-Player/releases/latest";
 }
 inline const wchar_t *assetName() { return L"JT-Player-x64.zip"; }
 // 旧版资产名（内容同为 x64），新 Release 仍附带以兼容旧版更新器。
@@ -53,12 +41,12 @@ int compareVersions(const std::wstring &a, const std::wstring &b);
 
 // 解析 releases/latest 响应（UTF-8 JSON），与 currentVersion 比较。
 // 只认 JT-Player-x64.zip 与旧名 JT-Player-Win32.zip，
-// 不退到任意 .zip（Gitee 源码包不能当更新包）。
+// 不退到任意 .zip（源码包不能当更新包）。
 ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                                const std::wstring &currentVersion);
 
 // 查最新 Release（404 = 尚无正式 Release，message 说明）。回调在工作线程。
-void checkAsync(const std::wstring &currentVersion, Channel channel,
+void checkAsync(const std::wstring &currentVersion,
                 std::function<void(ReleaseInfo)> callback);
 
 struct StageResult {

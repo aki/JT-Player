@@ -97,7 +97,7 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
         return info;
     }
     // 找更新包资产：只认 x64 名与旧名。不能退到任意 .zip，
-    // Gitee Release 自带源码包 vX.Y.Z.zip，误选会把源码当更新包。
+    // 源码包误选会把源码当更新包。
     const json::Value *assets = doc->find(L"assets");
     const json::Value *legacy = nullptr;
     const json::Value *chosen = nullptr;
@@ -806,13 +806,13 @@ std::wstring tempStageDir()
 
 } // namespace
 
-void checkAsync(const std::wstring &currentVersion, Channel channel,
+void checkAsync(const std::wstring &currentVersion,
                 std::function<void(ReleaseInfo)> callback)
 {
-    std::thread([currentVersion, channel, callback = std::move(callback)] {
+    std::thread([currentVersion, callback = std::move(callback)] {
         ReleaseInfo info;
         const HttpResult resp =
-            httpGet(latestReleaseApiUrl(channel), 4u << 20, nullptr);
+            httpGet(latestReleaseApiUrl(), 4u << 20, nullptr);
         if (!resp.ok) {
             info.message =
                 resp.status == 404

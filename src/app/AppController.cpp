@@ -364,16 +364,6 @@ void AppController::setAutoPlayOnOpen(bool enabled)
     saveState();
 }
 
-void AppController::setUpdateChannel(const std::wstring &channel)
-{
-    if (channel != L"github" && channel != L"gitee")
-        return;
-    if (m_updateChannel == channel)
-        return;
-    m_updateChannel = channel;
-    saveState();
-}
-
 void AppController::setUiMode(const std::wstring &mode)
 {
     if (mode != L"classic" && mode != L"cat")
@@ -643,7 +633,6 @@ void AppController::saveState() const
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
     root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
     root.set(L"autoPlayOnOpen", json::Value(m_autoPlayOnOpen));
-    root.set(L"updateChannel", json::Value(m_updateChannel));
     root.set(L"uiMode", json::Value(m_uiMode)); // 经典/猫形，Qt 版忽略
     // S0 在线音源（路径+启用状态，顺序即取链顺序）与下载设置
     json::Value sources = json::Value::array();
@@ -719,11 +708,6 @@ void AppController::restoreState()
     }
     m_closeToTray = boolField(root, L"closeToTray", false);
     m_autoPlayOnOpen = boolField(root, L"autoPlayOnOpen", false);
-    {
-        const std::wstring channel = stringField(root, L"updateChannel");
-        if (channel == L"github" || channel == L"gitee")
-            m_updateChannel = channel;
-    }
     {
         const std::wstring mode = stringField(root, L"uiMode");
         if (mode == L"classic" || mode == L"cat")

@@ -62,8 +62,6 @@ public:
     bool closeToTray() const { return m_closeToTray; }
     // 打开播放：启动恢复断点后自动续播（默认关，state.json autoPlayOnOpen）
     bool autoPlayOnOpen() const { return m_autoPlayOnOpen; }
-    // 更新通道：L"github" / L"gitee"（默认 github，state.json updateChannel）
-    std::wstring updateChannel() const { return m_updateChannel; }
     // 界面模式：L"classic" 三栏机架 / L"cat" 大猫脸异形窗（state.json uiMode）
     std::wstring uiMode() const { return m_uiMode; }
     // S0 在线音源引擎（第三方音源脚本管理与取链，不内置音源）
@@ -94,7 +92,6 @@ public:
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void setCloseToTray(bool enabled);
     void setAutoPlayOnOpen(bool enabled);
-    void setUpdateChannel(const std::wstring &channel); // 仅 github/gitee，落盘
     void setUiMode(const std::wstring &mode); // 仅 classic/cat，落盘
     void setDownloadDir(const std::wstring &dir);
     void setDownloadQuality(const std::wstring &quality); // 128k/320k/flac/flac24bit
@@ -153,7 +150,6 @@ private:
     std::wstring m_skinName = L"default";
     bool m_closeToTray = false;
     bool m_autoPlayOnOpen = false;
-    std::wstring m_updateChannel = L"github";
     std::wstring m_uiMode = L"classic";
     std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
     std::wstring m_downloadQuality = L"flac";
