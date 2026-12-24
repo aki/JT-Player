@@ -639,6 +639,13 @@ void testUpdater()
     CHECK(info.assetSize == 23456);
     auto same = updater::parseLatestRelease(release, L"1.1.0");
     CHECK(same.ok && !same.hasUpdate);
+    // Gitee 源码包不能当更新包
+    auto srcOnly = updater::parseLatestRelease(
+        "{\"tag_name\":\"v2.0.0\",\"assets\":[{\"name\":\"v2.0.0.zip\","
+        "\"browser_download_url\":\"https://gitee.com/afo/JT-Player/"
+        "archive/refs/tags/v2.0.0.zip\"}]}",
+        L"1.0.0");
+    CHECK(srcOnly.ok && !srcOnly.hasUpdate);
     auto noAsset = updater::parseLatestRelease(
         "{\"tag_name\":\"v2.0.0\",\"assets\":[]}", L"1.0.0");
     CHECK(noAsset.ok && !noAsset.hasUpdate && !noAsset.message.empty());
