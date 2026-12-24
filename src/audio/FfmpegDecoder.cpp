@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "audio/FormatRoute.h"
+#include "online/Updater.h"
 #include "platform/Text.h"
 
 extern "C" {
@@ -67,13 +68,6 @@ std::wstring exeDir()
     }
 }
 
-bool fileExists(const std::wstring &path)
-{
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES
-        && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 std::wstring toUpperW(std::wstring s)
 {
     for (wchar_t &c : s)
@@ -92,14 +86,16 @@ void releaseIfIdle();          // active==0 时卸载四 DLL
 
 bool ffmpeg::available()
 {
-    // 只查文件存在，不加载：启动恢复播放列表时 queueTagScan 会先查这里，
-    // 旧实现顺带把 93MB 的 avcodec 加载进进程且永不卸载。
+    // 只查文件头，不加载：启动恢复播放列表时 queueTagScan 会先查这里，
+    // 旧实现顺带把 93MB 的 avcodec 加载进进程且永不卸载。顺带验 x64 PE
+    // 完整性，截断/架构不对的 DLL 直接当不可用，不让 LoadLibrary 弹
+    // 系统“损坏的映像”框（0xc000007b）。
     static const bool ok = [] {
         const std::wstring dir = exeDir();
         if (dir.empty())
             return false;
         for (const wchar_t *name : kFfmpegDlls) {
-            if (!fileExists(dir + L'\\' + name))
+            if (!updater::isX64PeFile(dir + L'\\' + name))
                 return false;
         }
         return true;
@@ -157,8 +153,18 @@ bool loadLocked()
     const std::wstring dir = exeDir();
     if (dir.empty())
         return false;
+    // 先验四个 DLL 全是完整 x64 PE 再加载：avcodec 会连带加载
+    // avutil/swresample，任一截断/架构不对都会触发系统坏映像弹窗。
+    for (const wchar_t *name : kFfmpegDlls) {
+        if (!updater::isX64PeFile(dir + L'\\' + name))
+            return false;
+    }
     for (int i = 0; i < 4; ++i) {
+        // 头校验挡不住所有损坏；抑制系统错误框，失败走正常返回。
+        const UINT oldMode = ::SetErrorMode(SEM_FAILCRITICALERRORS |
+                                            SEM_NOOPENFILEERRORBOX);
         modules[i] = ::LoadLibraryW((dir + L'\\' + kFfmpegDlls[i]).c_str());
+        ::SetErrorMode(oldMode);
         if (!modules[i]) {
             for (int j = 0; j < i; ++j) {
                 ::FreeLibrary(modules[j]);
