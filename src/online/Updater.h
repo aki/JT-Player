@@ -15,11 +15,23 @@
 
 namespace updater {
 
-// 仓库与更新包约定（与 CI Release 打包一致）
-inline const wchar_t *repoUrl() { return L"https://github.com/aki/JT-Player"; }
-inline const wchar_t *latestReleaseApiUrl()
+// 更新通道：GitHub（aki/JT-Player）/ Gitee（afo/JT-Player 镜像），
+// 设置「关于」可切换，默认 GitHub。两边 Release 资产约定一致。
+enum class Channel { GitHub, Gitee };
+inline const wchar_t *channelName(Channel c)
 {
-    return L"https://api.github.com/repos/aki/JT-Player/releases/latest";
+    return c == Channel::Gitee ? L"Gitee" : L"GitHub";
+}
+inline const wchar_t *repoUrl(Channel c = Channel::GitHub)
+{
+    return c == Channel::Gitee ? L"https://gitee.com/afo/JT-Player"
+                               : L"https://github.com/aki/JT-Player";
+}
+inline const wchar_t *latestReleaseApiUrl(Channel c = Channel::GitHub)
+{
+    return c == Channel::Gitee
+               ? L"https://gitee.com/api/v5/repos/afo/JT-Player/releases/latest"
+               : L"https://api.github.com/repos/aki/JT-Player/releases/latest";
 }
 inline const wchar_t *assetName() { return L"JT-Player-x64.zip"; }
 // 旧版资产名（内容同为 x64），新 Release 仍附带以兼容旧版更新器。
@@ -46,7 +58,7 @@ ReleaseInfo parseLatestRelease(const std::string &bodyUtf8,
                                const std::wstring &currentVersion);
 
 // 查最新 Release（404 = 尚无正式 Release，message 说明）。回调在工作线程。
-void checkAsync(const std::wstring &currentVersion,
+void checkAsync(const std::wstring &currentVersion, Channel channel,
                 std::function<void(ReleaseInfo)> callback);
 
 struct StageResult {
@@ -76,10 +88,5 @@ void cleanupOldFiles(const std::wstring &exeDir);
 bool extractZip(const std::vector<std::uint8_t> &zip,
                 const std::wstring &destDir, std::wstring &error);
 std::uint32_t crc32(const std::uint8_t *data, std::size_t len);
-// PE 完整性：MZ/PE 签名、AMD64 machine、PE32+，且节表与各节原始数据
-// 都不越过文件尾（截断的 DLL 在 LoadLibrary 前就能拦下）。
-bool isX64PeImage(const std::uint8_t *data, std::size_t len);
-// 只读文件头校验上项，不把 93MB 的 avcodec 整份读进内存。非 Windows 返回 false。
-bool isX64PeFile(const std::wstring &path);
 
 } // namespace updater
