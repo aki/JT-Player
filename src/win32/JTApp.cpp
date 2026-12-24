@@ -4745,9 +4745,9 @@ JTApp::SettingsRows JTApp::settingsRows() const
     r.uiMode = 472.0f;
     r.tray = 506.0f;
     r.aboutHeader = 542.0f;
-    r.aboutLine1 = 566.0f;
-    r.aboutLine2 = 590.0f;
-    r.repo = 618.0f;
+    r.aboutLine1 = 564.0f;
+    r.channel = 590.0f;
+    r.repo = 624.0f;
     return r;
 }
 
@@ -4972,7 +4972,13 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
             kPanelUiMode, i);
     }
     buttonHit(rows.tray, 118.0, kPanelCloseToTrayToggle);
-    // 关于：GitHub 仓库链接 + 检查更新图标
+    // 关于：更新通道 GitHub/Gitee + 仓库链接 + 检查更新图标
+    for (int i = 0; i < 2; ++i) {
+        const float left = ctrlX + i * dip(122.0);
+        add(D2D1::RectF(left, rowTop(rows.channel), left + dip(114.0),
+                        rowTop(rows.channel) + ctrlH),
+            kPanelUpdateChannel, i);
+    }
     add(D2D1::RectF(ctrlX, rowTop(rows.repo), ctrlX + dip(300.0),
                     rowTop(rows.repo) + ctrlH),
         kPanelRepoLink);
@@ -5213,6 +5219,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         {L"歌词偏移", rows.offset},   {L"在线歌词", rows.online},
         {L"皮肤", rows.skin},         {L"界面模式", rows.uiMode},
         {L"关闭到托盘", rows.tray},
+        {L"更新通道", rows.channel},
     };
     for (const auto &item : rowLabels) {
         const float y = panel.top + dip(item.row);
@@ -5345,6 +5352,19 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                          m_formats.smallLeft.Get(), m_theme.colors.muted);
             break;
         }
+        case kPanelUpdateChannel: {
+            const wchar_t *const labels[] = {L"GitHub", L"Gitee"};
+            const bool current =
+                (m_controller.updateChannel() == L"gitee") == (hit.arg == 1);
+            drawPanelButton(hit.rect, labels[hit.arg], current,
+                            hovered(hit.action, hit.arg));
+            if (hit.arg == 1)
+                drawText(L"国内镜像，更新包同 GitHub",
+                         D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                     panel.right - dip(24.0), hit.rect.bottom),
+                         m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
+        }
         case kPanelOpenEq:
             drawPanelButton(hit.rect, L"打开 EQ 面板", false,
                             hovered(hit.action, hit.arg));
@@ -5365,28 +5385,25 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                          panel.right - dip(24.0),
                          panel.top + dip(rows.aboutHeader) + dip(22.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
-    drawText(L"音频引擎 BASS / BASS_FX（Un4seen，非商业免费，商用需授权）",
+    drawText(L"BASS / BASS_FX（非商业免费）· FFmpeg（LGPL 动态链接）",
              D2D1::RectF(panel.left + dip(150.0),
                          panel.top + dip(rows.aboutLine1),
                          panel.right - dip(24.0),
                          panel.top + dip(rows.aboutLine1) + dip(24.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
-    drawText(L"额外格式解码 FFmpeg（LGPL shared 构建，动态链接）",
-             D2D1::RectF(panel.left + dip(150.0),
-                         panel.top + dip(rows.aboutLine2),
-                         panel.right - dip(24.0),
-                         panel.top + dip(rows.aboutLine2) + dip(24.0)),
-             m_formats.smallLeft.Get(), m_theme.colors.muted);
-    // 最下方：GitHub 仓库链接 + 检查更新图标 + 更新状态
+    // 最下方：仓库链接（随更新通道）+ 检查更新图标 + 更新状态
+    const updater::Channel channel =
+        m_controller.updateChannel() == L"gitee" ? updater::Channel::Gitee
+                                                 : updater::Channel::GitHub;
     const float repoY = panel.top + dip(rows.repo);
-    drawText(L"GitHub",
+    drawText(updater::channelName(channel),
              D2D1::RectF(panel.left + dip(24.0), repoY,
                          panel.left + dip(140.0), repoY + dip(28.0)),
              m_formats.baseLeft.Get(), m_theme.colors.ink);
     for (const PanelHit &hit : m_panelHits) {
         if (hit.action == kPanelRepoLink) {
             const bool hover = hovered(hit.action, hit.arg);
-            drawText(updater::repoUrl(), hit.rect,
+            drawText(updater::repoUrl(channel), hit.rect,
                      m_formats.smallLeft.Get(), m_theme.colors.signal,
                      hover ? 1.0f : 0.85f);
             if (hover) { // 悬停下划线：与文字实测宽度等宽
@@ -5394,10 +5411,10 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                 Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
                 if (m_dwriteFactory &&
                     SUCCEEDED(m_dwriteFactory->CreateTextLayout(
-                        updater::repoUrl(),
+                        updater::repoUrl(channel),
                         static_cast<UINT32>(
                             std::char_traits<wchar_t>::length(
-                                updater::repoUrl())),
+                                updater::repoUrl(channel))),
                         m_formats.smallLeft.Get(), rectWidth(hit.rect),
                         rectHeight(hit.rect), &layout)) &&
                     layout) {
@@ -6255,6 +6272,8 @@ void JTApp::checkForUpdate()
     const HWND hwnd = m_hwnd;
     updater::checkAsync(
         JT_WIDEN(JT_PLAYER_VERSION),
+        m_controller.updateChannel() == L"gitee" ? updater::Channel::Gitee
+                                                 : updater::Channel::GitHub,
         [hwnd](updater::ReleaseInfo info) {
             auto *event = new UpdateEvent();
             event->kind = UpdateEvent::Checked;
@@ -6479,9 +6498,16 @@ void JTApp::activatePanelHit(const PanelHit &hit)
     case kPanelUiMode:
         applyUiMode(hit.arg == 1 ? L"cat" : L"classic"); // 立即生效并落盘
         break;
+    case kPanelUpdateChannel:
+        m_controller.setUpdateChannel(hit.arg == 1 ? L"gitee" : L"github");
+        break;
     case kPanelRepoLink:
-        ::ShellExecuteW(m_hwnd, L"open", updater::repoUrl(), nullptr,
-                        nullptr, SW_SHOWNORMAL);
+        ::ShellExecuteW(m_hwnd, L"open",
+                        updater::repoUrl(m_controller.updateChannel() ==
+                                                 L"gitee"
+                                             ? updater::Channel::Gitee
+                                             : updater::Channel::GitHub),
+                        nullptr, nullptr, SW_SHOWNORMAL);
         break;
     case kPanelCheckUpdate:
         checkForUpdate();
