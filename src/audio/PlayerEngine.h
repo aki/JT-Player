@@ -200,10 +200,10 @@ private:
     bool openUrlOnThread(const std::wstring &url, const std::wstring &title,
                          const std::wstring &artist,
                          const std::wstring &album, int durationSec);
-    void playOnThread();
-    void pauseOnThread();
-    void stopOnThread();
-    void seekOnThread(double seconds);
+    void playImpl();
+    void pauseImpl();
+    void stopImpl();
+    void seekImpl(double seconds);
     void tickOnThread();
     void setState(State s);
     void setError(const std::wstring &msg);
