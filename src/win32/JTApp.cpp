@@ -13,7 +13,8 @@
 // C2440 LONG_PTR 与 WNDPROC 无法转换）。TrackMouseEvent 声明在
 // winuser.h，windows.h 已包含，无需 windowsx.h。
 #include <dwrite.h>
-#include <dwmapi.h> // 无边框窗口的 DWM 阴影/圆角
+#include <dwmapi.h>
+#include <uxtheme.h> // EDIT 去主题边框 // 无边框窗口的 DWM 阴影/圆角
 #include <wincodec.h>
 
 #include "win32/JTApp.h"
@@ -431,6 +432,10 @@ int JTApp::run(HINSTANCE instance, int showCmd)
                            SWP_FRAMECHANGED);
         ::SendMessageW(edit, EM_SETMARGINS,
                        EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        // 主题化 EDIT 会在客户区内自画一圈边框线（去 WS_BORDER/
+        // CLIENTEDGE 仍在，CI 截图实测上下各一条线）：关掉该
+        // 控件的视觉主题，边框只剩自绘圆角框一圈。
+        ::SetWindowTheme(edit, L"", L"");
     };
     m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",

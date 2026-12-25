@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(JTPlayerWin32 VERSION 1.0.24 LANGUAGES C CXX)
+project(JTPlayerWin32 VERSION 1.0.25 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -307,7 +307,7 @@ add_executable(JTPlayer WIN32
 target_compile_definitions(JTPlayer PRIVATE
     JT_PLAYER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(JTPlayer PRIVATE player_engine d2d1 dwrite
-    windowscodecs comdlg32 comctl32 dwmapi d3d11 dxgi dcomp)
+    windowscodecs comdlg32 comctl32 dwmapi uxtheme d3d11 dxgi dcomp)
 target_link_options(JTPlayer PRIVATE "/DELAYLOAD:bass_fx.dll")
 target_link_libraries(JTPlayer PRIVATE delayimp)
 add_custom_command(TARGET JTPlayer POST_BUILD
