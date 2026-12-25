@@ -628,6 +628,7 @@ private:
     std::mutex m_downloadThreadsMutex;
     std::atomic<bool> m_downloadShutdown{false};
     std::wstring m_downloadLastError; // 失败汇总（首个错误）
+    online::FailedDownloadMarks m_failedDownloads; // 失败歌名标红
     online::DownloadUiCoalescer m_downloadUi; // 下载 UI 刷新节流
     online::DownloadUiCoalescer m_scrollUi{33}; // 滚动重绘合并 33ms
     D2D1_RECT_F m_scrollDirtyRect{};

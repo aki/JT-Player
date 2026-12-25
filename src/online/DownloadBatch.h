@@ -144,6 +144,25 @@ private:
     std::unordered_set<std::string> m_downloadedKeys;
 };
 
+// 下载失败标记（纯逻辑，可离线单测）：按下载键（平台+songmid）
+// 记录真失败的歌曲，供在线面板把歌名标红。标记随当前结果集
+// 生命周期：滚动/切页回来/关面板再开都不丢（键匹配，不串歌）；
+// 重试入队或成功/已下载跳过时清除，加载新结果时整表清除。
+class FailedDownloadMarks {
+public:
+    void markFailed(const std::string &key) { m_keys.insert(key); }
+    void clear(const std::string &key) { m_keys.erase(key); }
+    void clearAll() { m_keys.clear(); }
+    bool failed(const std::string &key) const
+    {
+        return m_keys.count(key) != 0;
+    }
+    std::size_t size() const { return m_keys.size(); }
+
+private:
+    std::unordered_set<std::string> m_keys;
+};
+
 // 下载 UI 更新合并节流（纯逻辑，可离线单测）：
 // 4 个 worker 的进度/完成事件只置脏标志，UI 以固定节奏批量刷新，
 // 避免每首/每百分比都触发整帧绘制+Present 把呈现队列打满闪烁。

@@ -362,6 +362,26 @@ void testDownloadBatchAndQueue()
     CHECK(batch2.enqueue("a|1", false)
           == DownloadBatch::Enqueue::AlreadyDownloaded);
 
+    // 下载失败标记：键匹配不串歌，重试/成功清除，换结果整表清除
+    {
+        online::FailedDownloadMarks marks;
+        CHECK(!marks.failed("tx|abc"));
+        marks.markFailed("tx|abc");
+        marks.markFailed("kw|abc"); // 同 songmid 不同平台互不影响
+        CHECK(marks.failed("tx|abc"));
+        CHECK(marks.failed("kw|abc"));
+        CHECK(!marks.failed("tx|abd"));
+        CHECK(marks.size() == 2);
+        marks.markFailed("tx|abc"); // 重复失败不重复记
+        CHECK(marks.size() == 2);
+        marks.clear("tx|abc"); // 重试开始/成功后恢复正常色
+        CHECK(!marks.failed("tx|abc"));
+        CHECK(marks.failed("kw|abc"));
+        marks.clearAll(); // 加载新结果旧标记清除
+        CHECK(marks.size() == 0);
+        CHECK(!marks.failed("kw|abc"));
+    }
+
     // 下载 UI 合并节流：高频事件只置脏，150ms 内不重复刷新，
     // 到点一次批量刷，整批结束 force 立即刷（汇总不丢）
     {

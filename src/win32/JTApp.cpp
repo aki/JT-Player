@@ -54,6 +54,7 @@
 #define JT_WIDEN(x) JT_WIDEN2(x)
 
 namespace {
+std::string downloadKeyOf(const online::OnlineTrack &track); // 定义见下载区
 constexpr wchar_t kWindowClass[] = L"JTPlayerWin32Main";
 constexpr UINT_PTR kTickTimerId = 1;
 constexpr UINT kTickIntervalMs = 50; // 20fps：仪表刷新节拍
@@ -6230,12 +6231,18 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                  D2D1::RectF(row.left + dip(8.0), row.top,
                              row.left + dip(44.0), row.bottom),
                  m_formats.monoCenter.Get(), m_theme.colors.muted);
+        // 下载失败歌名标红（主题 meterHigh 红色，选中/悬停仍红）；
+        // 只标题行变色，歌手/专辑/徽章/按钮不变
+        const bool isFailed = m_failedDownloads.size() > 0
+            && m_failedDownloads.failed(downloadKeyOf(track));
         drawText(track.name,
                  D2D1::RectF(row.left + dip(48.0), row.top + dip(2.0),
                              row.right - dip(490.0), row.top + dip(24.0)),
                  m_formats.baseLeft.Get(),
-                 isPreview || isSelected ? m_theme.colors.signal
-                                        : m_theme.colors.ink);
+                 isFailed ? m_theme.colors.meterHigh
+                          : isPreview || isSelected
+                                ? m_theme.colors.signal
+                                : m_theme.colors.ink);
         std::wstring sub = track.singer;
         if (!track.albumName.empty())
             sub += L" · " + track.albumName;
@@ -6894,6 +6901,9 @@ void JTApp::enqueueDownloads(
             localKeys.count(text::toLower(track.name) + L"\x1f"
                             + text::toLower(track.singer)) != 0;
         const auto result = m_downloadBatch.enqueue(key, already);
+        // 重试开始恢复正常色（已在队列/已下载跳过同样不再标红）；
+        // 再失败由完成事件重新标红，成功保持正常色
+        m_failedDownloads.clear(key);
         if (result != online::DownloadBatch::Enqueue::Added)
             continue;
         DownloadTask task;
@@ -7317,6 +7327,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             if (m_onlineListMode && !event->search.title.empty())
                 m_onlineListTitle = L"歌单「" + event->search.title + L"」";
             m_onlineResults = std::move(event->search.tracks);
+            m_failedDownloads.clearAll(); // 新结果旧失败标记清除
             m_onlineTotal = event->search.total;
             m_onlinePage = event->search.page;
             m_onlineScrollY = 0.0;
@@ -7395,11 +7406,13 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         const DownloadTask task = *it;
         m_downloadQueue.erase(it);
         if (event->kind == OnlineEvent::DownloadSkipped) {
+            m_failedDownloads.clear(task.key); // 跳过不标红
             m_downloadBatch.markSkippedDownloaded(task.key);
             // 已有文件确保入平铺列表（去重，批量合并后一次入）
             if (!event->text.empty())
                 m_pendingDownloadedPaths.push_back(event->text);
         } else if (event->ok) {
+            m_failedDownloads.clear(task.key); // 成功保持正常色
             m_downloadBatch.finish(task.key, true);
             // 下载完成追加平铺列表（去重，批量合并后一次入）
             m_pendingDownloadedPaths.push_back(event->text);
@@ -7411,6 +7424,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             }
         } else {
             m_downloadBatch.finish(task.key, false);
+            m_failedDownloads.markFailed(task.key); // 歌名标红
             if (m_downloadLastError.empty())
                 m_downloadLastError = task.track.name + L"（"
                     + event->text + L"）";
