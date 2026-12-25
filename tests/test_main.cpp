@@ -608,6 +608,20 @@ void testSourceEngine()
             "lx.send('inited', { sources: { kw: { type: 'music' } } });\n";
         auto header = online::parseScriptHeader(goodPath, v2);
         CHECK(header.updateUrl == L"https://example.com/good.js");
+        // 一键更新链接：URL 导入的用本地保存的导入链接优先，
+        // 文件导入的才用脚本 @updateUrl
+        {
+            online::SourceInfo info;
+            info.url = L"https://example.com/imported.js";
+            info.updateUrl = L"https://example.com/good.js";
+            CHECK(online::sourceUpdateUrl(info) ==
+                  L"https://example.com/imported.js");
+            info.url.clear();
+            CHECK(online::sourceUpdateUrl(info) ==
+                  L"https://example.com/good.js");
+            info.updateUrl = L"ftp://example.com/good.js";
+            CHECK(online::sourceUpdateUrl(info).empty());
+        }
         bool unchanged = false;
         CHECK(engine.updateSource(
             goodPath, std::vector<uint8_t>(v2.begin(), v2.end()), &error,

@@ -25,13 +25,27 @@ struct SourceInfo {
     std::wstring author;      // @author
     std::wstring description; // @description
     bool enabled = true;
-    std::wstring url;       // URL 导入时的链接（一键更新用，持久化）
-    std::wstring updateUrl; // 脚本头 @updateUrl（优先于 url）
+    std::wstring url;       // URL 导入时的链接（本地保存，一键更新优先用它）
+    std::wstring updateUrl; // 脚本头 @updateUrl（无导入链接时兜底）
     // 脚本 inited 声明支持的平台（kw/kg/tx/wy/mg），导入校验时填充；
     // 未校验/校验失败为空，error 记录原因。
     std::vector<std::string> platforms;
     std::wstring error;
 };
+
+// 一键更新取哪个链接：URL 导入的用本地保存的导入链接，
+// 文件导入的才用脚本头 @updateUrl。非 http(s) 视为无链接。
+inline std::wstring sourceUpdateUrl(const SourceInfo &source)
+{
+    auto isHttp = [](const std::wstring &u) {
+        return u.rfind(L"https://", 0) == 0 || u.rfind(L"http://", 0) == 0;
+    };
+    if (isHttp(source.url))
+        return source.url;
+    if (isHttp(source.updateUrl))
+        return source.updateUrl;
+    return {};
+}
 
 struct ResolveResult {
     bool ok = false;

@@ -6060,36 +6060,12 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
     for (int i = 0; i < shown; ++i) {
         const auto &source = sources[size_t(i)];
         const float y = panel.top + dip(listTop + i * 46.0);
-        std::wstring title = source.name;
-        if (!source.version.empty())
-            title += L"  v" + source.version;
-        if (!source.author.empty())
-            title += L"  · " + source.author;
-        drawText(title,
-                 D2D1::RectF(panel.left + dip(24.0), y,
-                             panel.right - dip(312.0), y + dip(24.0)),
+        // 音源列表只显示名字（版本/作者/平台/路径/链接都不显示）
+        drawText(source.name,
+                 D2D1::RectF(panel.left + dip(24.0), y + dip(6.0),
+                             panel.right - dip(312.0), y + dip(36.0)),
                  m_formats.baseLeft.Get(),
                  source.enabled ? m_theme.colors.ink : m_theme.colors.muted);
-        std::wstring sub;
-        if (!source.error.empty()) {
-            sub = source.error;
-        } else if (!source.platforms.empty()) {
-            sub = L"平台：";
-            for (size_t k = 0; k < source.platforms.size(); ++k) {
-                if (k)
-                    sub += L" / ";
-                sub += std::wstring(source.platforms[k].begin(),
-                                    source.platforms[k].end());
-            }
-        } else {
-            sub = source.path;
-        }
-        drawText(sub,
-                 D2D1::RectF(panel.left + dip(24.0), y + dip(22.0),
-                             panel.right - dip(312.0), y + dip(42.0)),
-                 m_formats.smallLeft.Get(),
-                 source.error.empty() ? m_theme.colors.muted
-                                      : m_theme.colors.accent);
     }
     if (int(sources.size()) > shown) {
         drawText(L"仅显示前 6 个音源（共 " +
@@ -6878,9 +6854,8 @@ void JTApp::updateAllSources()
     std::vector<Target> targets;
     int skipped = 0;
     for (const auto &source : m_controller.sourceEngine()->sources()) {
-        // 脚本头 @updateUrl 优先，其次 URL 导入时记的链接
-        const std::wstring url =
-            !source.updateUrl.empty() ? source.updateUrl : source.url;
+        // URL 导入的按本地保存的导入链接更新；文件导入的用脚本 @updateUrl
+        const std::wstring url = online::sourceUpdateUrl(source);
         if (url.rfind(L"https://", 0) == 0 ||
             url.rfind(L"http://", 0) == 0)
             targets.push_back({source.path, url, source.name});
@@ -7004,10 +6979,25 @@ void JTApp::importSourceFromUrl()
                     text::joinPath(text::appDataDir(), L"sources");
                 text::ensureDir(dir);
                 std::wstring path = text::joinPath(dir, name);
-                for (int i = 1; text::fileExists(path); ++i) {
-                    path = text::joinPath(
-                        dir, name.substr(0, name.size() - 3) + L" (" +
-                                 std::to_wstring(i) + L").js");
+                // 同一 URL 重复导入复用原条目文件，不产生重复音源；
+                // 先备份旧内容，校验失败恢复，不毁掉原音源
+                bool reused = false;
+                std::vector<std::uint8_t> oldBytes;
+                for (const auto &existing :
+                     m_controller.sourceEngine()->sources()) {
+                    if (existing.url == url) {
+                        path = existing.path;
+                        reused = true;
+                        text::readFileBytes(path, oldBytes);
+                        break;
+                    }
+                }
+                if (!reused) {
+                    for (int i = 1; text::fileExists(path); ++i) {
+                        path = text::joinPath(
+                            dir, name.substr(0, name.size() - 3) + L" (" +
+                                     std::to_wstring(i) + L").js");
+                    }
                 }
                 if (!text::writeFileBytes(path, bytes)) {
                     event->text = L"音源保存失败";
@@ -7017,6 +7007,11 @@ void JTApp::importSourceFromUrl()
                             path, &importError, url)) {
                         event->ok = true;
                         event->text = L"音源导入成功";
+                    } else if (reused) {
+                        if (!oldBytes.empty())
+                            text::writeFileBytes(path, oldBytes);
+                        event->text = L"音源校验失败，已保留原音源：" +
+                                      importError;
                     } else {
                         ::DeleteFileW(path.c_str()); // 校验失败不留文件
                         event->text = L"音源校验失败：" + importError;

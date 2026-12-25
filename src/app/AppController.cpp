@@ -755,6 +755,7 @@ void AppController::restoreState()
                 info.path = path;
                 info.name = text::baseName(path);
                 info.enabled = boolField(item, L"enabled", true);
+                info.url = stringField(item, L"url"); // 导入链接本地保存
                 // 读脚本头补名称等信息（不试运行，取链时再校验）
                 std::vector<uint8_t> bytes;
                 if (text::readFileBytes(path, bytes)) {
@@ -762,7 +763,7 @@ void AppController::restoreState()
                     online::SourceInfo parsed =
                         online::parseScriptHeader(path, script);
                     parsed.enabled = info.enabled;
-                    parsed.url = stringField(item, L"url");
+                    parsed.url = info.url;
                     info = parsed;
                 } else {
                     info.error = L"文件不存在";
