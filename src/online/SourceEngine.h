@@ -86,6 +86,9 @@ private:
     void notifyChanged();
 
     mutable std::mutex m_mutex;
+    // 取链串行化：试听/下载/连点并发时只跑一个会话，避免多音源
+    // 多会话同时在不同线程跑 QuickJS/WinHTTP 把窗口拖崩
+    std::mutex m_resolveMutex;
     std::vector<SourceInfo> m_sources;
     ChangedCallback m_changed;
 };
