@@ -108,6 +108,7 @@ struct OnlineEvent {
         DownloadProgress,
         DownloadDone,
         SourceImportDone,
+        QqPlaylistDone,
     } kind = SearchDone;
     int generation = 0;
     int index = -1;      // 结果序号
@@ -115,6 +116,7 @@ struct OnlineEvent {
     int percent = -1;    // 下载进度
     int bitDepth = 0;    // 下载完成 FLAC 实际位深
     online::SearchResult search;
+    online::PlaylistResult playlist; // QQ歌单导入结果
     bool ok = false;
     std::wstring url;    // 试听直链
     std::wstring text;   // 错误/提示/下载完成路径
@@ -3074,9 +3076,7 @@ void JTApp::drawLeftPanel(const Layout &layout)
     const float rowH = dip(m_theme.metrics.rowHeight);
     const int count = playlist->count();
     if (count == 0) {
-        drawText(playlist->totalCount() == 0
-                     ? L"拖入音频文件，或点“添加”"
-                     : L"没有匹配的歌曲",
+        drawText(L"没有匹配的歌曲",
                  layout.list, m_formats.baseCenter.Get(),
                  m_theme.colors.muted);
     } else {
@@ -3103,7 +3103,8 @@ void JTApp::drawLeftPanel(const Layout &layout)
             D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
                                               layout.list.right, top + rowH);
             if (treeRow->isCategory) {
-                // 分类行：[-] 已展开 / [+] 已收起，点整行切换
+                // 列表行：[-] 已展开 / [+] 已收起，点整行切换；多级按层级缩进
+                const float levelIndent = dip(18.0) * treeRow->depth;
                 const bool hasCurrent =
                     playlist->currentIndex() >= 0
                     && playlist->trackAt(playlist->currentIndex()).category
@@ -3121,7 +3122,7 @@ void JTApp::drawLeftPanel(const Layout &layout)
                                dip(m_theme.metrics.borderWidth), 0.65f);
                 }
                 const float boxSize = dip(15.0);
-                const float boxLeft = rowRect.left + dip(7.0);
+                const float boxLeft = rowRect.left + dip(7.0) + levelIndent;
                 const float boxTop =
                     rowRect.top + (rowH - boxSize) * 0.5f;
                 D2D1_RECT_F box = D2D1::RectF(boxLeft, boxTop,
@@ -3133,7 +3134,11 @@ void JTApp::drawLeftPanel(const Layout &layout)
                          m_formats.monoCenter.Get(),
                          hasCurrent ? m_theme.colors.signal
                                     : m_theme.colors.ink);
-                drawText(treeRow->category,
+                drawText(treeRow->category.substr(
+                             treeRow->category.find_last_of(L'/') ==
+                                     std::wstring::npos
+                                 ? 0
+                                 : treeRow->category.find_last_of(L'/') + 1),
                          D2D1::RectF(box.right + dip(8.0), rowRect.top,
                                      rowRect.right - durationW - spacing,
                                      rowRect.bottom),
@@ -3172,13 +3177,15 @@ void JTApp::drawLeftPanel(const Layout &layout)
             }
             wchar_t indexBuf[16] = {};
             swprintf_s(indexBuf, L"%02d", trackOrdinal);
+            const float trackIndent =
+                indent + dip(18.0) * std::max(0, treeRow->depth - 1);
             drawText(indexBuf,
-                     D2D1::RectF(rowRect.left + indent, rowRect.top,
-                                 rowRect.left + indent + indexW,
+                     D2D1::RectF(rowRect.left + trackIndent, rowRect.top,
+                                 rowRect.left + trackIndent + indexW,
                                  rowRect.bottom),
                      m_formats.monoLeft.Get(),
                      current ? m_theme.colors.signal : m_theme.colors.muted);
-            const float titleLeft = rowRect.left + indent + indexW;
+            const float titleLeft = rowRect.left + trackIndent + indexW;
             const float artistLeft = rowRect.right - durationW - artistW;
             drawText(track.title.empty() ? text::baseName(track.path) : track.title,
                      D2D1::RectF(titleLeft, rowRect.top,
@@ -4105,8 +4112,104 @@ std::wstring formatFileSize(unsigned long long bytes)
 }
 } // namespace
 
+namespace {
+// 简单模态输入框（增加子列表 / QQ歌单链接共用）：确定返回 true 并填 out
+struct PromptState {
+    std::wstring label;
+    std::wstring value;
+};
+INT_PTR CALLBACK promptDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto *state = reinterpret_cast<PromptState *>(
+        ::GetWindowLongPtrW(dlg, GWLP_USERDATA));
+    switch (msg) {
+    case WM_INITDIALOG: {
+        state = reinterpret_cast<PromptState *>(lp);
+        ::SetWindowLongPtrW(dlg, GWLP_USERDATA, lp);
+        ::SetDlgItemTextW(dlg, 1001, state->label.c_str());
+        ::SetDlgItemTextW(dlg, 1002, state->value.c_str());
+        ::SendDlgItemMessageW(dlg, 1002, EM_SETSEL, 0, -1);
+        ::SetFocus(::GetDlgItem(dlg, 1002));
+        return FALSE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK && state) {
+            wchar_t buf[2048] = {};
+            ::GetDlgItemTextW(dlg, 1002, buf, 2048);
+            state->value = buf;
+            ::EndDialog(dlg, IDOK);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            ::EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+bool promptText(HWND owner, const std::wstring &title,
+                const std::wstring &label, std::wstring &out)
+{
+    // 内存对话框模板：标签 + 输入框 + 确定/取消（DLU 单位）
+    std::vector<BYTE> buf(4096, 0);
+    auto *dlg = reinterpret_cast<DLGTEMPLATE *>(buf.data());
+    dlg->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_SETFONT;
+    dlg->dwExtendedStyle = 0;
+    dlg->cdit = 4;
+    dlg->x = 0; dlg->y = 0; dlg->cx = 280; dlg->cy = 92;
+    size_t off = sizeof(DLGTEMPLATE);
+    auto putWord = [&](WORD v) {
+        *reinterpret_cast<WORD *>(buf.data() + off) = v;
+        off += sizeof(WORD);
+    };
+    auto putStr = [&](const std::wstring &str) {
+        for (wchar_t c : str)
+            putWord(WORD(c));
+        putWord(0);
+    };
+    putWord(0); // 无菜单
+    putWord(0); // 默认类
+    putStr(title);
+    putWord(9); // 字号
+    putStr(L"Microsoft YaHei UI");
+    auto putItem = [&](DWORD style, short x, short y, short cx, short cy,
+                       WORD id, WORD clsAtom, const std::wstring &text) {
+        off = (off + 3) & ~size_t(3);
+        auto *item = reinterpret_cast<DLGITEMTEMPLATE *>(buf.data() + off);
+        item->style = style;
+        item->dwExtendedStyle = 0;
+        item->x = x; item->y = y; item->cx = cx; item->cy = cy;
+        item->id = id;
+        off += sizeof(DLGITEMTEMPLATE);
+        putWord(0xFFFF);
+        putWord(clsAtom);
+        putStr(text);
+        putWord(0); // 无创建数据
+    };
+    putItem(WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 8, 260, 14, 1001, 0x0082,
+            label);
+    putItem(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+            10, 26, 260, 16, 1002, 0x0081, out);
+    putItem(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 160, 58,
+            52, 18, IDOK, 0x0080, L"确定");
+    putItem(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 218, 58, 52,
+            18, IDCANCEL, 0x0080, L"取消");
+    PromptState state{label, out};
+    const INT_PTR rc = ::DialogBoxIndirectParamW(
+        ::GetModuleHandleW(nullptr),
+        reinterpret_cast<DLGTEMPLATE *>(buf.data()), owner, promptDlgProc,
+        reinterpret_cast<LPARAM>(&state));
+    if (rc != IDOK)
+        return false;
+    out = state.value;
+    return true;
+}
+} // namespace
+
 void JTApp::openContextMenu(int row, float x, float y)
 {
+    m_contextIsList = m_controller.playlist()->isCategoryRow(row);
     m_overlay = Overlay::ContextMenu;
     m_overlayRow = row;
     m_menuX = x;
@@ -4176,14 +4279,23 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
         const float pad = dip(6.0);
         const float itemH = dip(38.0);
         float y = box.top + pad;
-        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
-            kOverlayProperties);
-        y += itemH;
-        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
-            kOverlayLocate);
-        y += itemH + dip(9.0); // 分隔线
-        add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
-            kOverlayDelete);
+        auto item = [&](int action) {
+            add(D2D1::RectF(box.left + pad, y, box.right - pad, y + itemH),
+                action);
+            y += itemH;
+        };
+        if (m_contextIsList) {
+            // 列表行右键：增加子列表 / 导入QQ歌单 / 删除列表
+            item(kOverlayAddSubList);
+            item(kOverlayImportQq);
+            y += dip(9.0); // 分隔线
+            item(kOverlayDeleteList);
+        } else {
+            item(kOverlayProperties);
+            item(kOverlayLocate);
+            y += dip(9.0); // 分隔线
+            item(kOverlayDelete);
+        }
         return hits;
     }
     // 属性/确认：右上角关闭 ×
@@ -4213,6 +4325,11 @@ void JTApp::locateTrackFile(int row)
     const int source = playlist->sourceIndexAtRow(row);
     if (source < 0)
         return;
+    if (playlist->trackAt(source).isOnline()) {
+        showNotice(L"在线歌曲没有本地文件");
+        invalidate();
+        return;
+    }
     const std::wstring path = nativePath(playlist->trackAt(source).path);
     if (::GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         showNotice(L"文件不存在，无法定位");
@@ -4237,7 +4354,9 @@ void JTApp::openProperties(int row)
     if (source < 0)
         return;
     const Track track = playlist->trackAt(source);
-    const std::wstring path = nativePath(track.path);
+    const std::wstring path = track.isOnline()
+        ? L"QQ音乐在线歌曲（双击播放）"
+        : nativePath(track.path);
 
     TrackTags tags;
     const bool haveTags =
@@ -4370,6 +4489,58 @@ bool JTApp::overlayMouseDown(float x, float y)
             // 右键行已在选中集里（未选中时右键已单选），按选中集确认
             requestDeleteSelected();
             break;
+        case kOverlayAddSubList: {
+            const PlaylistModel::Row *r =
+                m_controller.playlist()->rowAt(row);
+            const std::wstring parent = r ? r->category : std::wstring();
+            closeOverlay();
+            std::wstring name;
+            if (!parent.empty()
+                && promptText(m_hwnd, L"增加子列表",
+                              L"在「" + parent + L"」下增加子列表：", name)) {
+                if (m_controller.playlist()->addSubList(parent, name))
+                    showNotice(L"已增加子列表：" + name);
+                else
+                    showNotice(L"子列表名为空或已存在");
+            }
+            break;
+        }
+        case kOverlayDeleteList: {
+            const PlaylistModel::Row *r =
+                m_controller.playlist()->rowAt(row);
+            const std::wstring name = r ? r->category : std::wstring();
+            closeOverlay();
+            if (m_controller.playlist()->isDefaultList(name)) {
+                showNotice(L"本地列表/在线列表不能删除");
+            } else if (!name.empty()
+                       && ::MessageBoxW(
+                              m_hwnd,
+                              (L"删除列表「" + name +
+                               L"」及其子列表和其中歌曲？\n"
+                               L"仅从播放列表移除，不删除磁盘文件。")
+                                  .c_str(),
+                              L"JT Player", MB_YESNO | MB_ICONQUESTION
+                                                | MB_DEFBUTTON2)
+                              == IDYES) {
+                m_controller.playlist()->removeList(name);
+                m_selectedRows.clear();
+                m_focusRow = -1;
+                clampListScroll();
+                showNotice(L"已删除列表：" + name);
+            }
+            break;
+        }
+        case kOverlayImportQq: {
+            const PlaylistModel::Row *r =
+                m_controller.playlist()->rowAt(row);
+            std::wstring target = r ? r->category : std::wstring();
+            // 在本地列表上点导入也进在线列表；自建/子列表进该列表
+            if (target == PlaylistModel::localListName())
+                target = PlaylistModel::onlineListName();
+            closeOverlay();
+            importQqPlaylist(target);
+            break;
+        }
         case kOverlayConfirmDelete:
             confirmDelete();
             break;
@@ -4413,7 +4584,8 @@ void JTApp::drawOverlay()
         const int selected = static_cast<int>(m_selectedRows.size());
         for (const PanelHit &hit : m_overlayHits) {
             const bool hover = m_overlayHover == hit.action;
-            const bool danger = hit.action == kOverlayDelete;
+            const bool danger = hit.action == kOverlayDelete
+                                || hit.action == kOverlayDeleteList;
             if (hover)
                 fillRoundRect(hit.rect,
                               danger ? m_theme.colors.accent
@@ -4426,6 +4598,15 @@ void JTApp::drawOverlay()
             } else if (hit.action == kOverlayProperties) {
                 label = L"属性";
                 hint = L"INFO";
+            } else if (hit.action == kOverlayAddSubList) {
+                label = L"增加子列表";
+                hint = L"ADD";
+            } else if (hit.action == kOverlayImportQq) {
+                label = L"导入QQ歌单";
+                hint = L"QQ";
+            } else if (hit.action == kOverlayDeleteList) {
+                label = L"删除列表";
+                hint = L"DELETE";
             } else {
                 label = selected > 1
                     ? L"删除（" + std::to_wstring(selected) + L" 首）"
@@ -4448,7 +4629,8 @@ void JTApp::drawOverlay()
         }
         // 删除项上方分隔线
         for (const PanelHit &hit : m_overlayHits) {
-            if (hit.action == kOverlayDelete) {
+            if (hit.action == kOverlayDelete
+                || hit.action == kOverlayDeleteList) {
                 drawLine(box.left + dip(10.0), hit.rect.top - dip(4.5),
                          box.right - dip(10.0), hit.rect.top - dip(4.5),
                          m_theme.colors.line,
@@ -6257,15 +6439,72 @@ void JTApp::previewOnlineTrack(int index)
         return;
     }
     m_previewIndex = index;
+    m_previewTrack = m_onlineResults[size_t(index)];
     const int generation = ++m_onlineGeneration;
     m_onlineStatus = L"取链中：" + m_onlineResults[size_t(index)].name + L"…";
     resolveAndPlay(index, 0, generation);
     invalidate();
 }
 
+void JTApp::playOnlineListTrack(int sourceIndex)
+{
+    const Track t = m_controller.playlist()->trackAt(sourceIndex);
+    if (!t.isOnline())
+        return;
+    if (m_controller.sourceEngine()->enabledCount() == 0) {
+        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
+        invalidate();
+        return;
+    }
+    online::OnlineTrack track;
+    track.platform = t.onlinePlatform;
+    track.name = t.title;
+    track.singer = t.artist;
+    track.albumName = t.album;
+    track.albumId = t.albumId;
+    track.songmid = t.songmid;
+    track.strMediaMid = t.strMediaMid;
+    track.intervalSec = int(t.duration);
+    track.imgUrl = t.imgUrl;
+    track.musicInfoJson = t.musicInfoJson;
+    m_previewIndex = -1;
+    m_previewTrack = track;
+    m_controller.playlist()->setCurrentIndex(sourceIndex);
+    showNotice(L"取链中：" + t.title + L"…");
+    resolveAndPlay(-1, 0, ++m_onlineGeneration);
+    invalidate();
+}
+
+void JTApp::importQqPlaylist(const std::wstring &targetList)
+{
+    std::wstring link;
+    if (!promptText(m_hwnd, L"导入QQ歌单",
+                    L"粘贴QQ音乐歌单分享链接或歌单ID：", link))
+        return;
+    if (link.empty()) {
+        showNotice(L"链接为空");
+        return;
+    }
+    m_importTargetList = targetList.empty()
+        ? PlaylistModel::onlineListName()
+        : targetList;
+    showNotice(L"正在导入QQ歌单…");
+    const HWND hwnd = m_hwnd;
+    online::fetchQqPlaylistAsync(
+        link, [hwnd](online::PlaylistResult result) {
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::QqPlaylistDone;
+            event->playlist = std::move(result);
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+        });
+    invalidate();
+}
+
 void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
 {
-    const auto &track = m_onlineResults[size_t(index)];
+    const auto &track = m_previewTrack;
     const std::string requested =
         m_controller.downloadQuality() == L"128k" ? "128k"
         : m_controller.downloadQuality() == L"320k" ? "320k"
@@ -6441,6 +6680,37 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     std::unique_ptr<OnlineEvent> event(
         static_cast<OnlineEvent *>(eventPtr));
     switch (event->kind) {
+    case OnlineEvent::QqPlaylistDone: {
+        if (!event->playlist.ok) {
+            showNotice(event->playlist.error.empty()
+                           ? L"QQ歌单导入失败"
+                           : event->playlist.error);
+            break;
+        }
+        std::vector<Track> tracks;
+        for (const online::OnlineTrack &ot : event->playlist.tracks) {
+            Track t;
+            t.path = L"online://tx/" + ot.songmid;
+            t.title = ot.name;
+            t.artist = ot.singer;
+            t.album = ot.albumName;
+            t.duration = ot.intervalSec;
+            t.onlinePlatform = ot.platform;
+            t.songmid = ot.songmid;
+            t.strMediaMid = ot.strMediaMid;
+            t.albumId = ot.albumId;
+            t.imgUrl = ot.imgUrl;
+            t.musicInfoJson = ot.musicInfoJson;
+            tracks.push_back(std::move(t));
+        }
+        const int added = m_controller.playlist()->addOnlineTracks(
+            tracks, m_importTargetList);
+        showNotice(L"QQ歌单「" + event->playlist.name + L"」导入 " +
+                   std::to_wstring(event->playlist.tracks.size()) +
+                   L" 首（新增 " + std::to_wstring(added) + L"）到" +
+                   m_importTargetList);
+        break;
+    }
     case OnlineEvent::SearchDone: {
         if (event->generation != m_onlineGeneration)
             return;
@@ -6468,14 +6738,12 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     case OnlineEvent::PreviewResolved: {
         if (event->generation != m_onlineGeneration)
             return;
-        if (event->index < 0 ||
-            event->index >= static_cast<int>(m_onlineResults.size()))
-            return;
-        const auto &track = m_onlineResults[size_t(event->index)];
+        const auto &track = m_previewTrack;
         if (event->ok &&
             m_controller.playPreview(track, event->url)) {
-            m_onlineStatus = L"在线试听：" + track.name + L" - " +
-                             track.singer + L"（不入播放列表）";
+            m_onlineStatus = L"在线播放：" + track.name + L" - " +
+                             track.singer;
+            showNotice(m_onlineStatus);
         } else {
             // 取链失败或直链打不开：降一档音质重试
             resolveAndPlay(event->index, event->qualityPos + 1,
@@ -6552,7 +6820,8 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         }
         // 下载阶段完成
         if (event->ok) {
-            m_controller.playlist()->addPaths({event->text});
+            m_controller.playlist()->addPaths(
+                {event->text}, PlaylistModel::onlineListName());
             const std::string gotQuality =
                 task.chain.empty()
                     ? std::string()
@@ -6569,7 +6838,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                            std::to_wstring(event->bitDepth) +
                            L"bit，非 24bit，换个音源试试");
             } else {
-                showNotice(L"下载完成，已加入播放列表");
+                showNotice(L"下载完成，已加入在线列表");
                 m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality) +
                                  (event->bitDepth > 0
                                       ? L" · " +
@@ -7984,7 +8253,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (row >= 0
             && !m_controller.playlist()->isCategoryRow(row)) {
             selectRow(row, false, false);
-            m_controller.playAtRow(row);
+            const int source =
+                m_controller.playlist()->sourceIndexAtRow(row);
+            if (source >= 0
+                && m_controller.playlist()->trackAt(source).isOnline())
+                playOnlineListTrack(source);
+            else
+                m_controller.playAtRow(row);
             invalidate();
         }
         return 0;
@@ -8004,8 +8279,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (m_controller.playlist()->isCategoryRow(row)) {
-            selectRow(row, false, false, false); // 分类行右键只定位，不弹菜单
-            invalidate();
+            // 列表行右键：增加子列表 / 导入QQ歌单 / 删除列表
+            selectRow(row, false, false, false);
+            openContextMenu(row, x, y);
             return 0;
         }
         if (m_selectedRows.count(row) == 0)
@@ -8103,7 +8379,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
                 clampListScroll();
             } else if (m_focusRow >= 0) {
-                m_controller.playAtRow(m_focusRow);
+                const int source =
+                    m_controller.playlist()->sourceIndexAtRow(m_focusRow);
+                if (source >= 0
+                    && m_controller.playlist()->trackAt(source).isOnline())
+                    playOnlineListTrack(source);
+                else
+                    m_controller.playAtRow(m_focusRow);
             }
             break;
         case VK_OEM_PLUS:

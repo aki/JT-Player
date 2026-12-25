@@ -302,6 +302,9 @@ private:
     void doOnlineSearch(int page);
     void previewOnlineTrack(int index);
     void resolveAndPlay(int index, int qualityPos, int generation);
+    // 在线列表曲目双击：按存的 musicInfo 取链播放（同试听通道）
+    void playOnlineListTrack(int sourceIndex);
+    void importQqPlaylist(const std::wstring &targetList);
     void downloadOnlineTrack(int index);
     void startNextDownload();
     void importSourceFromUrl();
@@ -337,6 +340,9 @@ private:
         kOverlayClose,
         kOverlayConfirmDelete,
         kOverlayCancel,
+        kOverlayAddSubList,   // 列表行右键：增加子列表
+        kOverlayDeleteList,   // 列表行右键：删除列表
+        kOverlayImportQq,     // 列表行右键：导入QQ歌单
     };
     void openContextMenu(int row, float x, float y);
     void openProperties(int row);
@@ -551,6 +557,8 @@ private:
     int m_onlineGeneration = 0; // 搜索/试听代次，旧结果丢弃
     int m_onlineSelectedIndex = -1; // 搜索结果选中行（-1 无）
     int m_previewIndex = -1;        // 正在试听的结果序号（-1 无）
+    online::OnlineTrack m_previewTrack; // 正在取链/试听的在线曲目（搜索或在线列表）
+    std::wstring m_importTargetList;    // QQ歌单导入目标列表
     struct DownloadTask {
         online::OnlineTrack track;
         int resultIndex = -1;
@@ -586,6 +594,7 @@ private:
 
     // 右键菜单/属性/删除确认状态
     Overlay m_overlay = Overlay::None;
+    bool m_contextIsList = false; // 右键菜单针对列表行（增删子列表/导入QQ歌单）
     int m_overlayRow = -1; // 菜单/属性针对的可见行
     float m_menuX = 0.0f;
     float m_menuY = 0.0f;

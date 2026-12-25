@@ -61,6 +61,20 @@ SearchResult parseSearch(const std::string &platform, const std::string &body,
 std::vector<std::string> qualityFallbackChain(const OnlineTrack &track,
                                               const std::string &requested);
 
+// QQ 歌单导入：链接/ID -> 歌单名 + 曲目（进在线列表，双击取链播放）
+struct PlaylistResult {
+    bool ok = false;
+    std::wstring name;
+    std::vector<OnlineTrack> tracks;
+    std::wstring error;
+};
+// 从 QQ 歌单链接提取 disstid（纯逻辑）：支持 y.qq.com/.../playlist/<id>、
+// disstid=<id>、id=<id>、纯数字 ID；提取不到返回空（短链走页面兜底）。
+std::wstring extractQqPlaylistId(const std::wstring &link);
+PlaylistResult parseQqPlaylist(const std::string &body);
+void fetchQqPlaylistAsync(const std::wstring &link,
+                          std::function<void(PlaylistResult)> callback);
+
 // 搜索（每页 30 条，page 从 1 起）。回调在工作线程触发。
 void searchAsync(const std::string &platform, const std::wstring &keyword,
                  int page, std::function<void(SearchResult)> callback);

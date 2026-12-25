@@ -904,6 +904,155 @@ void searchAsync(const std::string &platform, const std::wstring &keyword,
     }).detach();
 }
 
+
+std::wstring extractQqPlaylistId(const std::wstring &link)
+{
+    const std::wstring s = text::trim(link);
+    auto digitsAfter = [&](const std::wstring &key) -> std::wstring {
+        const size_t pos = s.find(key);
+        if (pos == std::wstring::npos)
+            return std::wstring();
+        size_t i = pos + key.size();
+        std::wstring id;
+        while (i < s.size() && s[i] >= L'0' && s[i] <= L'9')
+            id.push_back(s[i++]);
+        return id.size() >= 5 ? id : std::wstring();
+    };
+    for (const wchar_t *key :
+         {L"disstid=", L"playlist/", L"playlist%2F", L"taoge/", L"id="}) {
+        const std::wstring id = digitsAfter(key);
+        if (!id.empty())
+            return id;
+    }
+    if (allDigits(s) && s.size() >= 5)
+        return s;
+    return std::wstring();
+}
+
+namespace {
+// dissname 常带 &#12345; 数字实体，解回字符
+std::wstring decodeNumericEntities(std::wstring s)
+{
+    std::wstring out;
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, 2, L"&#") == 0) {
+            size_t j = i + 2;
+            long code = 0;
+            bool any = false;
+            while (j < s.size() && s[j] >= L'0' && s[j] <= L'9') {
+                code = code * 10 + (s[j++] - L'0');
+                any = true;
+            }
+            if (any && j < s.size() && s[j] == L';' && code > 0
+                && code < 0x110000) {
+                if (code >= 0x10000) { // 代理对
+                    code -= 0x10000;
+                    out.push_back(wchar_t(0xD800 + (code >> 10)));
+                    out.push_back(wchar_t(0xDC00 + (code & 0x3FF)));
+                } else {
+                    out.push_back(wchar_t(code));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+} // namespace
+
+PlaylistResult parseQqPlaylist(const std::string &body)
+{
+    PlaylistResult result;
+    const auto doc = json::parse(stripCallback(body));
+    const json::Value *cdlist = doc ? child(&*doc, L"cdlist") : nullptr;
+    if (!cdlist || cdlist->asArray().empty()) {
+        result.error = L"QQ歌单解析失败，检查链接是否公开歌单";
+        return result;
+    }
+    const json::Value &cd = cdlist->asArray().front();
+    result.name = decodeNumericEntities(strField(cd, L"dissname"));
+    const json::Value *list = child(&cd, L"songlist");
+    if (list) {
+        for (const json::Value &item : list->asArray()) {
+            OnlineTrack t;
+            t.platform = "tx";
+            t.name = strField(item, L"songname");
+            t.songmid = strField(item, L"songmid");
+            t.strMediaMid = strField(item, L"strMediaMid");
+            t.singer = joinNames(child(&item, L"singer"));
+            t.albumName = strField(item, L"albumname");
+            t.albumId = strField(item, L"albummid");
+            t.intervalSec = int(numField(item, L"interval"));
+            auto quality = [&](const wchar_t *key, const char *type) {
+                const double size = numField(item, key);
+                if (size > 0)
+                    addQuality(t, type, sizeText(size));
+            };
+            quality(L"sizeflac", "flac");
+            quality(L"size320", "320k");
+            quality(L"size128", "128k");
+            if (!t.albumId.empty())
+                t.imgUrl = L"https://y.gtimg.cn/music/photo_new/"
+                           L"T002R300x300M000" +
+                           t.albumId + L".jpg";
+            if (t.name.empty() || t.songmid.empty())
+                continue;
+            sortQualities(t);
+            buildMusicInfo(t);
+            result.tracks.push_back(std::move(t));
+        }
+    }
+    if (result.tracks.empty()) {
+        result.error = L"QQ歌单里没有可导入的歌曲";
+        return result;
+    }
+    result.ok = true;
+    return result;
+}
+
+void fetchQqPlaylistAsync(const std::wstring &link,
+                          std::function<void(PlaylistResult)> callback)
+{
+    std::thread([link, callback = std::move(callback)] {
+        PlaylistResult result;
+        std::wstring id = extractQqPlaylistId(link);
+        if (id.empty() && (link.find(L"qq.com") != std::wstring::npos)) {
+            // 分享短链：抓页面找 disstid
+            const HttpResponse page = httpRequest(
+                text::trim(link), L"GET", std::string(),
+                L"https://y.qq.com/", 8u << 20, nullptr);
+            if (page.ok) {
+                const std::wstring body = text::utf8ToWide(
+                    std::string(page.body.begin(), page.body.end()));
+                id = extractQqPlaylistId(body);
+            }
+        }
+        if (id.empty()) {
+            result.error = L"没认出QQ歌单链接，粘贴歌单分享链接或ID";
+            if (callback)
+                callback(std::move(result));
+            return;
+        }
+        const HttpResponse resp = httpRequest(
+            L"https://c.y.qq.com/qzone/fcg-bin/"
+            L"fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0"
+            L"&disstid=" +
+                id + L"&format=json",
+            L"GET", std::string(), L"https://y.qq.com/", 16u << 20, nullptr);
+        if (!resp.ok) {
+            result.error = L"QQ歌单拉取失败：" +
+                           (resp.error.empty() ? L"网络错误" : resp.error);
+        } else {
+            result = parseQqPlaylist(
+                std::string(resp.body.begin(), resp.body.end()));
+        }
+        if (callback)
+            callback(std::move(result));
+    }).detach();
+}
+
 void fetchBytesAsync(const std::wstring &url, std::size_t maxBytes,
                      std::function<void(bool, std::vector<std::uint8_t>,
                                         std::wstring)> callback)

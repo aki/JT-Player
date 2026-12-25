@@ -12,8 +12,10 @@
 #include "playlist/Track.h"
 
 // 播放列表模型：增删、文件夹递归扫描、搜索过滤、拖拽排序、JSON 持久化。
-// 列表为树状：一级分类行（+/- 展开/收起）+ 分类下曲目行；
-// 分类来自导入文件夹名/歌单文件名，散文件按父文件夹名归类。
+// 列表为树状：一级列表行（+/- 展开/收起）+ 列表下曲目行。
+// 默认只有「本地列表」「在线列表」两个根列表，不再按文件夹细分；
+// 列表可多级嵌套（路径以 / 分隔，如 本地列表/摇滚），右键列表行
+// 可增加子列表/删除列表，QQ 歌单导入进在线列表。
 // 内部保存全部曲目（source 索引），row 是树状可见行索引（含分类行）；
 // currentIndex 始终指 source 索引，currentRow 是它在当前过滤下的可见行
 // （-1 不可见）。逻辑与 Qt 版 PlaylistModel 一一对应，去掉
@@ -57,6 +59,7 @@ public:
         std::wstring category;
         int trackCount = 0;   // 分类行：该分类（过滤后）曲目数
         bool expanded = true; // 分类行：是否展开（搜索时强制展开）
+        int depth = 0;        // 多级列表层级（根列表 0）
     };
     int count() const { return int(m_rows.size()); } // 树状可见行数（含分类行）
     int totalCount() const { return int(m_tracks.size()); }  // 全部曲目数
@@ -79,6 +82,16 @@ public:
         return r && r->isCategory;
     }
     int firstTrackRow() const; // 第一条曲目行，-1 无
+    // 列表（分类）：默认本地/在线两个，右键可增删自建列表
+    static const std::wstring &localListName();
+    static const std::wstring &onlineListName();
+    const std::vector<std::wstring> &lists() const { return m_lists; }
+    bool isDefaultList(const std::wstring &name) const;
+    bool addList(const std::wstring &name);    // 顶层新列表，重名/空名返回 false
+    // 在 parent 列表下加子列表（多级）；parent 不存在/重名返回 false
+    bool addSubList(const std::wstring &parent, const std::wstring &name);
+    // 删列表及其子列表与其中曲目（不动文件）；本地/在线根列表不可删
+    bool removeList(const std::wstring &name);
     // 点分类行 +/-：展开/收起该分类（搜索过滤时强制展开，不切换）
     bool toggleCategoryAtRow(int row);
     Track trackAt(int sourceIndex) const;
@@ -92,12 +105,15 @@ public:
     void setFilter(const std::wstring &filter);
 
     // 添加文件（去重：同路径已存在则跳过；不支持的扩展名跳过），返回新增数。
-    // .m3u/.m3u8/.pls 按歌单导入，分类=歌单文件名，相对路径按歌单所在目录解析；
-    // category 非空时新曲目归入该分类，已有曲目改归该分类（导入歌单/文件夹用）。
+    // .m3u/.m3u8/.pls 按歌单导入（相对路径按歌单所在目录解析）；
+    // category 空=本地列表，非空归入该列表（不存在则新建），已有曲目改归该列表。
     int addPaths(const std::vector<std::wstring> &paths,
                  const std::wstring &category = L"");
-    // 文件夹递归扫描支持的音频文件并添加，分类=文件夹名，返回新增数
+    // 文件夹递归扫描支持的音频文件并添加进本地列表，返回新增数
     int addFolderPath(const std::wstring &dirPath);
+    // 在线曲目入列表（QQ 歌单导入）：按 online:// 键去重，已有改归目标列表
+    int addOnlineTracks(const std::vector<Track> &tracks,
+                        const std::wstring &category);
 
     // 按可见行删除（多选删除）；删除当前曲时 currentIndex 置 -1
     void removeRowsAt(const std::vector<int> &rows);
@@ -129,7 +145,7 @@ private:
     void rebuildVisible();
     int addPathsInternal(const std::vector<std::wstring> &paths,
                          const std::wstring &category, int depth);
-    static std::wstring categoryForPath(const std::wstring &path);
+    std::wstring normalizeCategory(const std::wstring &category);
     static Track makeTrack(const std::wstring &path,
                            const std::wstring &category);
     void queueTagScan(const std::vector<std::wstring> &paths);
@@ -143,7 +159,8 @@ private:
     std::vector<Track> m_tracks;
     std::vector<int> m_visible; // 可见曲目行 -> source 索引
     std::vector<Row> m_rows;    // 树状可见行（分类行 + 展开的曲目行）
-    std::set<std::wstring> m_collapsed; // 收起的分类名（持久化）
+    std::vector<std::wstring> m_lists;  // 列表顺序（持久化），默认本地+在线
+    std::set<std::wstring> m_collapsed; // 收起的列表名（持久化）
     int m_current = -1;
     std::wstring m_filter;
     std::wstring m_storagePath;
