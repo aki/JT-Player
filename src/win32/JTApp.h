@@ -270,6 +270,9 @@ private:
         kPanelRepoLink,       // 设置底部：GitHub 仓库链接
         kPanelCheckUpdate,    // 设置底部：检查更新图标
         kPanelAutoPlayToggle, // 通用/播放：打开播放开关
+        kPanelLyricsBgToggle, // 通用/歌词：背景封面开关
+        kPanelLyricsBgDir,    // 通用/歌词：选择轮播文件夹
+        kPanelLyricsBgClear,  // 通用/歌词：清除轮播文件夹
     };
     void openPanel(Panel panel);
     void closePanel();
@@ -282,7 +285,7 @@ private:
     // 通用设置分类布局（播放/歌词/界面/关于）：命中与绘制共用行 Y（dip 偏移）
     struct SettingsRows {
         float playHeader, autoPlay, volume, repeat, eq;
-        float lyricsHeader, font, color, offset, online;
+        float lyricsHeader, font, color, offset, online, bg;
         float uiHeader, skin, uiMode, tray;
         float aboutHeader, aboutLine1, repo;
     };
@@ -308,6 +311,11 @@ private:
     void checkForUpdate();
     void handleUpdateEvent(void *eventPtr);
     void chooseDownloadDir();
+    void chooseLyricsBgDir();
+    // 歌词背景轮播：扫描自定义文件夹图片，10 秒一张（无文件夹用封面）
+    void refreshLyricsBgImages();
+    void ensureLyricsBgBitmap();
+    void drawLyricsBackground(const D2D1_RECT_F &rect);
     void drawPanelButton(const D2D1_RECT_F &rect, const std::wstring &label,
                          bool active, bool hover);
     void drawHSlider(const D2D1_RECT_F &track, double ratio);
@@ -463,6 +471,14 @@ private:
     int m_coverGeneration = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_coverBitmap;
     std::wstring m_coverKey;
+    // 歌词背景轮播状态
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_bgBitmap;
+    std::wstring m_bgKey;
+    int m_bgGeneration = 0;
+    std::vector<std::wstring> m_bgImages;
+    std::wstring m_bgScannedDir;
+    size_t m_bgIndex = 0;
+    ULONGLONG m_bgNextMs = 0;
     // 单位三角形几何缓存（工厂级，跨 render target 复用，绘制时变换）
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_playTriangle;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> m_navTriangle;
