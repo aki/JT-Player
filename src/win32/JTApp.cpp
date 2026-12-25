@@ -37,6 +37,7 @@
 #include <shlobj.h>
 #include <shobjidl.h> // ITaskbarList3 任务栏进度/缩略图按钮（W5）
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "audio/EqSettings.h"
@@ -1269,28 +1270,36 @@ bool JTApp::ensureTextFormats(bool force)
     return ok;
 }
 
+bool JTApp::refreshSwapChainTarget(
+    IDXGISwapChain1 *swapChain,
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> &out)
+{
+    // FLIP_SEQUENTIAL 双缓冲翻转后，旧目标位图指向的已是前台
+    // 缓冲；继续往里画、再 Present 就会翻出另一块未画/旧内容的
+    // 缓冲，表现为面板/整窗偶发闪没一帧。每帧 Present 前重取
+    // GetBuffer(0)（当前背缓冲）建目标位图再画，杜绝交替旧帧。
+    if (!swapChain || !m_deviceContext)
+        return false;
+    Microsoft::WRL::ComPtr<IDXGISurface> surface;
+    if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&surface))))
+        return false;
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    if (FAILED(m_deviceContext->CreateBitmapFromDxgiSurface(
+            surface.Get(), &props, &bitmap)))
+        return false;
+    out = bitmap;
+    m_deviceContext->SetTarget(out.Get());
+    return true;
+}
+
 bool JTApp::createSwapChainTargets(UINT width, UINT height)
 {
-    // 为主/浮层交换链各建 D2D 目标位图并绑定设备上下文。
-    auto makeTarget = [&](IDXGISwapChain1 *swapChain,
-                          ID2D1DeviceContext *context,
-                          Microsoft::WRL::ComPtr<ID2D1Bitmap1> &out) {
-        Microsoft::WRL::ComPtr<IDXGISurface> surface;
-        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&surface))))
-            return false;
-        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_PREMULTIPLIED));
-        out.Reset();
-        if (FAILED(context->CreateBitmapFromDxgiSurface(surface.Get(), &props,
-                                                        &out)))
-            return false;
-        context->SetTarget(out.Get());
-        return true;
-    };
     (void)width; (void)height;
-    if (!makeTarget(m_swapChain.Get(), m_deviceContext.Get(), m_targetBitmap))
+    if (!refreshSwapChainTarget(m_swapChain.Get(), m_targetBitmap))
         return false;
     // 浮层位图由 ensureOverlayResources 按内容大小建，
     // 这里只管主层（缩放时浮层已先销毁）。
@@ -3732,6 +3741,13 @@ void JTApp::onPaint()
         // 仪表 tick 这类高频局部失效就整窗闪。整帧画满再呈现，
         // 每帧内容一致；WM_PAINT 本就低优先级合并，hover 的
         // 多次失效只合成一次绘制，Present(0) 不阻塞 UI 线程。
+        if (m_useModern && m_swapChain &&
+            !refreshSwapChainTarget(m_swapChain.Get(), m_targetBitmap)) {
+            discardDeviceResources();
+            ::EndPaint(m_hwnd, &ps);
+            invalidate();
+            return;
+        }
         m_renderTarget->BeginDraw();
         // 搜索 EDIT 可见时，D2D 绘制剪裁排除 EDIT 矩形：HWND render
         // target 的 Clear/填充不受 WS_CLIPCHILDREN 约束，不排除就会
@@ -3833,7 +3849,13 @@ void JTApp::onPaint()
             // 现代路径呈现：整帧 Present，同步间隔 0 不阻塞 UI
             // 线程等垂直同步（DWM 合成节拍，不撕裂）。失败丢弃
             // 重建，不黑屏。
-            if (FAILED(m_swapChain->Present(0, 0)))
+            const HRESULT presentHr = m_swapChain->Present(0, 0);
+            if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING ||
+                presentHr == DXGI_STATUS_OCCLUDED) {
+                // 呈现队列满/窗口被遮：不是设备丢失，丢这一帧即可，
+                // 下一 tick 重画。旧代码一律 discardDeviceResources
+                // 全量重建，高频下载进度事件下偶发整窗闪烁。
+            } else if (FAILED(presentHr))
                 discardDeviceResources();
             else if (panelOnOverlay)
                 drawOverlayLayer();
@@ -4005,7 +4027,12 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     }
     // 临时把共享上下文的目标切到浮层位图，全部 draw* 代码共用；
     // 画完切回主层位图。
-    m_deviceContext->SetTarget(m_overlayBitmap.Get());
+    if (!refreshSwapChainTarget(m_overlaySwapChain.Get(),
+                                m_overlayBitmap)) {
+        discardDeviceResources();
+        invalidate();
+        return;
+    }
     m_deviceContext->BeginDraw();
     m_deviceContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     // 交换链只有内容大小：平移 -原点后 draw* 仍用全窗坐标；
@@ -4019,8 +4046,17 @@ void JTApp::drawOverlayLayer(bool clearOnly)
     m_deviceContext->SetTransform(D2D1::Matrix3x2F::Identity());
     const HRESULT hr = m_deviceContext->EndDraw();
     m_deviceContext->SetTarget(m_targetBitmap.Get());
-    if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
-        FAILED(m_overlaySwapChain->Present(0, 0))) { // 不阻塞等垂直同步
+    const HRESULT presentHr =
+        hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)
+            ? hr
+            : m_overlaySwapChain->Present(0, 0); // 不阻塞等垂直同步
+    if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING ||
+        presentHr == DXGI_STATUS_OCCLUDED) {
+        // 队列满/被遮：保留资源，下一帧重画，不全量重建闪烁
+        invalidate();
+        return;
+    }
+    if (FAILED(presentHr)) {
         discardDeviceResources();
         invalidate();
         return;
@@ -6745,20 +6781,21 @@ void JTApp::enqueueDownloads(
         return;
     }
     const std::string requested = requestedQuality(m_controller);
+    // 已下载判定：先把播放列表同名同歌手建集一次。旧代码整批
+    // 421 首 × 列表近 2000 首逐对 toLower 比较，点一键下载时
+    // UI 线程冻结一大截。
+    std::unordered_set<std::wstring> localKeys;
+    localKeys.reserve(m_controller.playlist()->tracks().size() * 2);
+    for (const Track &local : m_controller.playlist()->tracks())
+        localKeys.insert(text::toLower(local.title) + L"\x1f"
+                         + text::toLower(local.artist));
     int added = 0;
     for (size_t i = 0; i < tracks.size(); ++i) {
         const online::OnlineTrack &track = tracks[i];
         const std::string key = downloadKeyOf(track);
-        // 已下载：播放列表已有同名同歌手（下载完成入平铺列表）
-        bool already = false;
-        for (const Track &local : m_controller.playlist()->tracks()) {
-            if (text::toLower(local.title) == text::toLower(track.name)
-                && text::toLower(local.artist)
-                       == text::toLower(track.singer)) {
-                already = true;
-                break;
-            }
-        }
+        const bool already =
+            localKeys.count(text::toLower(track.name) + L"\x1f"
+                            + text::toLower(track.singer)) != 0;
         const auto result = m_downloadBatch.enqueue(key, already);
         if (result != online::DownloadBatch::Enqueue::Added)
             continue;
@@ -6801,6 +6838,37 @@ void JTApp::downloadAllOnline()
     for (int i = 0; i < static_cast<int>(m_onlineResults.size()); ++i)
         indices.push_back(i);
     enqueueDownloads(m_onlineResults, indices, false);
+}
+
+void JTApp::markDownloadUiDirty(bool force)
+{
+    m_downloadUi.markDirty();
+    if (m_downloadUi.shouldFlush(GetTickCount64(), force))
+        flushDownloadUi(force);
+}
+
+void JTApp::flushDownloadUi(bool force)
+{
+    const ULONGLONG nowMs = GetTickCount64();
+    if (!m_downloadUi.shouldFlush(nowMs, force))
+        return; // 未到节奏：pending 完成曲目攒着批量入，不逐首刷
+    m_downloadUi.flushed(nowMs);
+    // 完成曲目批量一次性入平铺列表：旧代码每首完成都 addPaths
+    // （全列表查重建集+重建可见行）并全窗 invalidate，421 首
+    // 整批下载时与 4 worker 进度事件叠加把 UI/呈现打满闪烁。
+    if (!m_pendingDownloadedPaths.empty()) {
+        std::vector<std::wstring> paths;
+        paths.swap(m_pendingDownloadedPaths);
+        m_controller.playlist()->addPaths(paths);
+    }
+    // 整批结束的汇总文本由完成事件写入，不被计数行覆盖
+    const auto &st = m_downloadBatch.stats();
+    if (!(st.idle() && st.total > 0))
+        m_onlineStatus = downloadStatusText();
+    if (m_panel == Panel::OnlineSearch)
+        invalidateRect(panelRect());
+    else
+        invalidateRect(m_layout.left);
 }
 
 void JTApp::pumpDownloads()
@@ -6878,6 +6946,7 @@ void JTApp::pumpDownloads()
                     continue;
                 }
                 int lastPercent = -2;
+                ULONGLONG lastProgressMs = 0;
                 const online::DownloadResult result = online::downloadSync(
                     task.track, resolved.url, destDir,
                     [&](std::int64_t done, std::int64_t total) {
@@ -6885,7 +6954,15 @@ void JTApp::pumpDownloads()
                             total > 0 ? int(done * 100 / total) : -1;
                         if (percent == lastPercent)
                             return; // 节流：百分比不变不投递
+                        // 4 worker 并行时百分比事件仍可达每秒几十个：
+                        // 再加 100ms 时间节流（100% 必投），UI 侧另有
+                        // 150ms 合并刷新，双层节流不丢最终计数。
+                        const ULONGLONG nowMs = GetTickCount64();
+                        if (percent != 100 && lastProgressMs != 0 &&
+                            nowMs - lastProgressMs < 100)
+                            return;
                         lastPercent = percent;
+                        lastProgressMs = nowMs;
                         auto *event = new OnlineEvent();
                         event->kind = OnlineEvent::DownloadProgress;
                         event->downloadId = task.id;
@@ -7194,8 +7271,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                 break;
             }
         }
-        if (m_panel == Panel::OnlineSearch)
-            invalidateRect(panelRect());
+        markDownloadUiDirty(); // 合并节流，tick 批量刷新
         return;
     }
     case OnlineEvent::DownloadQuality: {
@@ -7206,9 +7282,8 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                 break;
             }
         }
-        m_onlineStatus = event->text; // 降档明示
-        if (m_panel == Panel::OnlineSearch)
-            invalidateRect(panelRect());
+        m_onlineStatus = event->text; // 降档明示，立即刷新不被节流吞
+        markDownloadUiDirty(true);
         return;
     }
     case OnlineEvent::DownloadSkipped:
@@ -7224,13 +7299,13 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         m_downloadQueue.erase(it);
         if (event->kind == OnlineEvent::DownloadSkipped) {
             m_downloadBatch.markSkippedDownloaded(task.key);
-            // 已有文件确保入平铺列表（去重）
+            // 已有文件确保入平铺列表（去重，批量合并后一次入）
             if (!event->text.empty())
-                m_controller.playlist()->addPaths({event->text});
+                m_pendingDownloadedPaths.push_back(event->text);
         } else if (event->ok) {
             m_downloadBatch.finish(task.key, true);
-            // 下载完成追加平铺列表（去重）
-            m_controller.playlist()->addPaths({event->text});
+            // 下载完成追加平铺列表（去重，批量合并后一次入）
+            m_pendingDownloadedPaths.push_back(event->text);
             if (event->quality == "flac24bit" && event->bitDepth > 0
                 && event->bitDepth < 24) {
                 // 请求 24bit 但音源实际返回低位深：明示，不冒充
@@ -7261,8 +7336,10 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             showNotice(summary);
             m_downloadLastError.clear();
         }
-        pumpDownloads(); // 空位补下一个（保持 4 并行）
-        break;
+        pumpDownloads(); // 空位补下一个（保持 4 并行，不等 UI 刷新）
+        // 整批结束立即强制刷新（汇总/入列表不丢），进行中合并节流
+        markDownloadUiDirty(st.idle());
+        return; // 不走末尾全窗 invalidate
     }
     case OnlineEvent::SourceImportDone:
         m_urlImporting = false;
@@ -8087,6 +8164,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 nowMs - m_lastResizeApplyMs >= 33)
                 applyPendingResize();
             m_controller.tick();
+            flushDownloadUi(); // 下载状态/完成入列表批量刷新（150ms）
             // 歌词背景轮播：10 秒换一张（仅开关开且选了文件夹）
             if (m_controller.lyricsCoverBg() &&
                 !m_controller.lyricsBgDir().empty()) {
@@ -8134,8 +8212,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     m_lastBottomSecond = bottomSecond;
                     invalidateRect(m_layout.bottomBar);
                 }
-                if (current != m_lastLyricsIndex ||
-                    std::abs(m_lyricsDisplayIndex - target) > 0.002)
+                // 面板打开时歌词区被面板盖住，不再为它失效重绘，
+                // 免得与面板刷新叠加成高频整帧 Present
+                if (m_panel == Panel::None &&
+                    (current != m_lastLyricsIndex ||
+                     std::abs(m_lyricsDisplayIndex - target) > 0.002))
                     invalidateRect(m_layout.lyricsStage);
             }
             m_lastLyricsIndex = current;

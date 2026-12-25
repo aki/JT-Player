@@ -26,6 +26,7 @@ $workDir = Split-Path $exeFull -Parent
 $outFull = Join-Path (Get-Location) $Out
 $tmpClassic = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-classic.png"
 $tmpSettings = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-settings.png"
+$tmpOnline = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-online.png"
 $tmpCat = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-cat.png"
 $tmpVideo = Join-Path ([System.IO.Path]::GetTempPath()) "jt-smoke-video.png"
 
@@ -634,6 +635,26 @@ try {
             }
         }
         Report-Memory $proc "settings-closed"
+        # Open the online search panel (button right of the gear,
+        # center +54dip) so its layout is in the screenshot too;
+        # regression guard for panel flicker/layout changes.
+        if ($proc.MainWindowHandle -ne 0 -and $dipScale) {
+            $hwnd = $proc.MainWindowHandle
+            $client = New-Object SmokeNative+RECT
+            if ([SmokeNative]::GetClientRect($hwnd, [ref]$client)) {
+                $ch = $client.Bottom - $client.Top
+                $ox = [int](87 * $dipScale)
+                $oy = [int]($ch - 42 * $dipScale)
+                $lParam = [IntPtr](($oy -shl 16) -bor $ox)
+                Write-Host "smoke: [online] clicking online-search at ($ox,$oy)"
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0201,
+                    [IntPtr]1, $lParam) # WM_LBUTTONDOWN, MK_LBUTTON
+                $null = [SmokeNative]::SendMessage($hwnd, 0x0202,
+                    [IntPtr]0, $lParam) # WM_LBUTTONUP
+                Start-Sleep -Milliseconds 2000
+            }
+        }
+        Capture-Screen $tmpOnline "online"
     } finally {
         Close-JTPlayer $proc "classic"
     }
@@ -803,18 +824,21 @@ try {
     try {
       $imgSettings = [System.Drawing.Image]::FromFile($tmpSettings)
       try {
+        $imgOnline = [System.Drawing.Image]::FromFile($tmpOnline)
+        try {
         $imgCat = [System.Drawing.Image]::FromFile($tmpCat)
         try {
             $imgVideo = [System.Drawing.Image]::FromFile($tmpVideo)
             $width = [Math]::Max($imgClassic.Width,
                         [Math]::Max($imgSettings.Width,
-                        [Math]::Max($imgCat.Width, $imgVideo.Width)))
+                        [Math]::Max($imgOnline.Width,
+                        [Math]::Max($imgCat.Width, $imgVideo.Width))))
             $thumbW = [int]($width / 3)
             $thumbH = [int]($thumbW * $imgVideo.Height / $imgVideo.Width)
             $gridRows = [Math]::Ceiling($videoFormatShots.Count / 3.0)
             $gridH = $thumbH * $gridRows
             $height = $imgClassic.Height + $imgSettings.Height +
-                $imgCat.Height + $imgVideo.Height + $gridH
+                $imgOnline.Height + $imgCat.Height + $imgVideo.Height + $gridH
             $combined = New-Object System.Drawing.Bitmap($width, $height)
             try {
                 $gfx = [System.Drawing.Graphics]::FromImage($combined)
@@ -822,9 +846,10 @@ try {
                     $gfx.Clear([System.Drawing.Color]::Black)
                     $gfx.DrawImage($imgClassic, 0, 0, $imgClassic.Width, $imgClassic.Height)
                     $gfx.DrawImage($imgSettings, 0, $imgClassic.Height, $imgSettings.Width, $imgSettings.Height)
-                    $gfx.DrawImage($imgCat, 0, $imgClassic.Height + $imgSettings.Height, $imgCat.Width, $imgCat.Height)
-                    $gfx.DrawImage($imgVideo, 0, $imgClassic.Height + $imgSettings.Height + $imgCat.Height, $imgVideo.Width, $imgVideo.Height)
-                    $gridY = $imgClassic.Height + $imgSettings.Height + $imgCat.Height + $imgVideo.Height
+                    $gfx.DrawImage($imgOnline, 0, $imgClassic.Height + $imgSettings.Height, $imgOnline.Width, $imgOnline.Height)
+                    $gfx.DrawImage($imgCat, 0, $imgClassic.Height + $imgSettings.Height + $imgOnline.Height, $imgCat.Width, $imgCat.Height)
+                    $gfx.DrawImage($imgVideo, 0, $imgClassic.Height + $imgSettings.Height + $imgOnline.Height + $imgCat.Height, $imgVideo.Width, $imgVideo.Height)
+                    $gridY = $imgClassic.Height + $imgSettings.Height + $imgOnline.Height + $imgCat.Height + $imgVideo.Height
                     $font = New-Object System.Drawing.Font("Arial", 36, [System.Drawing.FontStyle]::Bold)
                     try {
                         for ($i = 0; $i -lt $videoFormatShots.Count; $i++) {
@@ -850,6 +875,9 @@ try {
         } finally {
             $imgCat.Dispose()
         }
+        } finally {
+            $imgOnline.Dispose()
+        }
       } finally {
         $imgSettings.Dispose()
       }
@@ -862,7 +890,7 @@ try {
     Write-Host "::error::smoke: $_"
     exit 1
 } finally {
-    Remove-Item $tmpClassic, $tmpSettings, $tmpCat, $tmpVideo -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpClassic, $tmpSettings, $tmpOnline, $tmpCat, $tmpVideo -Force -ErrorAction SilentlyContinue
 }
 Write-Host "smoke: OK"
 exit 0

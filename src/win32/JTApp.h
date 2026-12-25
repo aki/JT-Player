@@ -136,6 +136,10 @@ private:
     // 任一步失败回退旧 ID2D1HwndRenderTarget 路径，绝不黑屏。
     bool createModernResources(UINT width, UINT height);
     bool createSwapChainTargets(UINT width, UINT height);
+    // FLIP_SEQUENTIAL 每帧重取当前背缓冲建目标位图，避免画进
+    // 已翻到前台的旧缓冲、下一帧呈现未画的另一缓冲（面板闪没）
+    bool refreshSwapChainTarget(IDXGISwapChain1 *swapChain,
+                                Microsoft::WRL::ComPtr<ID2D1Bitmap1> &out);
     // 浮层交换链懒创建/关闭即销毁，且只建面板/菜单大小（不再全窗）：
     // 全窗双缓冲是内存大头（最大化 1920x1080 两块约 17MB，CI 实测
     // 开设置 +27MB），面板 700x700dip 时两块只占约 4-7MB。
@@ -327,6 +331,10 @@ private:
                           const std::vector<int> &resultIndices,
                           bool fromPlaylist);
     void pumpDownloads(); // 有空位就启动排队任务（最多 4 并行）
+    // 下载 UI 更新合并：worker 事件只置脏，tick 按 150ms 节奏批量
+    // 刷新状态行并把完成曲目一次性入列表，避免高频整帧 Present 闪烁
+    void markDownloadUiDirty(bool force = false);
+    void flushDownloadUi(bool force = false);
     void shutdownDownloads(); // 退出：取消排队、join 进行中的 worker
     std::wstring downloadStatusText() const;
     void importSourceFromUrl();
@@ -619,6 +627,8 @@ private:
     std::mutex m_downloadThreadsMutex;
     std::atomic<bool> m_downloadShutdown{false};
     std::wstring m_downloadLastError; // 失败汇总（首个错误）
+    online::DownloadUiCoalescer m_downloadUi; // 下载 UI 刷新节流
+    std::vector<std::wstring> m_pendingDownloadedPaths; // 待批量入列表
     // 试听异步打开失败降档所需的上下文
     int m_previewQualityPos = 0;
     int m_previewGeneration = 0;

@@ -362,6 +362,32 @@ void testDownloadBatchAndQueue()
     CHECK(batch2.enqueue("a|1", false)
           == DownloadBatch::Enqueue::AlreadyDownloaded);
 
+    // 下载 UI 合并节流：高频事件只置脏，150ms 内不重复刷新，
+    // 到点一次批量刷，整批结束 force 立即刷（汇总不丢）
+    {
+        online::DownloadUiCoalescer ui;
+        CHECK(!ui.shouldFlush(1000));
+        int flushes = 0;
+        std::vector<std::wstring> pending;
+        for (int i = 0; i < 50; ++i) { // 50 个完成/进度事件连发
+            pending.push_back(L"song" + std::to_wstring(i) + L".flac");
+            ui.markDirty();
+            if (ui.shouldFlush(1000 + i)) { // 50ms 内连发
+                ui.flushed(1000 + i);
+                ++flushes;
+                pending.clear(); // 批量入列表只发生在这一次
+            }
+        }
+        CHECK(flushes == 1);          // 首刷后其余全部合并
+        CHECK(pending.size() == 49);  // 攒着等下一次批量入
+        CHECK(!ui.shouldFlush(1100)); // 未到 150ms 节奏不刷
+        CHECK(ui.shouldFlush(1150));  // 到点批量刷
+        ui.flushed(1150);
+        CHECK(!ui.dirty());
+        ui.markDirty();
+        CHECK(ui.shouldFlush(1160, true)); // 整批结束 force 立即刷
+    }
+
     // CommandQueue：FIFO、close 后排空、push 失败、超时不死锁
     CommandQueue<int> queue;
     CHECK(queue.push(1));

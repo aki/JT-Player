@@ -6,6 +6,7 @@
 // 本类只管状态，不做网络/文件 IO；实际取链（串行锁）与文件下载
 // （并行）在 JTApp 的 download worker 线程里执行。
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -141,6 +142,40 @@ private:
     bool m_batchClosed = false;
     std::unordered_map<std::string, State> m_states;
     std::unordered_set<std::string> m_downloadedKeys;
+};
+
+// 下载 UI 更新合并节流（纯逻辑，可离线单测）：
+// 4 个 worker 的进度/完成事件只置脏标志，UI 以固定节奏批量刷新，
+// 避免每首/每百分比都触发整帧绘制+Present 把呈现队列打满闪烁。
+// 状态计数保存在 DownloadBatch 里，节流只延迟刷新不丢最终计数；
+// 整批结束时调用方 force 刷新，汇总立即显示。
+class DownloadUiCoalescer {
+public:
+    static constexpr std::uint64_t kIntervalMs = 150;
+    explicit DownloadUiCoalescer(std::uint64_t intervalMs = kIntervalMs)
+        : m_intervalMs(intervalMs)
+    {
+    }
+    void markDirty() { m_dirty = true; }
+    bool dirty() const { return m_dirty; }
+    bool shouldFlush(std::uint64_t nowMs, bool force = false) const
+    {
+        if (!m_dirty)
+            return false;
+        if (force || m_lastFlushMs == 0)
+            return true;
+        return nowMs >= m_lastFlushMs + m_intervalMs;
+    }
+    void flushed(std::uint64_t nowMs)
+    {
+        m_dirty = false;
+        m_lastFlushMs = nowMs;
+    }
+
+private:
+    std::uint64_t m_intervalMs;
+    std::uint64_t m_lastFlushMs = 0;
+    bool m_dirty = false;
 };
 
 } // namespace online
