@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -1781,6 +1782,9 @@ SourceInfo parseScriptHeader(const std::wstring &path,
     if (!name.empty())
         info.name = name;
     info.version = field("version");
+    info.updateUrl = field("updateUrl");
+    if (info.updateUrl.empty())
+        info.updateUrl = field("updateurl");
     info.author = field("author");
     info.description = field("description");
     return info;
@@ -1821,7 +1825,8 @@ void SourceEngine::notifyChanged()
 }
 
 bool SourceEngine::importSource(const std::wstring &path,
-                                std::wstring *error)
+                                std::wstring *error,
+                                const std::wstring &url)
 {
     bool ok = false;
     const std::string script = readScriptUtf8(path, ok);
@@ -1836,6 +1841,7 @@ bool SourceEngine::importSource(const std::wstring &path,
         return false;
     }
     SourceInfo info = parseScriptHeader(path, script);
+    info.url = url;
     // 沙箱试运行校验：能注册 handler 并 inited 才算有效音源
     {
         auto sessionPtr = std::make_shared<JsSession>();
@@ -1854,6 +1860,8 @@ bool SourceEngine::importSource(const std::wstring &path,
         for (auto &existing : m_sources) {
             if (existing.path == path) {
                 info.enabled = existing.enabled;
+                if (info.url.empty())
+                    info.url = existing.url;
                 existing = info;
                 replaced = true;
                 break;
@@ -1864,6 +1872,78 @@ bool SourceEngine::importSource(const std::wstring &path,
     }
     // notifyChanged 内部再锁 m_mutex：必须在锁外调用，
     // 否则重复导入同一音源（多选含重复/再次导入）直接死锁卡窗
+    notifyChanged();
+    return true;
+}
+
+bool SourceEngine::updateSource(const std::wstring &path,
+                                const std::vector<std::uint8_t> &bytes,
+                                std::wstring *error, bool *unchanged)
+{
+    if (unchanged)
+        *unchanged = false;
+    if (bytes.empty() || bytes.size() > 4u * 1024u * 1024u) {
+        if (error)
+            *error = L"音源文件为空或过大（超过 4MB）";
+        return false;
+    }
+    std::vector<std::uint8_t> old;
+    if (text::readFileBytes(path, old) && old == bytes) {
+        if (unchanged)
+            *unchanged = true;
+        return true; // 已是最新，不动文件
+    }
+    const std::string script(bytes.begin(), bytes.end());
+    SourceInfo info = parseScriptHeader(path, script);
+    // 先沙箱校验新脚本，通过才替换，失败保留旧版
+    {
+        auto sessionPtr = std::make_shared<JsSession>();
+        JsSession &session = *sessionPtr;
+        std::string sessionError;
+        if (!startSession(session, info, script, 10000, sessionError)) {
+            if (error)
+                *error = L"新版音源校验失败，已保留旧版：" +
+                         text::utf8ToWide(sessionError);
+            return false;
+        }
+        info.platforms = platformsFromInited(session.initedJson);
+    }
+    // 写临时文件再原子替换，避免写一半损坏旧版
+    const std::wstring tmp = path + L".update.tmp";
+    if (!text::writeFileBytes(tmp, bytes)) {
+        if (error)
+            *error = L"音源更新写入失败，已保留旧版";
+        return false;
+    }
+    bool moved = false;
+#ifdef _WIN32
+    moved = ::MoveFileExW(tmp.c_str(), path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            != FALSE;
+    if (!moved)
+        ::DeleteFileW(tmp.c_str());
+#else
+    moved = std::rename(text::wideToUtf8(tmp).c_str(),
+                        text::wideToUtf8(path).c_str()) == 0;
+    if (!moved)
+        std::remove(text::wideToUtf8(tmp).c_str());
+#endif
+    if (!moved) {
+        if (error)
+            *error = L"音源更新替换失败，已保留旧版";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto &existing : m_sources) {
+            if (existing.path == path) {
+                info.enabled = existing.enabled;
+                info.url = existing.url;
+                existing = info;
+                break;
+            }
+        }
+    }
     notifyChanged();
     return true;
 }

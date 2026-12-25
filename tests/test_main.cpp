@@ -598,6 +598,39 @@ void testSourceEngine()
     writeText(junkPath, "this is not a source script");
     CHECK(!engine.importSource(junkPath, &error));
     CHECK(!error.empty());
+
+    // 一键更新：@updateUrl 解析 + 校验后替换/失败保留旧版/相同不换
+    {
+        const std::string v2 =
+            "/*\n * @name 测试音源\n * @version 2.0\n"
+            " * @updateUrl https://example.com/good.js\n */\n"
+            "lx.on('request', async () => 'https://example.com/v2');\n"
+            "lx.send('inited', { sources: { kw: { type: 'music' } } });\n";
+        auto header = online::parseScriptHeader(goodPath, v2);
+        CHECK(header.updateUrl == L"https://example.com/good.js");
+        bool unchanged = false;
+        CHECK(engine.updateSource(
+            goodPath, std::vector<uint8_t>(v2.begin(), v2.end()), &error,
+            &unchanged));
+        CHECK(!unchanged);
+        CHECK(engine.sources()[0].version == L"2.0");
+        CHECK(engine.sources()[0].updateUrl ==
+              L"https://example.com/good.js");
+        // 内容相同：已是最新
+        CHECK(engine.updateSource(
+            goodPath, std::vector<uint8_t>(v2.begin(), v2.end()), &error,
+            &unchanged));
+        CHECK(unchanged);
+        // 坏新版：校验失败，旧版保留
+        const std::string junk = "not a source";
+        CHECK(!engine.updateSource(
+            goodPath, std::vector<uint8_t>(junk.begin(), junk.end()),
+            &error, &unchanged));
+        CHECK(engine.sources()[0].version == L"2.0");
+        std::vector<uint8_t> onDisk;
+        CHECK(text::readFileBytes(goodPath, onDisk));
+        CHECK(std::string(onDisk.begin(), onDisk.end()) == v2);
+    }
 }
 
 

@@ -472,8 +472,13 @@ bool AppController::playPreview(const online::OnlineTrack &track,
     m_previewTitle = track.name;
     m_previewArtist = track.singer;
     m_previewAlbum = track.albumName;
-    const bool ok = m_player.openUrl(url, track.name, track.singer,
-                                     track.albumName, track.intervalSec);
+    // url 为本地缓存文件路径时直接播本地（在线缓存），否则直链流播
+    const bool isHttp = url.rfind(L"http://", 0) == 0 ||
+                        url.rfind(L"https://", 0) == 0;
+    const bool ok = isHttp
+        ? m_player.openUrl(url, track.name, track.singer,
+                           track.albumName, track.intervalSec)
+        : m_player.openPath(url, true);
     if (!ok) {
         // 打开失败：保持试听标记等上层降音质重试；上层放弃时调 stopPreview
         return false;
@@ -662,6 +667,8 @@ void AppController::saveState() const
         json::Value item = json::Value::object();
         item.set(L"path", json::Value(source.path));
         item.set(L"enabled", json::Value(source.enabled));
+        if (!source.url.empty())
+            item.set(L"url", json::Value(source.url));
         sources.push(item);
     }
     root.set(L"sources", sources);
@@ -755,6 +762,7 @@ void AppController::restoreState()
                     online::SourceInfo parsed =
                         online::parseScriptHeader(path, script);
                     parsed.enabled = info.enabled;
+                    parsed.url = stringField(item, L"url");
                     info = parsed;
                 } else {
                     info.error = L"文件不存在";

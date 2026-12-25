@@ -258,6 +258,7 @@ private:
         kPanelOpenSources,     // 在线搜索面板 -> 设置音源页
         kPanelSourceImportUrl, // 音源页：展开/收起 URL 导入行
         kPanelSourceImportUrlGo, // 执行 URL 导入
+        kPanelSourceUpdateAll,   // 一键更新全部音源
         kPanelOnlinePlatform,  // arg: 0 酷我 / 1 网易云 / 2 QQ
         kPanelOnlineSearchGo,  // 执行搜索
         kPanelOnlineRow,       // arg: 结果序号（单击只选中，双击试听）
@@ -305,9 +306,21 @@ private:
     // 在线列表曲目双击：按存的 musicInfo 取链播放（同试听通道）
     void playOnlineListTrack(int sourceIndex);
     void importPlaylist(const std::wstring &targetList);
+    // 在线缓存本地：试听/在线播放的音频缓存到 appDataDir/online-cache，
+    // 下次同曲优先播缓存（免取链）；总量超 500MB 删最旧
+    std::wstring onlineCachePath(const online::OnlineTrack &track,
+                                 const std::string &quality,
+                                 const std::wstring &ext) const;
+    std::wstring findOnlineCache(const online::OnlineTrack &track,
+                                 const std::vector<std::string> &chain) const;
+    void cacheOnlineTrack(const online::OnlineTrack &track,
+                          const std::string &quality,
+                          const std::wstring &url);
+    void pruneOnlineCache();
     void downloadOnlineTrack(int index);
     void startNextDownload();
     void importSourceFromUrl();
+    void updateAllSources(); // 一键更新：按 @updateUrl/导入链接逐个更新
     void handleOnlineEvent(void *eventPtr);
     // 在线更新（设置底部链接+图标）：查 Release -> 确认 -> 下载暂存
     // -> 替换文件 -> 启动新版并退出旧进程；状态行显示在设置底部
@@ -357,6 +370,9 @@ private:
 
     const Button *buttonAt(float x, float y) const;
     int listRowAt(float x, float y);
+    // 根列表浮空（吸顶）：滚动后当前根列表行浮在列表顶部，
+    // 返回其行号（-1 无），outTop 为浮空行顶 Y（下一根列表顶上来时被推）
+    int stickyRootRow(float *outTop = nullptr) const;
     void activateButton(ButtonId id);
     void selectRow(int row, bool ctrl, bool shift, bool ensureVisible = true);
     void ensureRowVisible(int row);
@@ -545,6 +561,7 @@ private:
     int m_settingsTab = 0; // 设置面板页签：0 通用 / 1 音源
     bool m_urlImportMode = false; // 音源页 URL 导入行展开
     bool m_urlImporting = false;
+    bool m_sourceUpdating = false; // 一键更新音源进行中
     // 在线搜索状态（S1-S3）
     int m_onlinePlatform = 0; // 0 kw / 1 wy / 2 tx
     std::wstring m_onlineKeyword;

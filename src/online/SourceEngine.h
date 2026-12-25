@@ -10,6 +10,7 @@
 // 线程模型：resolveMusicUrl 在内部工作线程执行，回调也在该线程触发，
 // 调用方（UI）需自行切回 UI 线程。管理接口（增删/排序/启停）可在
 // UI 线程调用，与取链并发安全（内部加锁，取链开始时快照音源列表）。
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -24,6 +25,8 @@ struct SourceInfo {
     std::wstring author;      // @author
     std::wstring description; // @description
     bool enabled = true;
+    std::wstring url;       // URL 导入时的链接（一键更新用，持久化）
+    std::wstring updateUrl; // 脚本头 @updateUrl（优先于 url）
     // 脚本 inited 声明支持的平台（kw/kg/tx/wy/mg），导入校验时填充；
     // 未校验/校验失败为空，error 记录原因。
     std::vector<std::string> platforms;
@@ -60,7 +63,14 @@ public:
     // 导入音源文件：读脚本头 + 沙箱试运行校验（注册 handler 并 inited）。
     // 成功加入列表并返回 true；失败返回 false 且 error 填原因（不加入）。
     // 同路径重复导入视为更新（替换原条目，保留启用状态与位置）。
-    bool importSource(const std::wstring &path, std::wstring *error);
+    bool importSource(const std::wstring &path, std::wstring *error,
+                      const std::wstring &url = std::wstring());
+    // 一键更新：新脚本先沙箱校验，通过才原子替换文件并刷新条目
+    // （保留启用状态/位置/导入 URL）；校验/写入失败旧文件不动。
+    // 内容与现有文件相同返回 true 且 *unchanged=true。
+    bool updateSource(const std::wstring &path,
+                      const std::vector<std::uint8_t> &bytes,
+                      std::wstring *error, bool *unchanged = nullptr);
     // 从持久化恢复（不校验，平台信息等首次取链/导入时再补）
     void restoreSources(std::vector<SourceInfo> sources);
     void removeSource(int index);

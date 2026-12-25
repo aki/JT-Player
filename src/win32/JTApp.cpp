@@ -109,12 +109,14 @@ struct OnlineEvent {
         DownloadDone,
         SourceImportDone,
         PlaylistImportDone,
+        SourceUpdateDone,
     } kind = SearchDone;
     int generation = 0;
     int index = -1;      // 结果序号
     int qualityPos = 0;  // 降级链位置
     int percent = -1;    // 下载进度
     int bitDepth = 0;    // 下载完成 FLAC 实际位深
+    std::string quality; // PreviewResolved 的取链音质（缓存用）
     online::SearchResult search;
     online::PlaylistResult playlist; // 歌单导入结果
     bool ok = false;
@@ -2741,9 +2743,9 @@ void JTApp::drawButton(const Button &button)
             // 横线伸进箭头内，避免箭头与线脱节
             const float pts[2][4][2] = {
                 {{cx - w, cy + h}, {cx - w * 0.35f, cy + h},
-                 {cx + w * 0.35f, cy - h}, {cx + w - dip(1.0), cy - h}},
+                 {cx + w * 0.35f, cy - h}, {cx + w + dip(1.0), cy - h}},
                 {{cx - w, cy - h}, {cx - w * 0.35f, cy - h},
-                 {cx + w * 0.35f, cy + h}, {cx + w - dip(1.0), cy + h}}};
+                 {cx + w * 0.35f, cy + h}, {cx + w + dip(1.0), cy + h}}};
             for (const auto &path : pts) {
                 for (int i = 0; i < 3; ++i)
                     drawLine(path[i][0], path[i][1], path[i + 1][0],
@@ -3152,6 +3154,72 @@ void JTApp::drawLeftPanel(const Layout &layout)
             if (!playlist->isCategoryRow(r))
                 ++trackOrdinal;
         }
+        auto drawCategoryRow = [&](int row,
+                                   const PlaylistModel::Row *treeRow,
+                                   D2D1_RECT_F rowRect, bool floating) {
+            // 列表行：[-] 已展开 / [+] 已收起，点整行切换；多级按层级缩进
+            const float levelIndent = dip(18.0) * treeRow->depth;
+            const bool hasCurrent =
+                playlist->currentIndex() >= 0
+                && playlist->trackAt(playlist->currentIndex()).category
+                       == treeRow->category;
+            fillRect(rowRect, m_theme.colors.panelAlt, floating ? 1.0f : 0.85f);
+            if (hasCurrent && !treeRow->expanded) {
+                fillRect(D2D1::RectF(rowRect.left, rowRect.top,
+                                     rowRect.left + dip(3.0),
+                                     rowRect.bottom),
+                         m_theme.colors.accent);
+            }
+            if (row == m_focusRow) {
+                strokeRect(insetRect(rowRect, dip(1.0), dip(1.0)),
+                           m_theme.colors.signal,
+                           dip(m_theme.metrics.borderWidth), 0.65f);
+            }
+            const float boxSize = dip(15.0);
+            const float boxLeft = rowRect.left + dip(7.0) + levelIndent;
+            const float boxTop =
+                rowRect.top + (rowH - boxSize) * 0.5f;
+            D2D1_RECT_F box = D2D1::RectF(boxLeft, boxTop,
+                                          boxLeft + boxSize,
+                                          boxTop + boxSize);
+            strokeRect(box, m_theme.colors.muted,
+                       dip(m_theme.metrics.borderWidth));
+            drawText(treeRow->expanded ? L"-" : L"+", box,
+                     m_formats.monoCenter.Get(),
+                     hasCurrent ? m_theme.colors.signal
+                                : m_theme.colors.ink);
+            drawText(treeRow->category.substr(
+                         treeRow->category.find_last_of(L'/') ==
+                                 std::wstring::npos
+                             ? 0
+                             : treeRow->category.find_last_of(L'/') + 1),
+                     D2D1::RectF(box.right + dip(8.0), rowRect.top,
+                                 rowRect.right - durationW - spacing,
+                                 rowRect.bottom),
+                     m_formats.baseLeft.Get(),
+                     hasCurrent ? m_theme.colors.signal
+                                : m_theme.colors.ink);
+            drawText(std::to_wstring(treeRow->trackCount) + L" 首",
+                     D2D1::RectF(rowRect.right - durationW, rowRect.top,
+                                 rowRect.right - dip(6.0),
+                                 rowRect.bottom),
+                     m_formats.monoRight.Get(), m_theme.colors.muted);
+            drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
+                     rowRect.right - pad, rowRect.bottom - dip(1.0),
+                     m_theme.colors.line,
+                     dip(m_theme.metrics.borderWidth), 0.45f);
+            if (floating) {
+                // 浮空根列表：底部强调线 + 阴影，与下方曲目分开
+                drawLine(rowRect.left, rowRect.bottom - dip(1.0),
+                         rowRect.right, rowRect.bottom - dip(1.0),
+                         m_theme.colors.signal,
+                         dip(m_theme.metrics.borderWidth), 0.8f);
+                fillRect(D2D1::RectF(rowRect.left, rowRect.bottom,
+                                     rowRect.right,
+                                     rowRect.bottom + dip(4.0)),
+                         m_theme.colors.bg, 0.35f);
+            }
+        };
         for (int row = first; row < last; ++row) {
             const PlaylistModel::Row *treeRow = playlist->rowAt(row);
             if (!treeRow)
@@ -3161,57 +3229,7 @@ void JTApp::drawLeftPanel(const Layout &layout)
             D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
                                               layout.list.right, top + rowH);
             if (treeRow->isCategory) {
-                // 列表行：[-] 已展开 / [+] 已收起，点整行切换；多级按层级缩进
-                const float levelIndent = dip(18.0) * treeRow->depth;
-                const bool hasCurrent =
-                    playlist->currentIndex() >= 0
-                    && playlist->trackAt(playlist->currentIndex()).category
-                           == treeRow->category;
-                fillRect(rowRect, m_theme.colors.panelAlt, 0.85f);
-                if (hasCurrent && !treeRow->expanded) {
-                    fillRect(D2D1::RectF(rowRect.left, rowRect.top,
-                                         rowRect.left + dip(3.0),
-                                         rowRect.bottom),
-                             m_theme.colors.accent);
-                }
-                if (row == m_focusRow) {
-                    strokeRect(insetRect(rowRect, dip(1.0), dip(1.0)),
-                               m_theme.colors.signal,
-                               dip(m_theme.metrics.borderWidth), 0.65f);
-                }
-                const float boxSize = dip(15.0);
-                const float boxLeft = rowRect.left + dip(7.0) + levelIndent;
-                const float boxTop =
-                    rowRect.top + (rowH - boxSize) * 0.5f;
-                D2D1_RECT_F box = D2D1::RectF(boxLeft, boxTop,
-                                              boxLeft + boxSize,
-                                              boxTop + boxSize);
-                strokeRect(box, m_theme.colors.muted,
-                           dip(m_theme.metrics.borderWidth));
-                drawText(treeRow->expanded ? L"-" : L"+", box,
-                         m_formats.monoCenter.Get(),
-                         hasCurrent ? m_theme.colors.signal
-                                    : m_theme.colors.ink);
-                drawText(treeRow->category.substr(
-                             treeRow->category.find_last_of(L'/') ==
-                                     std::wstring::npos
-                                 ? 0
-                                 : treeRow->category.find_last_of(L'/') + 1),
-                         D2D1::RectF(box.right + dip(8.0), rowRect.top,
-                                     rowRect.right - durationW - spacing,
-                                     rowRect.bottom),
-                         m_formats.baseLeft.Get(),
-                         hasCurrent ? m_theme.colors.signal
-                                    : m_theme.colors.ink);
-                drawText(std::to_wstring(treeRow->trackCount) + L" 首",
-                         D2D1::RectF(rowRect.right - durationW, rowRect.top,
-                                     rowRect.right - dip(6.0),
-                                     rowRect.bottom),
-                         m_formats.monoRight.Get(), m_theme.colors.muted);
-                drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
-                         rowRect.right - pad, rowRect.bottom - dip(1.0),
-                         m_theme.colors.line,
-                         dip(m_theme.metrics.borderWidth), 0.45f);
+                drawCategoryRow(row, treeRow, rowRect, false);
                 continue;
             }
             ++trackOrdinal;
@@ -3261,6 +3279,18 @@ void JTApp::drawLeftPanel(const Layout &layout)
             drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
                      rowRect.right - pad, rowRect.bottom - dip(1.0),
                      m_theme.colors.line, dip(m_theme.metrics.borderWidth), 0.45f);
+        }
+        // 根列表浮空：当前根列表滚出顶部后吸顶浮在列表上方
+        float stickyTop = layout.list.top;
+        const int sticky = stickyRootRow(&stickyTop);
+        if (sticky >= 0) {
+            const PlaylistModel::Row *rootRow = playlist->rowAt(sticky);
+            if (rootRow)
+                drawCategoryRow(sticky, rootRow,
+                                D2D1::RectF(layout.list.left, stickyTop,
+                                            layout.list.right,
+                                            stickyTop + rowH),
+                                true);
         }
         m_renderTarget->PopAxisAlignedClip();
 
@@ -4063,11 +4093,52 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
     return nullptr;
 }
 
+int JTApp::stickyRootRow(float *outTop) const
+{
+    if (catModeActive() || m_listScrollY <= 0.0)
+        return -1;
+    const float rowH = dip(m_theme.metrics.rowHeight);
+    PlaylistModel *playlist = m_controller.playlist();
+    const int first = std::max(0, static_cast<int>(m_listScrollY / rowH));
+    int sticky = -1;
+    int nextRoot = -1;
+    for (int r = 0; r < playlist->count(); ++r) {
+        const PlaylistModel::Row *row = playlist->rowAt(r);
+        if (!row || !row->isCategory || row->depth != 0)
+            continue;
+        if (r <= first)
+            sticky = r;
+        else {
+            nextRoot = r;
+            break;
+        }
+    }
+    // 根列表行本身还在顶部可见时不浮空（避免与原行重叠）
+    if (sticky < 0 || (sticky + 1) * rowH > m_listScrollY + 0.5)
+        return -1;
+    float top = m_layout.list.top;
+    if (nextRoot >= 0) {
+        // 下一个根列表顶上来时把浮空行推上去
+        const float nextTop = m_layout.list.top + nextRoot * rowH -
+                              static_cast<float>(m_listScrollY);
+        if (nextTop < top + rowH)
+            top = nextTop - rowH;
+    }
+    if (outTop)
+        *outTop = top;
+    return sticky;
+}
+
 int JTApp::listRowAt(float x, float y)
 {
     if (!contains(m_layout.list, x, y))
         return -1;
     const float rowH = dip(m_theme.metrics.rowHeight);
+    // 浮空根列表优先命中（点击展开/收起、右键菜单都作用于该根列表）
+    float stickyTop = m_layout.list.top;
+    const int sticky = stickyRootRow(&stickyTop);
+    if (sticky >= 0 && y >= stickyTop && y < stickyTop + rowH)
+        return sticky;
     const int row = static_cast<int>((y - m_layout.list.top + m_listScrollY) / rowH);
     return row >= 0 && row < m_controller.playlist()->count() ? row : -1;
 }
@@ -4093,8 +4164,11 @@ void JTApp::ensureRowVisible(int row)
     const float rowH = dip(m_theme.metrics.rowHeight);
     const double top = row * static_cast<double>(rowH);
     const double bottom = top + rowH;
-    if (top < m_listScrollY)
-        m_listScrollY = top;
+    // 浮空根列表占顶部一行：目标行在它下面才算可见
+    const PlaylistModel::Row *target = m_controller.playlist()->rowAt(row);
+    const bool underRoot = target && !(target->isCategory && target->depth == 0);
+    if (top < m_listScrollY + (underRoot ? rowH : 0.0f))
+        m_listScrollY = std::max(0.0, top - (underRoot ? rowH : 0.0f));
     else if (bottom > m_listScrollY + rectHeight(m_layout.list))
         m_listScrollY = bottom - rectHeight(m_layout.list);
     clampListScroll();
@@ -5247,6 +5321,10 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                         panel.left + padX + dip(372.0),
                         panel.top + dip(132.0)),
             kPanelSourceImportUrl);
+        add(D2D1::RectF(panel.left + padX + dip(384.0), panel.top + dip(98.0),
+                        panel.left + padX + dip(564.0),
+                        panel.top + dip(132.0)),
+            kPanelSourceUpdateAll);
         const double listTop = m_urlImportMode ? 192.0 : 146.0;
         if (m_urlImportMode)
             add(D2D1::RectF(panel.right - padX - dip(160.0),
@@ -5902,6 +5980,11 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
             drawPanelButton(hit.rect, L"从 URL 导入", m_urlImportMode,
                             hovered(hit.action, hit.arg));
             break;
+        case kPanelSourceUpdateAll:
+            drawPanelButton(hit.rect,
+                            m_sourceUpdating ? L"更新中…" : L"一键更新音源",
+                            false, hovered(hit.action, hit.arg));
+            break;
         case kPanelSourceImportUrlGo:
             drawPanelButton(hit.rect,
                             m_urlImporting ? L"导入中…" : L"下载并导入",
@@ -5964,11 +6047,6 @@ void JTApp::drawSourcesTab(const D2D1_RECT_F &panel)
                                     panel.right - dip(196.0),
                                     panel.top + dip(186.0)),
                         m_theme.colors.line, dip(m_theme.metrics.borderWidth));
-    } else {
-        drawText(L"支持洛雪音源 .js 文件，可导入多个；取链按列表顺序尝试",
-                 D2D1::RectF(panel.left + dip(408.0), panel.top + dip(98.0),
-                             panel.right - dip(24.0), panel.top + dip(132.0)),
-                 m_formats.smallLeft.Get(), m_theme.colors.muted);
     }
     if (sources.empty()) {
         drawText(L"尚未导入音源。软件不内置音源，请自行导入音源文件。",
@@ -6560,6 +6638,113 @@ void JTApp::importPlaylist(const std::wstring &targetList)
     invalidate();
 }
 
+std::wstring JTApp::onlineCachePath(const online::OnlineTrack &track,
+                                    const std::string &quality,
+                                    const std::wstring &ext) const
+{
+    const std::wstring dir =
+        text::joinPath(text::appDataDir(), L"online-cache");
+    const std::wstring name = online::sanitizeFileName(
+        std::wstring(track.platform.begin(), track.platform.end()) + L"_" +
+        track.songmid + L"_" +
+        std::wstring(quality.begin(), quality.end()) + L"." + ext);
+    return text::joinPath(dir, name);
+}
+
+std::wstring JTApp::findOnlineCache(
+    const online::OnlineTrack &track,
+    const std::vector<std::string> &chain) const
+{
+    static const wchar_t *kExts[] = {L"flac", L"mp3", L"m4a",
+                                     L"ogg",  L"wav", L"ape"};
+    for (const std::string &quality : chain) {
+        for (const wchar_t *ext : kExts) {
+            const std::wstring path = onlineCachePath(track, quality, ext);
+            WIN32_FILE_ATTRIBUTE_DATA data = {};
+            if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                                       &data) &&
+                (data.nFileSizeHigh > 0 || data.nFileSizeLow > 65536))
+                return path;
+        }
+    }
+    return std::wstring();
+}
+
+void JTApp::pruneOnlineCache()
+{
+    const std::wstring dir =
+        text::joinPath(text::appDataDir(), L"online-cache");
+    struct Entry {
+        std::wstring path;
+        std::uint64_t size = 0;
+        FILETIME modified = {};
+    };
+    std::vector<Entry> entries;
+    std::uint64_t total = 0;
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = ::FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        Entry entry;
+        entry.path = text::joinPath(dir, found.cFileName);
+        entry.size = (std::uint64_t(found.nFileSizeHigh) << 32) |
+                     found.nFileSizeLow;
+        entry.modified = found.ftLastWriteTime;
+        total += entry.size;
+        entries.push_back(std::move(entry));
+    } while (::FindNextFileW(find, &found));
+    ::FindClose(find);
+    constexpr std::uint64_t kCapBytes = 500ull * 1024 * 1024;
+    if (total <= kCapBytes)
+        return;
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry &a, const Entry &b) {
+                  return ::CompareFileTime(&a.modified, &b.modified) < 0;
+              });
+    for (const Entry &entry : entries) {
+        if (total <= kCapBytes)
+            break;
+        if (::DeleteFileW(entry.path.c_str()))
+            total -= entry.size;
+    }
+}
+
+void JTApp::cacheOnlineTrack(const online::OnlineTrack &track,
+                             const std::string &quality,
+                             const std::wstring &url)
+{
+    if (track.songmid.empty() ||
+        (url.rfind(L"https://", 0) != 0 && url.rfind(L"http://", 0) != 0))
+        return;
+    if (!findOnlineCache(track, {quality}).empty())
+        return; // 已缓存
+    std::wstring ext = online::guessExtension(url, std::wstring());
+    if (ext.empty())
+        ext = quality.rfind("flac", 0) == 0 ? L"flac" : L"mp3";
+    const std::wstring path = onlineCachePath(track, quality, ext);
+    // 后台下载整首存本地（播放走直链不等待）；失败静默，下次再试
+    online::fetchBytesAsync(
+        url, 96u << 20,
+        [this, path](bool ok, std::vector<std::uint8_t> bytes,
+                     std::wstring) {
+            if (!ok || bytes.size() < 65536)
+                return;
+            text::ensureDir(text::dirName(path));
+            const std::wstring part = path + L".part";
+            if (!text::writeFileBytes(part, bytes))
+                return;
+            if (::MoveFileExW(part.c_str(), path.c_str(),
+                              MOVEFILE_REPLACE_EXISTING |
+                                  MOVEFILE_WRITE_THROUGH))
+                pruneOnlineCache();
+            else
+                ::DeleteFileW(part.c_str());
+        });
+}
+
 void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
 {
     const auto &track = m_previewTrack;
@@ -6570,6 +6755,20 @@ void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
                                                           : "flac";
     const std::vector<std::string> chain =
         online::qualityFallbackChain(track, requested);
+    if (qualityPos == 0) {
+        // 在线缓存本地：有缓存直接播本地，免取链
+        const std::wstring cached = findOnlineCache(track, chain);
+        if (!cached.empty()) {
+            if (m_controller.playPreview(track, cached)) {
+                m_onlineStatus = L"本地缓存播放：" + track.name + L" - " +
+                                 track.singer;
+                showNotice(m_onlineStatus);
+                invalidate();
+                return;
+            }
+            ::DeleteFileW(cached.c_str()); // 缓存损坏，删掉走在线
+        }
+    }
     if (qualityPos >= static_cast<int>(chain.size())) {
         m_onlineStatus = L"试听失败：所有音质取链都失败，换个音源试试。";
         m_previewIndex = -1;
@@ -6581,9 +6780,11 @@ void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
     const HWND hwnd = m_hwnd;
     m_controller.sourceEngine()->resolveMusicUrl(
         track.platform, chain[size_t(qualityPos)], track.musicInfoJson,
-        [hwnd, generation, index, qualityPos](online::ResolveResult result) {
+        [hwnd, generation, index, qualityPos,
+         quality = chain[size_t(qualityPos)]](online::ResolveResult result) {
             auto *event = new OnlineEvent();
             event->kind = OnlineEvent::PreviewResolved;
+            event->quality = quality;
             event->generation = generation;
             event->index = index;
             event->qualityPos = qualityPos;
@@ -6665,6 +6866,102 @@ void JTApp::startNextDownload()
         });
 }
 
+void JTApp::updateAllSources()
+{
+    if (m_sourceUpdating)
+        return;
+    struct Target {
+        std::wstring path;
+        std::wstring url;
+        std::wstring name;
+    };
+    std::vector<Target> targets;
+    int skipped = 0;
+    for (const auto &source : m_controller.sourceEngine()->sources()) {
+        // 脚本头 @updateUrl 优先，其次 URL 导入时记的链接
+        const std::wstring url =
+            !source.updateUrl.empty() ? source.updateUrl : source.url;
+        if (url.rfind(L"https://", 0) == 0 ||
+            url.rfind(L"http://", 0) == 0)
+            targets.push_back({source.path, url, source.name});
+        else
+            ++skipped;
+    }
+    if (targets.empty()) {
+        showNotice(L"没有可更新的音源（需从 URL 导入或脚本带 @updateUrl）");
+        return;
+    }
+    m_sourceUpdating = true;
+    showNotice(L"正在更新音源（" + std::to_wstring(targets.size()) +
+               L" 个）…");
+    struct State {
+        std::vector<Target> targets;
+        std::size_t index = 0;
+        int updated = 0;
+        int unchanged = 0;
+        int failed = 0;
+        int skipped = 0;
+        std::wstring firstError;
+    };
+    auto state = std::make_shared<State>();
+    state->targets = std::move(targets);
+    state->skipped = skipped;
+    const HWND hwnd = m_hwnd;
+    // 逐个顺序更新：下载 -> 沙箱校验 -> 原子替换，失败保留旧版
+    auto step = std::make_shared<std::function<void()>>();
+    *step = [this, hwnd, state, step] {
+        if (state->index >= state->targets.size()) {
+            auto *event = new OnlineEvent();
+            event->kind = OnlineEvent::SourceUpdateDone;
+            event->ok = state->failed == 0;
+            event->text = L"音源更新完成：更新 " +
+                          std::to_wstring(state->updated) + L" 个，已是最新 " +
+                          std::to_wstring(state->unchanged) + L" 个";
+            if (state->failed > 0)
+                event->text += L"，失败 " +
+                               std::to_wstring(state->failed) + L" 个（" +
+                               state->firstError + L"）";
+            if (state->skipped > 0)
+                event->text += L"，无链接跳过 " +
+                               std::to_wstring(state->skipped) + L" 个";
+            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                                reinterpret_cast<LPARAM>(event)))
+                delete event;
+            return;
+        }
+        const Target target = state->targets[state->index++];
+        online::fetchBytesAsync(
+            target.url, 4u << 20,
+            [this, state, step, target](bool ok,
+                                        std::vector<std::uint8_t> bytes,
+                                        std::wstring error) {
+                if (!ok) {
+                    ++state->failed;
+                    if (state->firstError.empty())
+                        state->firstError = target.name + L" 下载失败";
+                } else {
+                    bool unchanged = false;
+                    std::wstring updateError;
+                    if (m_controller.sourceEngine()->updateSource(
+                            target.path, bytes, &updateError, &unchanged)) {
+                        if (unchanged)
+                            ++state->unchanged;
+                        else
+                            ++state->updated;
+                    } else {
+                        ++state->failed;
+                        if (state->firstError.empty())
+                            state->firstError =
+                                target.name + L" " + updateError;
+                    }
+                }
+                (*step)();
+            });
+    };
+    (*step)();
+    invalidate();
+}
+
 void JTApp::importSourceFromUrl()
 {
     if (m_urlImporting)
@@ -6717,7 +7014,7 @@ void JTApp::importSourceFromUrl()
                 } else {
                     std::wstring importError;
                     if (m_controller.sourceEngine()->importSource(
-                            path, &importError)) {
+                            path, &importError, url)) {
                         event->ok = true;
                         event->text = L"音源导入成功";
                     } else {
@@ -6804,6 +7101,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             m_onlineStatus = L"在线播放：" + track.name + L" - " +
                              track.singer;
             showNotice(m_onlineStatus);
+            cacheOnlineTrack(track, event->quality, event->url);
         } else {
             // 取链失败或直链打不开：降一档音质重试
             resolveAndPlay(event->index, event->qualityPos + 1,
@@ -6882,6 +7180,28 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         if (event->ok) {
             m_controller.playlist()->addPaths(
                 {event->text}, PlaylistModel::onlineListName());
+            // 下载完成顺手入在线缓存，下次试听直接播本地
+            {
+                const std::string quality =
+                    task.chain.empty()
+                        ? std::string("flac")
+                        : task.chain[size_t(std::min(
+                              task.qualityPos,
+                              static_cast<int>(task.chain.size()) - 1))];
+                if (findOnlineCache(task.track, {quality}).empty()) {
+                    std::wstring ext =
+                        online::guessExtension(event->text, std::wstring());
+                    if (ext.empty())
+                        ext = quality.rfind("flac", 0) == 0 ? L"flac"
+                                                            : L"mp3";
+                    const std::wstring cachePath =
+                        onlineCachePath(task.track, quality, ext);
+                    text::ensureDir(text::dirName(cachePath));
+                    if (::CopyFileW(event->text.c_str(), cachePath.c_str(),
+                                    FALSE))
+                        pruneOnlineCache();
+                }
+            }
             const std::string gotQuality =
                 task.chain.empty()
                     ? std::string()
@@ -6919,6 +7239,10 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     }
     case OnlineEvent::SourceImportDone:
         m_urlImporting = false;
+        showNotice(event->text);
+        break;
+    case OnlineEvent::SourceUpdateDone:
+        m_sourceUpdating = false;
         showNotice(event->text);
         break;
     }
@@ -7225,6 +7549,9 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         break;
     case kPanelSourceImportUrlGo:
         importSourceFromUrl();
+        break;
+    case kPanelSourceUpdateAll:
+        updateAllSources();
         break;
     case kPanelOnlinePlatform:
         if (m_onlinePlatform != hit.arg) {
