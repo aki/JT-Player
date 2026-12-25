@@ -116,6 +116,7 @@ private:
     void setError(const std::wstring &msg);
     void releaseStream();
     void updatePosition();
+    bool tryPendingSeek(); // 在线流下载到目标位置后完成拖动 seek
     void handlePlaybackEnd(); // tick() 内处理 BASS 结束同步
     bool openBass(const std::wstring &path);
     bool openFfmpeg(const std::wstring &path, std::wstring &error);
@@ -149,6 +150,8 @@ private:
     TrackTags m_tags;
     std::unique_ptr<FfmpegDecoder> m_decoder;
     bool m_usingFfmpeg = false;
+    bool m_urlStream = false; // 在线试听直链流（可 seek，下载未到时挂起）
+    double m_pendingSeek = -1.0; // >=0：等在线流下载到该秒数再落位
     bool m_ffNeedsRestart = false;
     double m_ffBasePos = 0.0;
     std::atomic<unsigned> m_ffGeneration{0};

@@ -328,14 +328,16 @@ bool PlayerEngine::openUrl(const std::wstring &url,
         m_lossless = m_formatName == L"FLAC" || m_formatName == L"WAV" ||
                      m_formatName == L"APE";
     }
-    // BASS_STREAM_BLOCK：边下边播且可 seek 到已缓冲范围；
+    // 不能带 BASS_STREAM_BLOCK：BASS 文档明确该模式不可 seek，
+    // 试听拖进度会静默失败。无此标志时整首边下边播并保留在内存，
+    // 已下载范围可直接 seek，未下载到的位置由 pending seek 等待落位。
     // 阻塞到拿到足够数据/失败为止（调用方在 UI 线程，取链已异步，
     // 这里通常 1-2 秒；失败返回 false 供上层降音质重试）。
     const HSTREAM stream = BASS_StreamCreateURL(
         url.c_str(), 0,
         // 不带 BASS_STREAM_STATUS：该标志要求 DOWNLOADPROC 接收
         // 服务器状态，这里不用状态回调，传空 proc 有被调用的风险
-        BASS_UNICODE | BASS_SAMPLE_FLOAT | BASS_STREAM_BLOCK,
+        BASS_UNICODE | BASS_SAMPLE_FLOAT,
         nullptr, nullptr);
     if (!stream) {
         setError(L"在线试听打开失败（BASS 错误码 " +
@@ -346,6 +348,7 @@ bool PlayerEngine::openUrl(const std::wstring &url,
     }
     m_stream.store(stream);
     m_usingFfmpeg = false;
+    m_urlStream = true;
     const QWORD len = BASS_ChannelGetLength(stream, BASS_POS_BYTE);
     if (len != static_cast<QWORD>(-1)) {
         const double dur = BASS_ChannelBytes2Seconds(stream, len);
@@ -405,6 +408,14 @@ void PlayerEngine::play()
         m_position = 0.0;
         fire(m_events.onPositionChanged);
     }
+    if (m_pendingSeek >= 0.0) {
+        // 在线流还没下载到拖动位置：先记播放态，等 tick 落位后自动续播，
+        // 不能直接 ChannelPlay，否则会从旧位置出声。
+        setState(State::Playing);
+        m_tickActive = true;
+        tryPendingSeek();
+        return;
+    }
     if (BASS_ChannelPlay(m_stream.load(), FALSE)) {
         setState(State::Playing);
         m_tickActive = true; // 原 QTimer 在此启动
@@ -445,10 +456,13 @@ void PlayerEngine::stop()
         m_ffNeedsRestart = true;
     }
     BASS_ChannelStop(stream);
+    bool resetOk = true;
     if (!m_usingFfmpeg)
-        BASS_ChannelSetPosition(stream, 0, BASS_POS_BYTE);
+        resetOk = BASS_ChannelSetPosition(stream, 0, BASS_POS_BYTE) != FALSE;
     m_tickActive = false;
     m_endPending.store(false);
+    // 在线流回零也可能要等下载落位，下次 play 时由 pending 完成
+    m_pendingSeek = (m_urlStream && !resetOk) ? 0.0 : -1.0;
     m_position = 0.0;
     fire(m_events.onPositionChanged);
     setState(State::Stopped);
@@ -462,6 +476,7 @@ void PlayerEngine::seek(double seconds)
     const double target = std::clamp(seconds, 0.0, m_duration);
     m_endPending.store(false);
     if (m_usingFfmpeg) {
+        m_pendingSeek = -1.0;
         // push stream 不能原地 seek：停解码、换新流、从目标点重新解码
         const bool wasPlaying = playing();
         ++m_ffGeneration;
@@ -484,11 +499,62 @@ void PlayerEngine::seek(double seconds)
             setState(State::Paused);
         return;
     }
-    BASS_ChannelSetPosition(stream,
-                            BASS_ChannelSeconds2Bytes(stream, target),
-                            BASS_POS_BYTE);
-    m_position = target;
+    const QWORD bytes = BASS_ChannelSeconds2Bytes(stream, target);
+    const DWORD mode = BASS_POS_BYTE
+        | (m_urlStream ? BASS_POS_FLUSH : 0);
+    if (bytes != static_cast<QWORD>(-1)
+        && BASS_ChannelSetPosition(stream, bytes, mode)) {
+        m_pendingSeek = -1.0;
+        m_position = target;
+        if (playing())
+            BASS_ChannelPlay(stream, FALSE); // pending 期间被暂停的流续播
+    } else if (m_urlStream) {
+        // 还没下载到目标位置：暂停旧位置出声，UI 先停在目标处，
+        // tick 里反复重试，下载到达后自动落位续播。
+        m_pendingSeek = target;
+        m_position = target;
+        BASS_ChannelPause(stream);
+        m_tickActive = true;
+    } else {
+        m_pendingSeek = -1.0;
+        m_position = positionNow(); // 本地 seek 失败不假报已落位
+    }
     fire(m_events.onPositionChanged);
+}
+
+bool PlayerEngine::tryPendingSeek()
+{
+    const unsigned long stream = m_stream.load();
+    if (!stream || !m_urlStream || m_pendingSeek < 0.0)
+        return false;
+    const double target = m_pendingSeek;
+    const QWORD bytes = BASS_ChannelSeconds2Bytes(stream, target);
+    if (bytes == static_cast<QWORD>(-1)
+        || !BASS_ChannelSetPosition(stream, bytes,
+                                    BASS_POS_BYTE | BASS_POS_FLUSH)) {
+        // 整首已下载完仍落不了位（格式不支持 seek 等）：放弃挂起，
+        // 回到实际位置续播，不让进度永久卡在目标处无声。
+        const QWORD downloaded =
+            BASS_StreamGetFilePosition(stream, BASS_FILEPOS_DOWNLOAD);
+        const QWORD fileEnd =
+            BASS_StreamGetFilePosition(stream, BASS_FILEPOS_END);
+        if (downloaded != static_cast<QWORD>(-1)
+            && fileEnd != static_cast<QWORD>(-1) && fileEnd > 0
+            && downloaded >= fileEnd) {
+            m_pendingSeek = -1.0;
+            m_position = positionNow();
+            if (playing())
+                BASS_ChannelPlay(stream, FALSE);
+            fire(m_events.onPositionChanged);
+        }
+        return false; // 下载还没到，下一 tick 再试
+    }
+    m_pendingSeek = -1.0;
+    m_position = target;
+    if (playing())
+        BASS_ChannelPlay(stream, FALSE);
+    fire(m_events.onPositionChanged);
+    return true;
 }
 
 void PlayerEngine::setVolume(double volume)
@@ -550,6 +616,8 @@ void PlayerEngine::releaseStream()
     if (old)
         BASS_StreamFree(old);
     m_usingFfmpeg = false;
+    m_urlStream = false;
+    m_pendingSeek = -1.0;
     m_ffNeedsRestart = false;
     m_ffBasePos = 0.0;
 }
@@ -569,6 +637,7 @@ void PlayerEngine::tick()
         handlePlaybackEnd();
         return;
     }
+    tryPendingSeek();
     if (m_tickActive)
         updatePosition();
 }
@@ -576,6 +645,7 @@ void PlayerEngine::tick()
 void PlayerEngine::handlePlaybackEnd()
 {
     m_tickActive = false;
+    m_pendingSeek = -1.0;
     m_position = m_duration;
     if (m_usingFfmpeg)
         m_ffNeedsRestart = true;
@@ -712,6 +782,8 @@ std::vector<double> PlayerEngine::getSpectrum(int bands) const
 
 double PlayerEngine::positionNow() const
 {
+    if (m_pendingSeek >= 0.0)
+        return m_pendingSeek; // 等下载落位期间进度停在拖动目标，不弹回
     const unsigned long stream = m_stream.load();
     if (!stream)
         return m_position;
