@@ -156,14 +156,14 @@ void testPlaylist()
     list2.addPaths({L"D:/m/Alpha.mp3", L"D:/m/Beta.mp3", L"D:/m/Alphabet.mp3"});
     list2.setCurrentIndex(2);
     list2.setFilter(L"alpha");
-    CHECK(list2.count() == 4); // 本地行 + 2 首 + 在线行（双根常显）
+    CHECK(list2.count() == 3); // 本地行 + 2 首
     CHECK(list2.isCategoryRow(0));
     CHECK(list2.currentRow() == 2);
     CHECK(list2.sourceIndexAtRow(0) == -1);
     CHECK(list2.sourceIndexAtRow(1) == 0);
     CHECK(list2.firstTrackRow() == 1);
     list2.setFilter(L"");
-    CHECK(list2.count() == 5); // 本地+3 首+在线(空)
+    CHECK(list2.count() == 4); // 本地+3 首
     CHECK(list2.currentRow() == 3);
 
     // 排序 current 跟随
