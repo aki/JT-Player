@@ -606,6 +606,16 @@ void testOnlineSearch()
     std::vector<uint8_t> flacData = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
     flacData.resize(4 + 4 + 34 + 100, 0);
     text::writeFileBytes(flac, flacData);
+    // FLAC 位深解析：24bit 与 16bit（STREAMINFO bps-1 位段）
+    {
+        std::vector<uint8_t> head(42, 0);
+        std::memcpy(head.data(), "fLaC", 4);
+        head[20] = 0x01; head[21] = 0x70; // 23 -> 24bit
+        CHECK(online::flacBitDepthFromBytes(head.data(), head.size()) == 24);
+        head[20] = 0x00; head[21] = 0xF0; // 15 -> 16bit
+        CHECK(online::flacBitDepthFromBytes(head.data(), head.size()) == 16);
+        CHECK(online::flacBitDepthFromBytes(head.data(), 10) == 0);
+    }
     CHECK(online::writeTags(flac, L"晴天", L"周杰伦", L"叶惠美", {}));
     CHECK(text::readFileBytes(flac, bytes) && bytes.size() > flacData.size());
 }

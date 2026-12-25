@@ -159,7 +159,7 @@ private:
     bool m_autoPlayOnOpen = false;
     std::wstring m_uiMode = L"classic";
     std::wstring m_downloadDir; // 空=默认（音乐/JT Player），restore 时填充
-    std::wstring m_downloadQuality = L"flac";
+    std::wstring m_downloadQuality = L"flac24bit"; // 默认最高档：搜索显示 24bit 时下载也先取 24bit
     // 在线试听状态：进入时记下本地曲目/位置/播放态，停止时恢复
     bool m_previewActive = false;
     std::wstring m_previewPlatform;

@@ -61,7 +61,11 @@ struct DownloadResult {
     bool ok = false;
     std::wstring path;  // 最终文件路径（成功时）
     std::wstring error;
+    int bitDepth = 0; // FLAC 实际位深（STREAMINFO），非 FLAC/未知为 0
 };
+
+// FLAC 头部字节解析位深（纯逻辑，供测试）：非 FLAC/截断返回 0。
+int flacBitDepthFromBytes(const std::uint8_t *data, std::size_t size);
 
 // 下载直链到 destDir：文件名「歌手 - 歌名.扩展名」，同名自动加 (1)(2)；
 // 先写 .part 临时文件，成功后改名；完成后写标签（mp3/flac，含封面）。

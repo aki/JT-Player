@@ -562,6 +562,7 @@ private:
     int m_downloadIndex = -1;   // 正在下载的结果序号
     int m_downloadPercent = -1; // -1 未知/取链中
     std::wstring m_downloadName;
+    std::wstring m_downloadQualityLabel; // 当前下载实际取链档位（降档后同步更新）
     // 在线更新状态（设置面板底部状态行）
     bool m_updateBusy = false;
     int m_updatePercent = -1; // 下载进度，-1 非下载阶段

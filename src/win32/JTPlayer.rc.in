@@ -1,4 +1,4 @@
-﻿// JT Player exe 版本资源（W6）：CMake configure_file 按 PROJECT_VERSION
+// JT Player exe 版本资源（W6）：CMake configure_file 按 PROJECT_VERSION
 // 生成 JTPlayer.rc，改版本只改 CMakeLists.txt 的 project() 一处。
 // 应用图标（耳朵声波，ID 1，Explorer/任务栏/托盘共用）：
 // 路径由 CMake configure_file 注入绝对路径，rc 在 build 目录也能找到。
@@ -20,7 +20,7 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "aki"
-            VALUE "FileDescription", "JT Player 静听（Win32 + Direct2D 本地 HiFi 音乐播放器）"
+            VALUE "FileDescription", "JT Player 静听"
             VALUE "FileVersion", "@PROJECT_VERSION@"
             VALUE "InternalName", "JTPlayer"
             VALUE "LegalCopyright", "Copyright (C) aki. 免费分发，禁止收费。"

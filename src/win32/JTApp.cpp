@@ -113,11 +113,21 @@ struct OnlineEvent {
     int index = -1;      // 结果序号
     int qualityPos = 0;  // 降级链位置
     int percent = -1;    // 下载进度
+    int bitDepth = 0;    // 下载完成 FLAC 实际位深
     online::SearchResult search;
     bool ok = false;
     std::wstring url;    // 试听直链
     std::wstring text;   // 错误/提示/下载完成路径
 };
+
+std::wstring qualityLabel(const std::string &q)
+{
+    if (q == "flac24bit") return L"FLAC 24bit";
+    if (q == "flac") return L"FLAC";
+    if (q == "320k") return L"320K";
+    if (q == "128k") return L"128K";
+    return std::wstring(q.begin(), q.end());
+}
 
 // 在线更新后台事件：工作线程 new 后 PostMessage，UI 线程处理并 delete
 struct UpdateEvent {
@@ -4488,13 +4498,23 @@ void JTApp::activateButton(ButtonId id)
     case ButtonId::DeleteSelected:
         deleteSelectedRows();
         break;
-    case ButtonId::ClearPlaylist:
+    case ButtonId::ClearPlaylist: {
+        const int count = m_controller.playlist()->totalCount();
+        if (count > 0) {
+            const std::wstring prompt = L"清空播放列表？共 " +
+                std::to_wstring(count) + L" 首（不删除本地文件）。";
+            if (::MessageBoxW(m_hwnd, prompt.c_str(), L"JT Player",
+                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) !=
+                IDYES)
+                break;
+        }
         m_controller.playlist()->clear();
         m_selectedRows.clear();
         m_focusRow = -1;
         m_anchorRow = -1;
         m_listScrollY = 0.0;
         break;
+    }
     case ButtonId::Gear:
         openPanel(Panel::Settings);
         break;
@@ -5423,7 +5443,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
     }
     // 关于：标题行右侧版本号，下方两行引擎说明
     drawText(L"JT Player " JT_WIDEN(JT_PLAYER_VERSION)
-             L"（Win32 + Direct2D）· 免费分发",
+             L" · 免费分发",
              D2D1::RectF(panel.left + dip(150.0),
                          panel.top + dip(rows.aboutHeader),
                          panel.right - dip(24.0),
@@ -5756,11 +5776,17 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
     if (status.empty()) {
         status = enabled > 0
             ? L"已启用 " + std::to_wstring(enabled) +
-                  L" 个音源，单击选中歌曲，点「试听」播放（不入列表），点「下载」按设置音质保存。"
+                  L" 个音源，下载音质：" +
+                  qualityLabel(text::wideToUtf8(
+                      m_controller.downloadQuality())) +
+                  L"（设置→音源可改，徽章为可用音质）。"
             : L"尚未导入音源：先到「音源管理」导入第三方音源文件。";
     }
     if (m_downloading) {
         status = L"下载中：" + m_downloadName +
+                 (m_downloadQualityLabel.empty()
+                      ? std::wstring()
+                      : L"（" + m_downloadQualityLabel + L"）") +
                  (m_downloadPercent >= 0
                       ? L"  " + std::to_wstring(m_downloadPercent) + L"%"
                       : L"  取链中…");
@@ -6093,23 +6119,17 @@ void JTApp::drawLyricsBackground(const D2D1_RECT_F &rect)
     ensureLyricsBgBitmap();
     fillRect(rect, m_theme.colors.panelAlt);
     if (m_bgBitmap) {
+        // 自定义图不裁剪：等比完整放入（contain），空余处留面板底色
         const D2D1_SIZE_F bmp = m_bgBitmap->GetSize();
-        const float targetRatio =
-            rectWidth(rect) / std::max(1.0f, rectHeight(rect));
-        const float sourceRatio = bmp.width / std::max(1.0f, bmp.height);
-        D2D1_RECT_F source = D2D1::RectF(0.0f, 0.0f, bmp.width, bmp.height);
-        if (sourceRatio > targetRatio) {
-            const float w = bmp.height * targetRatio;
-            source.left = (bmp.width - w) * 0.5f;
-            source.right = source.left + w;
-        } else if (sourceRatio < targetRatio) {
-            const float h = bmp.width / std::max(0.01f, targetRatio);
-            source.top = (bmp.height - h) * 0.5f;
-            source.bottom = source.top + h;
-        }
-        m_renderTarget->DrawBitmap(m_bgBitmap.Get(), rect, 1.0f,
-                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                   source);
+        const float scale =
+            std::min(rectWidth(rect) / std::max(1.0f, bmp.width),
+                     rectHeight(rect) / std::max(1.0f, bmp.height));
+        const float w = bmp.width * scale, h = bmp.height * scale;
+        const float x = rect.left + (rectWidth(rect) - w) * 0.5f;
+        const float y = rect.top + (rectHeight(rect) - h) * 0.5f;
+        m_renderTarget->DrawBitmap(
+            m_bgBitmap.Get(), D2D1::RectF(x, y, x + w, y + h), 1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     fillRect(rect, m_theme.colors.bg, 0.72f); // 同封面背景压暗保歌词可读
 }
@@ -6243,6 +6263,9 @@ void JTApp::startNextDownload()
     DownloadTask &task = m_downloadQueue.front();
     m_downloadIndex = task.resultIndex;
     m_downloadName = task.track.name;
+    m_downloadQualityLabel =
+        task.chain.empty() ? std::wstring()
+                           : qualityLabel(task.chain[size_t(task.qualityPos)]);
     const HWND hwnd = m_hwnd;
     const int qualityPos = task.qualityPos;
     m_controller.sourceEngine()->resolveMusicUrl(
@@ -6410,7 +6433,13 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         if (!event->ok && event->url.empty()) {
             // 取链失败：降音质重试，链尽则放弃本首
             if (task.qualityPos + 1 < static_cast<int>(task.chain.size())) {
+                const std::wstring from =
+                    qualityLabel(task.chain[size_t(task.qualityPos)]);
                 ++task.qualityPos;
+                m_onlineStatus = from + L" 取链失败，降为 " +
+                                 qualityLabel(task.chain[size_t(task.qualityPos)]) +
+                                 L" 下载：" + task.track.name;
+                showNotice(m_onlineStatus);
                 m_downloading = false;
                 startNextDownload();
             } else {
@@ -6442,6 +6471,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                     auto *done = new OnlineEvent();
                     done->kind = OnlineEvent::DownloadDone;
                     done->ok = result.ok;
+                    done->bitDepth = result.bitDepth;
                     done->text = result.ok ? result.path : result.error;
                     done->url = L"done"; // 标记下载阶段完成
                     if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
@@ -6453,8 +6483,31 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         // 下载阶段完成
         if (event->ok) {
             m_controller.playlist()->addPaths({event->text});
-            showNotice(L"下载完成，已加入播放列表");
-            m_onlineStatus = L"下载完成：" + event->text;
+            const std::string gotQuality =
+                task.chain.empty()
+                    ? std::string()
+                    : task.chain[size_t(std::min(
+                          task.qualityPos,
+                          static_cast<int>(task.chain.size()) - 1))];
+            if (gotQuality == "flac24bit" && event->bitDepth > 0 &&
+                event->bitDepth < 24) {
+                // 请求 24bit 但音源实际返回低位深：明示，不冒充 24bit
+                m_onlineStatus = L"下载完成，但音源返回 " +
+                                 std::to_wstring(event->bitDepth) +
+                                 L"bit（非 24bit）：" + event->text;
+                showNotice(L"音源返回 " +
+                           std::to_wstring(event->bitDepth) +
+                           L"bit，非 24bit，换个音源试试");
+            } else {
+                showNotice(L"下载完成，已加入播放列表");
+                m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality) +
+                                 (event->bitDepth > 0
+                                      ? L" · " +
+                                            std::to_wstring(event->bitDepth) +
+                                            L"bit"
+                                      : std::wstring()) +
+                                 L"）：" + event->text;
+            }
         } else {
             showNotice(L"下载失败：" + event->text);
         }

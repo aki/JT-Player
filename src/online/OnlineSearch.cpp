@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <thread>
 #include <utility>
 
@@ -759,6 +760,33 @@ std::wstring guessExtension(const std::wstring &url,
     return std::wstring();
 }
 
+int flacBitDepthFromBytes(const std::uint8_t *data, std::size_t size)
+{
+    // fLaC + 首块头(4) + STREAMINFO(34)；位深-1 在 STREAMINFO 第 23..27 bit，
+    // 即文件字节 20 的最低位 + 字节 21 的高 4 位。
+    if (!data || size < 42 || std::memcmp(data, "fLaC", 4) != 0)
+        return 0;
+    if ((data[4] & 0x7F) != 0) // 首块必须是 STREAMINFO
+        return 0;
+    const int bpsMinus1 = ((data[20] & 0x01) << 4) | (data[21] >> 4);
+    return bpsMinus1 + 1;
+}
+
+namespace {
+int flacBitDepthOfFile(const std::wstring &path)
+{
+#ifdef _WIN32
+    std::ifstream in(path, std::ios::binary);
+#else
+    std::ifstream in(text::wideToUtf8(path), std::ios::binary);
+#endif
+    std::uint8_t head[42] = {};
+    if (!in.read(reinterpret_cast<char *>(head), sizeof(head)))
+        return 0;
+    return flacBitDepthFromBytes(head, sizeof(head));
+}
+} // namespace
+
 void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                    const std::wstring &destDir,
                    std::function<void(std::int64_t, std::int64_t)> progress,
@@ -870,6 +898,7 @@ void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                 cover = img.body;
         }
         writeTags(finalPath, track.name, track.singer, track.albumName, cover);
+        result.bitDepth = flacBitDepthOfFile(finalPath);
         result.ok = true;
         result.path = finalPath;
         if (callback)
