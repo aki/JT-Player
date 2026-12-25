@@ -4124,7 +4124,7 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
     return nullptr;
 }
 
-int JTApp::pinnedRootRow(bool online) const
+int JTApp::pinnedRootRow(bool online)
 {
     PlaylistModel *playlist = m_controller.playlist();
     const std::wstring &name = online ? PlaylistModel::onlineListName()
@@ -4138,13 +4138,13 @@ int JTApp::pinnedRootRow(bool online) const
     return -1;
 }
 
-bool JTApp::isPinnedRootRow(int row) const
+bool JTApp::isPinnedRootRow(int row)
 {
     return row >= 0 && (row == pinnedRootRow(false)
                         || row == pinnedRootRow(true));
 }
 
-int JTApp::displayRowCount() const
+int JTApp::displayRowCount()
 {
     int pinned = 0;
     if (pinnedRootRow(false) >= 0)
@@ -4154,7 +4154,7 @@ int JTApp::displayRowCount() const
     return std::max(0, m_controller.playlist()->count() - pinned);
 }
 
-int JTApp::displayIndexOfRow(int row) const
+int JTApp::displayIndexOfRow(int row)
 {
     if (row < 0 || isPinnedRootRow(row))
         return -1;
@@ -4165,7 +4165,7 @@ int JTApp::displayIndexOfRow(int row) const
     return display;
 }
 
-int JTApp::rowAtDisplayIndex(int display) const
+int JTApp::rowAtDisplayIndex(int display)
 {
     if (display < 0)
         return -1;

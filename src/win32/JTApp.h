@@ -402,11 +402,11 @@ private:
     int listRowAt(float x, float y);
     // 双根常显：本地/在线根列表吸顶占列表顶部两行，内容在其下滚动；
     // 根行不在滚动区重复出现，display 索引 = 去掉双根后的行序
-    int pinnedRootRow(bool online) const;
-    bool isPinnedRootRow(int row) const;
-    int displayRowCount() const;
-    int displayIndexOfRow(int row) const; // 双根行返回 -1
-    int rowAtDisplayIndex(int display) const;
+    int pinnedRootRow(bool online);
+    bool isPinnedRootRow(int row);
+    int displayRowCount();
+    int displayIndexOfRow(int row); // 双根行返回 -1
+    int rowAtDisplayIndex(int display);
     void activateButton(ButtonId id);
     void selectRow(int row, bool ctrl, bool shift, bool ensureVisible = true);
     void ensureRowVisible(int row);
