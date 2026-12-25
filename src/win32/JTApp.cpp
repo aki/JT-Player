@@ -416,6 +416,22 @@ int JTApp::run(HINSTANCE instance, int showCmd)
             static_cast<LONG_PTR>(
                 reinterpret_cast<INT_PTR>(&JTApp::dcompHostProc)));
     }
+    // 输入框边框由自绘圆角框负责：去掉 EDIT 自带边框/客户区边缘，
+    // 否则系统在 EDIT 窗口四边画一圈亮线，与自绘背景错位漏光。
+    auto stripEditBorder = [](HWND edit) {
+        if (!edit)
+            return;
+        LONG_PTR style = ::GetWindowLongPtrW(edit, GWL_STYLE);
+        ::SetWindowLongPtrW(edit, GWL_STYLE, style & ~WS_BORDER);
+        LONG_PTR exStyle = ::GetWindowLongPtrW(edit, GWL_EXSTYLE);
+        ::SetWindowLongPtrW(edit, GWL_EXSTYLE,
+                            exStyle & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+        ::SetWindowPos(edit, nullptr, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                           SWP_FRAMECHANGED);
+        ::SendMessageW(edit, EM_SETMARGINS,
+                       EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    };
     m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
@@ -433,6 +449,7 @@ int JTApp::run(HINSTANCE instance, int showCmd)
                     reinterpret_cast<INT_PTR>(&JTApp::searchEditProc)))));
         ::SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"搜索歌曲 / 歌手"));
+        stripEditBorder(m_searchEdit);
     }
     // 面板输入框：在在线搜索关键词与音源 URL 导入共用，默认隐藏
     m_panelEdit = ::CreateWindowExW(
@@ -449,6 +466,7 @@ int JTApp::run(HINSTANCE instance, int showCmd)
             m_panelEdit, GWLP_WNDPROC,
             static_cast<LONG_PTR>(
                 reinterpret_cast<INT_PTR>(&JTApp::searchEditProc)));
+        stripEditBorder(m_panelEdit);
     }
     layoutSearchEdit();
     ::DragAcceptFiles(m_hwnd, TRUE);
@@ -559,6 +577,23 @@ LRESULT CALLBACK JTApp::dcompHostProc(HWND hwnd, UINT msg, WPARAM wp,
 
 LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    // 输入框取消右键菜单（只限 EDIT 本体，列表等右键菜单保留）；
+    // 右键按下/抬起一并吞掉，不影响左键定位拖选与键盘快捷键。
+    if (msg == WM_CONTEXTMENU || msg == WM_RBUTTONDOWN ||
+        msg == WM_RBUTTONUP)
+        return 0;
+    // 非客户区不画系统边框亮线（边框由自绘圆角框负责）
+    if (msg == WM_NCPAINT)
+        return 0;
+    // Ctrl+A 全选（所有 EDIT 一致）；Ctrl+C/V/X/Z 走默认过程，
+    // IME 组字时 wp 为 VK_PROCESSKEY 不会误触发。
+    if (msg == WM_KEYDOWN && wp == 'A' &&
+        (::GetKeyState(VK_CONTROL) & 0x8000)) {
+        ::SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == 1) // Ctrl+A 的字符消息，吞掉防蜂鸣
+        return 0;
     if (msg == WM_NCDESTROY && m_searchEditOldProc) {
         // 恢复原窗口过程，避免 EDIT 销毁后残留子类化指针。
         WNDPROC oldProc = m_searchEditOldProc;
@@ -989,6 +1024,11 @@ JTApp::Layout JTApp::computeLayout() const
                                 layout.listButtons.top - spacing - searchH,
                                 layout.left.right - pad,
                                 layout.listButtons.top - spacing);
+    // 搜索框背景吸附整数像素，与 EDIT 窗口对齐防边框漏光
+    layout.search.left = std::floor(layout.search.left);
+    layout.search.top = std::floor(layout.search.top);
+    layout.search.right = std::ceil(layout.search.right);
+    layout.search.bottom = std::ceil(layout.search.bottom);
     // 播放列表占满左侧（标题行到搜索框之间），不再放频谱。
     layout.list = D2D1::RectF(layout.left.left + pad, y,
                               layout.left.right - pad,
@@ -1525,10 +1565,12 @@ void JTApp::layoutSearchEdit()
     if (catModeActive())
         ::ShowWindow(m_searchEdit, SW_HIDE); // 猫形无列表搜索框
     const D2D1_RECT_F r = searchEditRect(m_layout);
-    const int x = static_cast<int>(r.left);
-    const int y = static_cast<int>(r.top);
-    const int w = static_cast<int>(rectWidth(r));
-    const int h = static_cast<int>(rectHeight(r));
+    // 四边分别四舍五入到整数像素，与自绘背景框对齐；
+    // 截断取整会让右/下边缘差一像素漏光。
+    const int x = static_cast<int>(std::lround(r.left));
+    const int y = static_cast<int>(std::lround(r.top));
+    const int w = static_cast<int>(std::lround(r.right)) - x;
+    const int h = static_cast<int>(std::lround(r.bottom)) - y;
     RECT cur = {};
     ::GetWindowRect(m_searchEdit, &cur);
     ::MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT *>(&cur), 2);
@@ -1584,13 +1626,16 @@ D2D1_RECT_F JTApp::panelEditRect() const
     const D2D1_RECT_F panel = panelRect();
     if (m_panel == Panel::OnlineSearch) {
         // 关键词框：平台页签下方，右侧留搜索按钮
+        // 与自绘背景框（left+24..right-176, top+96..138）四边
+        // 均匀内缩 8/7dip：旧右边缘与背景框齐平，EDIT 矩形窗
+        // 盖住右侧圆角边框并与背景错位。
         return D2D1::RectF(panel.left + dip(32.0), panel.top + dip(103.0),
-                           panel.right - dip(176.0), panel.top + dip(131.0));
+                           panel.right - dip(184.0), panel.top + dip(131.0));
     }
     if (m_panel == Panel::Settings && m_settingsTab == 1 && m_urlImportMode) {
         // URL 框：导入按钮行下方，右侧留「下载并导入」按钮
         return D2D1::RectF(panel.left + dip(32.0), panel.top + dip(151.0),
-                           panel.right - dip(196.0), panel.top + dip(179.0));
+                           panel.right - dip(204.0), panel.top + dip(179.0));
     }
     return D2D1::RectF(0, 0, 0, 0);
 }
@@ -1604,9 +1649,11 @@ void JTApp::layoutPanelEdit()
         ::ShowWindow(m_panelEdit, SW_HIDE);
         return;
     }
-    ::MoveWindow(m_panelEdit, static_cast<int>(r.left),
-                 static_cast<int>(r.top), static_cast<int>(rectWidth(r)),
-                 static_cast<int>(rectHeight(r)), FALSE);
+    const int x = static_cast<int>(std::lround(r.left));
+    const int y = static_cast<int>(std::lround(r.top));
+    ::MoveWindow(m_panelEdit, x, y,
+                 static_cast<int>(std::lround(r.right)) - x,
+                 static_cast<int>(std::lround(r.bottom)) - y, FALSE);
     ::ShowWindow(m_panelEdit, SW_SHOW);
     ::RedrawWindow(m_panelEdit, nullptr, nullptr,
                    RDW_INVALIDATE | RDW_UPDATENOW);
@@ -3776,8 +3823,12 @@ void JTApp::onPaint()
                         D2D1::RectF(0.0f, 0.0f, size.width, size.height),
                         &full)) &&
                     SUCCEEDED(m_d2dFactory->CreateRectangleGeometry(
-                        D2D1::RectF(edit.left - 1.0f, edit.top - 1.0f,
-                                    edit.right + 1.0f, edit.bottom + 1.0f),
+                        // 剪裁孔与 EDIT 整数像素矩形严丝合缝：
+                        // 外扩 1px 会在输入框四周留一圈面板底色线
+                        D2D1::RectF(std::floor(edit.left),
+                                    std::floor(edit.top),
+                                    std::ceil(edit.right),
+                                    std::ceil(edit.bottom)),
                         &hole)) &&
                     SUCCEEDED(m_d2dFactory->CreatePathGeometry(&combined))) {
                     Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
@@ -4328,9 +4379,15 @@ D2D1_RECT_F JTApp::overlayRect() const
         wantW, std::max(dip(320.0), rectWidth(client) - dip(32.0)));
     const float height = std::min(
         wantH, std::max(dip(200.0), rectHeight(client) - dip(32.0)));
-    const float left = client.left + (rectWidth(client) - width) * 0.5f;
-    const float top = client.top + (rectHeight(client) - height) * 0.5f;
-    return D2D1::RectF(left, top, left + width, top + height);
+    // 面板矩形吸附整数像素：居中计算常带 .5 小数，D2D 边框按
+    // 小数坐标抗锯齿会上下明暗不均，EDIT 窗口又按整数定位，
+    // 两者差一像素就是输入框顶部漏光亮线。
+    const float left =
+        std::floor(client.left + (rectWidth(client) - width) * 0.5f);
+    const float top =
+        std::floor(client.top + (rectHeight(client) - height) * 0.5f);
+    return D2D1::RectF(left, top, left + std::round(width),
+                       top + std::round(height));
 }
 
 std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
