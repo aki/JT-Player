@@ -409,6 +409,8 @@ void testAppController()
         app.setLyricsOffsetMs(-500);
         app.setOnlineLyricsEnabled(false);
         app.setAutoPlayOnOpen(true);
+        app.setLyricsCoverBg(false);
+        app.setLyricsBgDir(L"D:/bg-images");
         app.setUiMode(L"cat");
         app.setUiMode(L"bogus"); // 非法值忽略
         CHECK(app.uiMode() == L"cat");
@@ -427,6 +429,8 @@ void testAppController()
     CHECK(restored.lyricsOffsetMs() == -500);
     CHECK(!restored.onlineLyricsEnabled());
     CHECK(restored.autoPlayOnOpen()); // 打开播放落盘恢复
+    CHECK(!restored.lyricsCoverBg()); // 背景封面开关落盘恢复
+    CHECK(restored.lyricsBgDir() == L"D:/bg-images");
     CHECK(restored.uiMode() == L"cat"); // 界面模式落盘恢复
 }
 
