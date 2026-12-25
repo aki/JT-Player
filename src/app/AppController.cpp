@@ -83,7 +83,10 @@ AppController::AppController()
             m_events.onCurrentChanged();
     };
     playerEvents.onPositionChanged = [this] { applyLyricsPosition(); };
-    playerEvents.onVolumeChanged = [this] { saveState(); };
+    playerEvents.onOpenFinished = [this](std::uint64_t id, bool ok) {
+        onOpenFinished(id, ok);
+    };
+    playerEvents.onVolumeChanged = [this] { scheduleSaveDebounce(); };
     // 拖 EQ 滑杆频繁，防抖落盘
     playerEvents.onEqChanged = [this] { scheduleSaveDebounce(); };
     m_player.setEvents(std::move(playerEvents));
@@ -120,12 +123,69 @@ AppController::AppController()
     m_onlineLyrics.setEvents(std::move(onlineEvents));
 
     // 音源列表变化（导入/启停/排序/删除）落盘
-    m_sourceEngine.setChangedCallback([this] { saveState(); });
+    m_sourceEngine.setChangedCallback([this] { scheduleSaveDebounce(); });
+    m_lyricsThread = std::thread([this] { lyricsWorkerLoop(); });
+}
+
+void AppController::lyricsWorkerLoop()
+{
+    for (;;) {
+        std::optional<LyricsJob> job =
+            m_lyricsQueue.popWait(std::chrono::milliseconds(200));
+        if (!job) {
+            if (m_lyricsQueue.closed())
+                break;
+            continue;
+        }
+        LyricsResult result;
+        result.seq = job->seq;
+        result.embedded = job->embedded;
+        result.title = job->title;
+        result.artist = job->artist;
+        result.hasLocal = LyricsModel::readLocalLyricsText(
+            job->path, result.localText);
+        std::lock_guard<std::mutex> lock(m_localLyricsMutex);
+        m_pendingLocalLyrics = std::move(result);
+    }
+}
+
+void AppController::drainPendingLocalLyrics()
+{
+    std::optional<LyricsResult> result;
+    {
+        std::lock_guard<std::mutex> lock(m_localLyricsMutex);
+        result = std::move(m_pendingLocalLyrics);
+        m_pendingLocalLyrics.reset();
+    }
+    if (!result || result->seq != m_onlineSeq.load(std::memory_order_acquire))
+        return; // 已切歌，旧结果丢弃
+    if (result->hasLocal
+        && m_lyrics.loadFromText(result->localText, L"本地歌词 · .lrc")) {
+        applyLyricsPosition();
+        return;
+    }
+    if (!text::trim(result->embedded).empty()
+        && m_lyrics.loadFromText(result->embedded, L"内嵌歌词")) {
+        applyLyricsPosition();
+        return;
+    }
+    m_lyrics.clear();
+    if (m_onlineLyricsEnabled) {
+        m_lyrics.setStatusLabel(L"搜索歌词…");
+        m_onlineLyrics.fetch(result->title, result->artist);
+    } else {
+        m_lyrics.setStatusLabel(L"在线歌词已关闭");
+    }
+    applyLyricsPosition();
 }
 
 AppController::~AppController()
 {
-    // 先停在线歌词线程，后台回调不再触碰本对象成员；再存断点
+    // 有序关闭：本地歌词队列 -> 在线歌词线程 -> 存断点；
+    // 播放线程随 m_player 析构关队列并 join
+    m_lyricsQueue.close();
+    if (m_lyricsThread.joinable())
+        m_lyricsThread.join();
     m_onlineLyrics.shutdown();
     saveState();
 }
@@ -135,6 +195,7 @@ void AppController::tick()
     m_player.tick(); // 引擎位置更新/结束检测（可能同步触发上面接的事件）
     if (m_tagUpdatesPending.exchange(false, std::memory_order_acquire))
         m_playlist.processPendingTagUpdates(); // 后台标签结果回填
+    drainPendingLocalLyrics();
     drainPendingOnlineLyrics();
     { // 试听封面后台结果填入（序号防串曲）
         std::optional<std::vector<std::uint8_t>> cover;
@@ -154,8 +215,11 @@ void AppController::tick()
     applyLyricsPosition();
 
     const auto now = std::chrono::steady_clock::now();
-    if (m_savePending && now >= m_saveDeadline) {
-        m_savePending = false;
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now.time_since_epoch())
+                           .count();
+    if (m_savePending.load() && nowMs >= m_saveDeadlineMs.load()) {
+        m_savePending.store(false);
         saveState();
     }
     // 播放中每 5 秒存一次断点，崩溃/强退也不丢太多（Qt 版 m_saveTimer）
@@ -168,10 +232,15 @@ void AppController::tick()
 
 void AppController::scheduleSaveDebounce() const
 {
-    // 每次触发重新计时（同 QTimer::start 重启单次定时器）
-    m_savePending = true;
-    m_saveDeadline =
+    // 可从任意线程调用（音源 worker 回调）：只置原子标志，
+    // tick 在 UI 线程到期落盘，避免 worker 直接写状态文件竞态
+    const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    m_saveDeadlineMs.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline.time_since_epoch())
+            .count());
+    m_savePending.store(true);
 }
 
 void AppController::drainPendingOnlineLyrics()
@@ -276,21 +345,14 @@ void AppController::loadLyricsForCurrent()
         applyLyricsPosition();
         return;
     }
-    const bool local = m_lyrics.loadForTrack(m_player.currentPath());
-    if (!local) {
-        const std::wstring embedded = m_player.embeddedLyrics();
-        const bool hasEmbedded = !text::trim(embedded).empty()
-            && m_lyrics.loadFromText(embedded, L"内嵌歌词");
-        if (!hasEmbedded) {
-            m_lyrics.clear();
-            if (m_onlineLyricsEnabled) {
-                m_lyrics.setStatusLabel(L"搜索歌词…");
-                m_onlineLyrics.fetch(currentTitle(), currentArtist());
-            } else {
-                m_lyrics.setStatusLabel(L"在线歌词已关闭");
-            }
-        }
-    }
+    // 本地 .lrc 读取走专用线程，结果 tick 里按 本地>内嵌>在线 决策
+    LyricsJob job;
+    job.seq = m_onlineSeq.load(std::memory_order_acquire);
+    job.path = m_player.currentPath();
+    job.embedded = m_player.embeddedLyrics();
+    job.title = currentTitle();
+    job.artist = currentArtist();
+    m_lyricsQueue.push(std::move(job));
     applyLyricsPosition();
 }
 
@@ -475,14 +537,13 @@ bool AppController::playPreview(const online::OnlineTrack &track,
     // url 为本地缓存文件路径时直接播本地（在线缓存），否则直链流播
     const bool isHttp = url.rfind(L"http://", 0) == 0 ||
                         url.rfind(L"https://", 0) == 0;
-    const bool ok = isHttp
+    // 打开在播放线程异步执行；失败经 onPreviewOpenFailed 通知上层
+    // 降音质重试（保持试听标记，上层放弃时调 stopPreview）
+    m_pendingOpen = PendingOpen::Preview;
+    m_pendingOpenId = isHttp
         ? m_player.openUrl(url, track.name, track.singer,
                            track.albumName, track.intervalSec)
         : m_player.openPath(url, true);
-    if (!ok) {
-        // 打开失败：保持试听标记等上层降音质重试；上层放弃时调 stopPreview
-        return false;
-    }
     // 封面后台抓取，tick 里填入
     const int seq = m_coverSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (!track.imgUrl.empty()) {
@@ -511,16 +572,32 @@ void AppController::stopPreview()
     const Track t = m_playlist.trackAt(m_savedLocalIndex);
     if (!t.path.empty()) {
         m_playlist.setCurrentIndex(m_savedLocalIndex);
-        if (m_player.openPath(t.path, m_savedLocalPlaying) &&
-            m_savedLocalPosition > 0.0 &&
-            m_savedLocalPosition < m_player.duration())
-            m_player.seek(m_savedLocalPosition);
+        m_pendingOpen = PendingOpen::RestoreLocal;
+        m_pendingOpenSeek = m_savedLocalPosition;
+        m_pendingOpenId = m_player.openPath(t.path, m_savedLocalPlaying);
     } else {
         m_player.stop();
         m_lyrics.clear();
     }
     if (m_events.onCurrentChanged)
         m_events.onCurrentChanged();
+}
+
+void AppController::onOpenFinished(std::uint64_t id, bool ok)
+{
+    if (id != m_pendingOpenId || m_pendingOpen == PendingOpen::None)
+        return; // 已被更新的打开取代
+    const PendingOpen kind = m_pendingOpen;
+    const double seekPos = m_pendingOpenSeek;
+    m_pendingOpen = PendingOpen::None;
+    if (kind == PendingOpen::Preview) {
+        if (!ok && m_events.onPreviewOpenFailed)
+            m_events.onPreviewOpenFailed();
+        return;
+    }
+    // 恢复本地/断点：打开成功且位置在时长内才 seek（命令队列保证顺序）
+    if (ok && seekPos > 0.0 && seekPos < m_player.duration())
+        m_player.seek(seekPos);
 }
 
 void AppController::playAtIndex(int sourceIndex)
@@ -542,6 +619,7 @@ void AppController::playAtIndex(int sourceIndex)
         }
     }
     m_previewActive = false; // 手动播本地曲目即退出试听（不恢复）
+    m_pendingOpen = PendingOpen::None;
     m_coverSeq.fetch_add(1, std::memory_order_acq_rel);
     m_playlist.setCurrentIndex(sourceIndex);
     m_player.openPath(t.path, true);
@@ -789,11 +867,9 @@ void AppController::restoreState()
     const Track t = m_playlist.trackAt(cur);
     const std::wstring savedPath = stringField(root, L"currentPath");
     if (!t.path.empty() && t.path == savedPath) {
-        if (m_player.openPath(t.path, m_autoPlayOnOpen)) {
-            const double pos = numberField(root, L"position", 0.0);
-            if (pos > 0.0 && pos < m_player.duration())
-                m_player.seek(pos);
-        }
+        m_pendingOpen = PendingOpen::RestoreState;
+        m_pendingOpenSeek = numberField(root, L"position", 0.0);
+        m_pendingOpenId = m_player.openPath(t.path, m_autoPlayOnOpen);
     }
     m_restoring = false;
     if (m_events.onCurrentChanged)

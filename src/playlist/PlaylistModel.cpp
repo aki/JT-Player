@@ -25,152 +25,9 @@
 namespace fs = std::filesystem;
 
 PlaylistModel::PlaylistModel()
-    : m_storagePath(text::appDataDir() + L"/playlist.json"),
-      m_lists{localListName()}
+    : m_storagePath(text::appDataDir() + L"/playlist.json")
 {
-    rebuildVisible(); // 空列表也显示本地列表一行
-}
-
-const std::wstring &PlaylistModel::localListName()
-{
-    static const std::wstring name = L"本地列表";
-    return name;
-}
-
-const std::wstring &PlaylistModel::onlineListName()
-{
-    static const std::wstring name = L"在线列表";
-    return name;
-}
-
-bool PlaylistModel::isDefaultList(const std::wstring &name) const
-{
-    return name == localListName();
-}
-
-namespace {
-// 列表路径层级：本地列表=0，本地列表/摇滚=1
-int listDepth(const std::wstring &path)
-{
-    return int(std::count(path.begin(), path.end(), L'/'));
-}
-bool isUnderList(const std::wstring &path, const std::wstring &parent)
-{
-    return path == parent
-        || (path.size() > parent.size()
-            && path.compare(0, parent.size(), parent) == 0
-            && path[parent.size()] == L'/');
-}
-std::wstring cleanListName(std::wstring name)
-{
-    name = text::trim(name);
-    for (wchar_t &c : name)
-        if (c == L'/')
-            c = L'／'; // 名字里的 / 是层级分隔符，换全角防误分级
-    return text::trim(name);
-}
-} // namespace
-
-bool PlaylistModel::addList(const std::wstring &name)
-{
-    const std::wstring clean = cleanListName(name);
-    if (clean.empty()
-        || std::find(m_lists.begin(), m_lists.end(), clean) != m_lists.end())
-        return false;
-    m_lists.push_back(clean);
-    rebuildVisible();
-    fireCount();
-    fireTracks(); // 防抖落盘
-    return true;
-}
-
-bool PlaylistModel::addSubList(const std::wstring &parent,
-                               const std::wstring &name)
-{
-    const std::wstring clean = cleanListName(name);
-    if (clean.empty()
-        || std::find(m_lists.begin(), m_lists.end(), parent) == m_lists.end())
-        return false;
-    const std::wstring path = parent + L"/" + clean;
-    if (std::find(m_lists.begin(), m_lists.end(), path) != m_lists.end())
-        return false;
-    // 插到父列表子树末尾，保持树状顺序
-    size_t pos = 0;
-    while (pos < m_lists.size() && !isUnderList(m_lists[pos], parent))
-        ++pos;
-    while (pos < m_lists.size() && isUnderList(m_lists[pos], parent))
-        ++pos;
-    m_lists.insert(m_lists.begin() + int(pos), path);
-    m_collapsed.erase(parent); // 加了子列表就展开父级看得见
-    rebuildVisible();
-    fireCount();
-    fireTracks();
-    return true;
-}
-
-bool PlaylistModel::removeList(const std::wstring &name)
-{
-    if (isDefaultList(name)
-        || std::find(m_lists.begin(), m_lists.end(), name) == m_lists.end())
-        return false;
-    // 删列表+子列表+其中曲目（只移出列表，不动磁盘文件）
-    std::vector<int> drop;
-    for (int i = 0; i < int(m_tracks.size()); ++i)
-        if (isUnderList(m_tracks[size_t(i)].category, name))
-            drop.push_back(i);
-    m_lists.erase(std::remove_if(m_lists.begin(), m_lists.end(),
-                                 [&](const std::wstring &l) {
-                                     return isUnderList(l, name);
-                                 }),
-                  m_lists.end());
-    for (auto it = m_collapsed.begin(); it != m_collapsed.end();) {
-        it = isUnderList(*it, name) ? m_collapsed.erase(it) : std::next(it);
-    }
-    if (!drop.empty()) {
-        // 复用删除逻辑（会 rebuild+通知）；先摘掉再删曲目避免分类残留
-        removeSourceIndices(drop);
-    } else {
-        rebuildVisible();
-        fireCount();
-        fireTracks();
-    }
-    return true;
-}
-
-// 归一化目标列表：空=本地列表；不存在则建（含祖先级），返回完整路径
-std::wstring PlaylistModel::normalizeCategory(const std::wstring &category)
-{
-    std::wstring cat = text::trim(category);
-    // 在线列表已取消：旧调用/旧数据里的在线分类一律归本地列表
-    if (cat.empty() || isUnderList(cat, onlineListName()))
-        cat = localListName();
-    // 逐级确保存在：本地列表/摇滚/经典 缺哪级补哪级
-    size_t pos = 0;
-    while (true) {
-        const size_t slash = cat.find(L'/', pos);
-        const std::wstring level =
-            cat.substr(0, slash == std::wstring::npos ? cat.size() : slash);
-        if (std::find(m_lists.begin(), m_lists.end(), level)
-            == m_lists.end()) {
-            if (slash == std::wstring::npos && pos == 0) {
-                m_lists.push_back(level);
-            } else {
-                // 插到父级子树末尾
-                const std::wstring parent =
-                    level.substr(0, level.find_last_of(L'/'));
-                size_t at = 0;
-                while (at < m_lists.size() && !isUnderList(m_lists[at], parent))
-                    ++at;
-                while (at < m_lists.size() && isUnderList(m_lists[at], parent))
-                    ++at;
-                m_lists.insert(m_lists.begin() + int(at), level);
-            }
-        }
-        if (slash == std::wstring::npos)
-            break;
-        pos = slash + 1;
-    }
-    return cat;
+    rebuildVisible(); // 无根行：空播放列表就是空
 }
 
 PlaylistModel::~PlaylistModel()
@@ -261,50 +118,10 @@ void PlaylistModel::updateTrackTags(const std::wstring &path,
 int PlaylistModel::currentRow() const
 {
     for (int i = 0; i < int(m_rows.size()); ++i) {
-        if (!m_rows[size_t(i)].isCategory
-            && m_rows[size_t(i)].sourceIndex == m_current)
+        if (m_rows[size_t(i)].sourceIndex == m_current)
             return i;
     }
-    // 当前曲所在分类收起时定位到分类行（展开后即见当前曲）
-    if (m_current >= 0 && m_current < int(m_tracks.size())
-        && m_filter.empty()) {
-        const std::wstring cat = m_tracks[size_t(m_current)].category;
-        int best = -1; // 最深的可见祖先列表行
-        for (int i = 0; i < int(m_rows.size()); ++i) {
-            if (m_rows[size_t(i)].isCategory
-                && isUnderList(cat, m_rows[size_t(i)].category))
-                best = i;
-        }
-        if (best >= 0)
-            return best;
-    }
-    return -1;
-}
-
-int PlaylistModel::firstTrackRow() const
-{
-    for (int i = 0; i < int(m_rows.size()); ++i) {
-        if (!m_rows[size_t(i)].isCategory)
-            return i;
-    }
-    return -1;
-}
-
-bool PlaylistModel::toggleCategoryAtRow(int row)
-{
-    const Row *r = rowAt(row);
-    if (!r || !r->isCategory || !m_filter.empty())
-        return false; // 搜索时强制展开，+/- 不切换
-    const std::wstring cat = r->category;
-    if (m_collapsed.count(cat))
-        m_collapsed.erase(cat);
-    else
-        m_collapsed.insert(cat);
-    rebuildVisible();
-    fireCount();
-    fireCurrent(); // currentRow 可能随展开/收起变化
-    fireTracks();  // 借此防抖落盘收起状态
-    return true;
+    return -1; // 被搜索过滤掉
 }
 
 Track PlaylistModel::trackAt(int sourceIndex) const
@@ -317,7 +134,7 @@ Track PlaylistModel::trackAt(int sourceIndex) const
 int PlaylistModel::sourceIndexAtRow(int row) const
 {
     const Row *r = rowAt(row);
-    return r && !r->isCategory ? r->sourceIndex : -1;
+    return r ? r->sourceIndex : -1;
 }
 
 void PlaylistModel::setCurrentIndex(int sourceIndex)
@@ -348,7 +165,6 @@ bool PlaylistModel::matches(const Track &t) const
     const std::wstring needle = text::toLower(m_filter);
     return text::toLower(t.title).find(needle) != std::wstring::npos
         || text::toLower(t.artist).find(needle) != std::wstring::npos
-        || text::toLower(t.category).find(needle) != std::wstring::npos
         || text::toLower(t.path).find(needle) != std::wstring::npos;
 }
 
@@ -356,73 +172,21 @@ void PlaylistModel::rebuildVisible()
 {
     m_visible.clear();
     m_rows.clear();
-    const std::wstring needle = text::toLower(m_filter);
-    // 每列表（过滤后）曲目；搜索命中列表名时整表显示
-    std::vector<std::vector<int>> groups(m_lists.size());
     for (int i = 0; i < int(m_tracks.size()); ++i) {
-        const Track &t = m_tracks[size_t(i)];
-        const bool catHit = !needle.empty()
-            && text::toLower(t.category).find(needle) != std::wstring::npos;
-        if (!catHit && !matches(t))
+        if (!matches(m_tracks[size_t(i)]))
             continue;
-        size_t g = 0;
-        while (g < m_lists.size() && m_lists[g] != t.category)
-            ++g;
-        if (g == m_lists.size())
-            continue; // 分类已被删的残留曲目不显示（removeList 已连带删）
-        groups[g].push_back(i);
-    }
-    // 子列表曲目数计入祖先（收起父级时看得到总数）；搜索时祖先行保留
-    std::vector<int> totals(m_lists.size(), 0);
-    for (size_t g = 0; g < m_lists.size(); ++g) {
-        for (size_t a = 0; a < m_lists.size(); ++a)
-            if (isUnderList(m_lists[g], m_lists[a]))
-                totals[a] += int(groups[g].size());
-    }
-    for (size_t g = 0; g < m_lists.size(); ++g) {
-        // 本地根列表搜索时也保留行（吸顶显示用）
-        const bool pinnedRoot = m_lists[g] == localListName();
-        if (!needle.empty() && totals[g] == 0 && !pinnedRoot)
-            continue; // 搜索时空列表不占行（本地根除外）
-        // 祖先收起则本级整棵隐藏
-        bool hidden = false;
-        if (needle.empty()) {
-            for (const std::wstring &c : m_collapsed) {
-                if (c != m_lists[g] && isUnderList(m_lists[g], c)) {
-                    hidden = true;
-                    break;
-                }
-            }
-        }
-        if (hidden)
-            continue;
-        Row header;
-        header.isCategory = true;
-        header.category = m_lists[g];
-        header.depth = listDepth(m_lists[g]);
-        header.trackCount = totals[g];
-        header.expanded = !needle.empty() || !m_collapsed.count(m_lists[g]);
-        m_rows.push_back(header);
-        if (!header.expanded)
-            continue;
-        for (int src : groups[g]) {
-            Row row;
-            row.sourceIndex = src;
-            row.category = m_lists[g];
-            row.depth = header.depth + 1;
-            m_rows.push_back(row);
-            m_visible.push_back(src);
-        }
+        Row row;
+        row.sourceIndex = i;
+        m_rows.push_back(row);
+        m_visible.push_back(i);
     }
 }
 
-Track PlaylistModel::makeTrack(const std::wstring &path,
-                               const std::wstring &category)
+Track PlaylistModel::makeTrack(const std::wstring &path)
 {
     Track t;
     t.path = text::cleanPath(path);
     t.title = text::baseName(path);
-    t.category = category.empty() ? localListName() : category;
     return t;
 }
 
@@ -478,7 +242,7 @@ std::vector<std::wstring> parsePlaylistFile(const std::wstring &path)
             continue;
         }
         if (line.find(L"://") != std::wstring::npos)
-            continue; // 网络地址不入本地列表
+            continue; // 网络地址不入播放列表
         const bool absolute = line[0] == L'/' || line[0] == L'\\'
             || (line.size() > 2 && line[1] == L':'
                 && (line[2] == L'/' || line[2] == L'\\'));
@@ -488,35 +252,21 @@ std::vector<std::wstring> parsePlaylistFile(const std::wstring &path)
 }
 } // namespace
 
-int PlaylistModel::addPaths(const std::vector<std::wstring> &paths,
-                            const std::wstring &category)
+int PlaylistModel::addPaths(const std::vector<std::wstring> &paths)
 {
-    // 空=本地列表且不搬动已有曲目；非空=归入该列表（不存在则建）
-    return addPathsInternal(
-        paths, category.empty() ? category : normalizeCategory(category), 0);
-}
-
-int PlaylistModel::addOnlineTracks(const std::vector<Track> &,
-                                   const std::wstring &)
-{
-    // 在线列表已取消（太卡）：在线曲目不再入播放列表，
-    // 歌单/Top50 在在线搜索里直接试听/下载。
-    return 0;
+    return addPathsInternal(paths, 0);
 }
 
 int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
-                                    const std::wstring &category, int depth)
+                                    int depth)
 {
     int added = 0;
-    bool recategorized = false;
     std::vector<std::wstring> plain;
     for (const std::wstring &path : paths) {
         if (isPlaylistFile(path)) {
             if (depth >= 2)
                 continue; // 歌单套歌单只跟两层，防循环引用
-            // 导入歌单文件：进目标列表（默认本地列表），不再按歌单名细分
-            added += addPathsInternal(parsePlaylistFile(path), category,
-                                      depth + 1);
+            added += addPathsInternal(parsePlaylistFile(path), depth + 1);
         } else {
             plain.push_back(path);
         }
@@ -532,21 +282,10 @@ int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
         for (const std::wstring &path : plain) {
             if (!formatroute::isSupportedFile(path))
                 continue;
-            Track t = makeTrack(path, category);
+            Track t = makeTrack(path);
             const std::wstring key = text::toLower(t.path);
-            if (existing.count(key)) {
-                // 导入歌单/文件夹时已有曲目改归该分类（同一文件仍只一条）
-                if (!category.empty()) {
-                    for (Track &old : m_tracks) {
-                        if (text::toLower(text::cleanPath(old.path)) == key
-                            && old.category != category) {
-                            old.category = category;
-                            recategorized = true;
-                        }
-                    }
-                }
-                continue;
-            }
+            if (existing.count(key))
+                continue; // 平铺去重：已有曲目不搬动不重复
             existing.insert(key);
             fresh.push_back(std::move(t));
         }
@@ -561,7 +300,7 @@ int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
             queueTagScan(freshPaths);
         }
     }
-    if (added > 0 || recategorized) {
+    if (added > 0) {
         rebuildVisible();
         fireCount();
         fireTracks();
@@ -569,12 +308,12 @@ int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
     return added;
 }
 
-int PlaylistModel::addFolderPath(const std::wstring &dirPath,
-                                 const std::wstring &category)
+namespace {
+// 文件夹递归扫描支持的音频（后台线程可调，不碰模型）
+std::vector<std::wstring> scanFolderPaths(const std::wstring &dirPath)
 {
     std::vector<std::wstring> found;
     std::error_code ec;
-    // 不跟随目录符号链接（对齐 QDirIterator 默认）；无权限目录跳过
     fs::recursive_directory_iterator it(
         fs::path(dirPath), fs::directory_options::skip_permission_denied, ec);
     const fs::recursive_directory_iterator end;
@@ -583,7 +322,6 @@ int PlaylistModel::addFolderPath(const std::wstring &dirPath,
         if (!it->is_regular_file(ec2) || ec2)
             continue;
 #ifdef _WIN32
-        // 对齐 QDir::Files（未设 Hidden/System 时隐藏/系统文件不列出）
         const DWORD attr = GetFileAttributesW(it->path().c_str());
         if (attr != INVALID_FILE_ATTRIBUTES
             && (attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
@@ -597,8 +335,41 @@ int PlaylistModel::addFolderPath(const std::wstring &dirPath,
               [](const std::wstring &a, const std::wstring &b) {
                   return text::toLower(a) < text::toLower(b);
               });
-    // 导入文件夹进目标列表（默认本地列表），不再按文件夹名细分
-    return addPaths(found, category);
+    return found;
+}
+bool isDirectoryPath(const std::wstring &path)
+{
+    std::error_code ec;
+    return fs::is_directory(fs::path(path), ec) && !ec;
+}
+} // namespace
+
+std::vector<std::wstring> PlaylistModel::expandImportPaths(
+    const std::vector<std::wstring> &paths)
+{
+    std::vector<std::wstring> out;
+    std::function<void(const std::vector<std::wstring> &, int)> expand =
+        [&](const std::vector<std::wstring> &items, int depth) {
+            for (const std::wstring &path : items) {
+                if (isDirectoryPath(path)) {
+                    for (std::wstring &found : scanFolderPaths(path))
+                        out.push_back(std::move(found));
+                } else if (isPlaylistFile(path)) {
+                    if (depth < 2)
+                        expand(parsePlaylistFile(path), depth + 1);
+                } else if (formatroute::isSupportedFile(path)) {
+                    out.push_back(path);
+                }
+            }
+        };
+    expand(paths, 0);
+    return out;
+}
+
+int PlaylistModel::addFolderPath(const std::wstring &dirPath)
+{
+    // 注：本函数含扫描，UI 线程应走 expandImportPaths 后台展开再 addPaths。
+    return addPaths(scanFolderPaths(dirPath));
 }
 
 void PlaylistModel::removeSourceIndices(const std::vector<int> &indices)
@@ -625,12 +396,6 @@ void PlaylistModel::removeSourceIndices(const std::vector<int> &indices)
 
     m_tracks = std::move(kept);
     m_current = currentRemoved ? -1 : newCurrent;
-    // 清掉已不存在列表的收起记录（空列表保留，收起状态也保留）
-    for (auto it = m_collapsed.begin(); it != m_collapsed.end();) {
-        const bool alive = std::find(m_lists.begin(), m_lists.end(), *it)
-                           != m_lists.end();
-        it = alive ? std::next(it) : m_collapsed.erase(it);
-    }
     rebuildVisible();
     fireCount();
     fireCurrent();
@@ -653,7 +418,6 @@ void PlaylistModel::clear()
     if (m_tracks.empty())
         return;
     m_tracks.clear();
-    m_collapsed.clear(); // 列表本身保留，只清曲目
     m_current = -1;
     rebuildVisible();
     fireCount();
@@ -666,7 +430,7 @@ void PlaylistModel::moveRow(int fromRow, int toRow)
     const int srcFrom = sourceIndexAtRow(fromRow);
     const int srcTo = sourceIndexAtRow(toRow);
     if (srcFrom < 0 || srcTo < 0 || fromRow == toRow)
-        return; // 分类行不可拖动排序
+        return;
 
     // 在 source 序列里移动，保持 current 指向同一首
     Track moving = m_tracks[std::size_t(srcFrom)];
@@ -700,7 +464,6 @@ bool PlaylistModel::save() const
         json::Value o = json::Value::object({
             {L"album", json::Value::string(t.album)},
             {L"artist", json::Value::string(t.artist)},
-            {L"category", json::Value::string(t.category)},
             {L"duration", json::Value::number(t.duration)},
             {L"path", json::Value::string(t.path)},
             {L"title", json::Value::string(t.title)},
@@ -717,18 +480,10 @@ bool PlaylistModel::save() const
         }
         arr.push(std::move(o));
     }
-    json::Value collapsed = json::Value::array();
-    for (const std::wstring &cat : m_collapsed)
-        collapsed.push(json::Value::string(cat));
-    json::Value lists = json::Value::array();
-    for (const std::wstring &l : m_lists)
-        lists.push(json::Value::string(l));
     json::Value root = json::Value::object({
-        {L"collapsedCategories", std::move(collapsed)},
         {L"currentIndex", json::Value::number(m_current)},
-        {L"lists", std::move(lists)},
         {L"tracks", std::move(arr)},
-        {L"version", json::Value::number(1)},
+        {L"version", json::Value::number(3)}, // v3: 纯平铺，无分类
     });
 
     const std::wstring dir = text::dirName(m_storagePath);
@@ -747,29 +502,45 @@ bool PlaylistModel::load()
     if (!doc || !doc->isObject())
         return false;
 
-    // 列表：本地列表在前，自建/子列表按存盘顺序跟后；
-    // 在线列表已取消，旧存盘的在线列表及其子列表直接丢弃
-    m_lists = {localListName()};
+    // 旧版拍平：lists 给出原显示顺序（本地根 -> 其子列表 -> 自建列表），
+    // 曲目按所属列表在 lists 中的位置稳定排序合并；无 lists 时按
+    // tracks 原顺序。本地根/在线根曲目排最前，在线曲目丢弃，
+    // 同路径去重保留拍平后第一条，当前曲按原索引映射。
+    std::vector<std::wstring> legacyOrder;
     if (const json::Value *arr = doc->find(L"lists")) {
         for (const json::Value &v : arr->asArray()) {
             const std::wstring name = text::trim(v.asString());
-            if (!name.empty() && !isUnderList(name, onlineListName())
-                && std::find(m_lists.begin(), m_lists.end(), name)
-                       == m_lists.end())
-                m_lists.push_back(name);
+            if (!name.empty()
+                && std::find(legacyOrder.begin(), legacyOrder.end(), name)
+                       == legacyOrder.end())
+                legacyOrder.push_back(name);
         }
     }
-    std::vector<Track> tracks;
-    std::set<std::wstring> seen;
+    auto rankOf = [&legacyOrder](const std::wstring &category) {
+        if (category.empty() || category == L"本地列表"
+            || category == L"在线列表")
+            return 0;
+        for (size_t i = 0; i < legacyOrder.size(); ++i)
+            if (legacyOrder[i] == category)
+                return int(i) + 1;
+        return int(legacyOrder.size()) + 1; // 不在表里的旧分类排最后
+    };
+
+    struct Loaded {
+        Track track;
+        int rawIndex = -1;
+        int rank = 0;
+    };
+    std::vector<Loaded> loaded;
     int loadedCurrent = -1;
     if (const json::Value *p = doc->find(L"currentIndex"))
         loadedCurrent = p->asInt(-1);
-    int newCurrent = -1;
     int rawIndex = -1;
     if (const json::Value *arr = doc->find(L"tracks")) {
         for (const json::Value &v : arr->asArray()) {
             ++rawIndex;
             Track t;
+            std::wstring category;
             if (const json::Value *p = v.find(L"path"))
                 t.path = p->asString();
             if (t.path.empty())
@@ -785,58 +556,44 @@ bool PlaylistModel::load()
             if (const json::Value *p = v.find(L"duration"))
                 t.duration = p->asNumber();
             if (const json::Value *p = v.find(L"category"))
-                t.category = p->asString();
+                category = text::trim(p->asString());
             if (const json::Value *p = v.find(L"onlinePlatform"))
                 t.onlinePlatform = text::wideToUtf8(p->asString());
-            if (const json::Value *p = v.find(L"songmid"))
-                t.songmid = p->asString();
-            if (const json::Value *p = v.find(L"strMediaMid"))
-                t.strMediaMid = p->asString();
-            if (const json::Value *p = v.find(L"albumId"))
-                t.albumId = p->asString();
-            if (const json::Value *p = v.find(L"imgUrl"))
-                t.imgUrl = p->asString();
-            if (const json::Value *p = v.find(L"musicInfoJson"))
-                t.musicInfoJson = text::wideToUtf8(p->asString());
-            // 在线列表已取消：旧存盘的在线曲目不再载入（在线改到
-            // 在线搜索里看歌单/Top50，下载完成的文件在本地列表）
             if (t.isOnline())
-                continue;
-            // 旧版按文件夹分的分类迁移：不在列表表里的归本地
-            if (std::find(m_lists.begin(), m_lists.end(), t.category)
-                == m_lists.end())
-                t.category = localListName();
-            // 加载即去重：同一文件只保留第一条（旧 playlist.json
-            // 里已有的重复项重启后自动消失），current 跟随映射
-            const std::wstring key =
-                text::toLower(text::cleanPath(t.path));
-            if (seen.count(key)) {
-                if (rawIndex == loadedCurrent && newCurrent < 0) {
-                    for (int i = 0; i < int(tracks.size()); ++i) {
-                        if (text::toLower(text::cleanPath(
-                                tracks[size_t(i)].path)) == key) {
-                            newCurrent = i;
-                            break;
-                        }
+                continue; // 在线曲目丢弃（在线搜索里试听/下载）
+            loaded.push_back(Loaded{std::move(t), rawIndex,
+                                    rankOf(category)});
+        }
+    }
+    std::stable_sort(loaded.begin(), loaded.end(),
+                     [](const Loaded &a, const Loaded &b) {
+                         return a.rank < b.rank;
+                     });
+    std::vector<Track> tracks;
+    std::set<std::wstring> seen;
+    int newCurrent = -1;
+    for (Loaded &item : loaded) {
+        const std::wstring key =
+            text::toLower(text::cleanPath(item.track.path));
+        if (seen.count(key)) {
+            if (item.rawIndex == loadedCurrent && newCurrent < 0) {
+                for (int i = 0; i < int(tracks.size()); ++i) {
+                    if (text::toLower(text::cleanPath(
+                            tracks[size_t(i)].path)) == key) {
+                        newCurrent = i;
+                        break;
                     }
                 }
-                continue;
             }
-            seen.insert(key);
-            if (rawIndex == loadedCurrent)
-                newCurrent = int(tracks.size());
-            tracks.push_back(std::move(t));
+            continue;
         }
+        seen.insert(key);
+        if (item.rawIndex == loadedCurrent)
+            newCurrent = int(tracks.size());
+        tracks.push_back(std::move(item.track));
     }
 
     m_tracks = std::move(tracks);
-    m_collapsed.clear();
-    if (const json::Value *arr = doc->find(L"collapsedCategories")) {
-        for (const json::Value &v : arr->asArray()) {
-            if (!v.asString().empty())
-                m_collapsed.insert(v.asString());
-        }
-    }
     m_current = newCurrent;
     if (m_current < -1 || m_current >= int(m_tracks.size()))
         m_current = -1;
@@ -846,7 +603,7 @@ bool PlaylistModel::load()
     fireTracks();
     std::vector<std::wstring> needTags;
     for (const Track &t : m_tracks) {
-        if (!t.isOnline() && t.artist.empty() && t.duration <= 0)
+        if (t.artist.empty() && t.duration <= 0)
             needTags.push_back(t.path);
     }
     queueTagScan(needTags);

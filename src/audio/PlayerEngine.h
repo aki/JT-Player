@@ -1,32 +1,65 @@
 #pragma once
-// 播放引擎（Win32 版，剥离自 Qt 版）：BASS 初始化 + bassflac 插件、
-// 打开/播放/暂停/停止、进度/音量、电平与 FFT 数据。格式路由：BASS 原生
-// 优先，M4A/AAC/Opus/WebM/MP4/WMA/APE/DSD 等走 FFmpeg 解码喂 BASS push
-// stream（VU/频谱/EQ 同一条链）；BASS 打开失败自动回退 FFmpeg。
-// 标签/内嵌封面由 FFmpeg 读取。内部字符串统一 std::wstring。
-//
-// 线程约定：除 BASS 结束同步回调外，所有方法与事件回调都在调用方线程
-// （UI 线程）执行。原版 QTimer(250ms) 改为 tick()：调用方以 20–30fps
-// （或至少约 4fps）调用，更新 position 并发 onPositionChanged，同时在
-// tick 里处理 BASS 线程置位的“播放结束”标志（发 onPlaybackFinished），
-// 因此窗口存活期间应持续调用 tick()，哪怕暂停/最小化时降频。
+// 播放引擎（线程分离版）：专用播放线程独占 BASS/FFmpeg 播放操作
+// （打开/播放/暂停/停止/seek/音量/EQ/试听直链/结束检测/电平 FFT），
+// UI 线程只经命令队列发指令、读原子快照（mutex 保护的 Snapshot 拷贝），
+// 事件由 UI 线程 tick() 排空后在 UI 线程触发——UI 不直接调用任何
+// 阻塞 BASS/FFmpeg 操作，播放线程不碰窗口/D2D/UI、不做下载/搜索。
+// 格式路由：BASS 原生优先，M4A/AAC/Opus/WebM/MP4/WMA/APE/DSD 等走
+// FFmpeg 解码喂 BASS push stream；BASS 打开失败自动回退 FFmpeg。
+// 标签/内嵌封面由 FFmpeg 在播放线程读取。
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "audio/CommandQueue.h"
 #include "audio/EqSettings.h"
 #include "audio/FfmpegDecoder.h"
 
 class PlayerEngine {
 public:
-    enum class State { Stopped, Playing, Paused, Error };
+    enum class State { Stopped, Playing, Paused, Error, Loading };
 
-    // 事件回调（原 Qt signals 的替代）；未设置的回调直接跳过。
-    // 全部在调用方线程触发（onPlaybackFinished 在 tick() 里触发）。
+    // 状态快照：UI 线程任意时刻拷贝读取，不触碰播放线程内部状态。
+    struct Snapshot {
+        State state = State::Stopped;
+        std::wstring fileName;
+        std::wstring currentPath;
+        double position = 0.0;
+        double duration = 0.0;
+        double volume = 0.8;
+        std::wstring error;
+        bool flacPluginLoaded = false;
+        bool bassReady = false;
+        int sampleRate = 0;
+        int channels = 0;
+        int bitrateKbps = 0;
+        std::wstring formatName;
+        bool lossless = false;
+        std::wstring coverPath;
+        int bitDepth = 0;
+        std::wstring title;
+        std::wstring artist;
+        std::wstring album;
+        std::wstring codecName;
+        std::wstring embeddedLyrics;
+        bool usingFfmpeg = false;
+        bool eqEnabled = false;
+        int eqPreset = 0;
+        std::array<double, eq::kBandCount> eqGains{};
+        bool eqAvailable = false;
+        std::array<double, 2> levels{0.0, 0.0};
+        std::vector<float> fft; // 512 bin，播放线程约 20Hz 更新
+    };
+
+    // 事件回调：全部在调用 tick() 的线程（UI 线程）触发。
+    // onOpenFinished(id, ok)：openPath/openUrl 的异步结果（id 为返回值）。
     struct Events {
         std::function<void()> onStateChanged;
         std::function<void()> onFileChanged;
@@ -35,60 +68,82 @@ public:
         std::function<void()> onErrorChanged;
         std::function<void()> onPlaybackFinished;
         std::function<void()> onEqChanged;
+        std::function<void(std::uint64_t, bool)> onOpenFinished;
     };
-    void setEvents(Events events) { m_events = std::move(events); }
+    void setEvents(Events events)
+    {
+        std::lock_guard<std::mutex> lock(m_eventsMutex);
+        m_events = std::move(events);
+    }
 
     PlayerEngine();
-    ~PlayerEngine();
+    ~PlayerEngine(); // 关命令队列 -> 播放线程排空后退出 -> join
     PlayerEngine(const PlayerEngine &) = delete;
     PlayerEngine &operator=(const PlayerEngine &) = delete;
 
-    State state() const { return m_state; }
-    bool playing() const { return m_state == State::Playing; }
-    const std::wstring &fileName() const { return m_fileName; }
-    const std::wstring &currentPath() const { return m_currentPath; }
-    double position() const { return m_position; }
-    double duration() const { return m_duration; }
-    double volume() const { return m_volume; }
-    const std::wstring &errorString() const { return m_error; }
-    bool flacPluginLoaded() const { return m_flacPlugin != 0; }
-    bool bassReady() const { return m_bassReady; }
-    int sampleRate() const { return m_sampleRate; }
-    int channels() const { return m_channels; }
-    int bitrateKbps() const { return m_bitrateKbps; }
-    const std::wstring &formatName() const { return m_formatName; }
-    bool lossless() const { return m_lossless; }
-    const std::wstring &coverPath() const { return m_coverPath; }
-    int bitDepth() const { return m_bitDepth; }
-    const std::wstring &title() const { return m_tags.title; }
-    const std::wstring &artist() const { return m_tags.artist; }
-    const std::wstring &album() const { return m_tags.album; }
-    const std::wstring &codecName() const { return m_tags.codecName; }
-    const std::vector<std::uint8_t> &coverData() const { return m_tags.coverData; }
-    const std::wstring &embeddedLyrics() const { return m_tags.lyrics; }
-    bool usingFfmpeg() const { return m_usingFfmpeg; }
-    // EQ：9 段参数 EQ，BASS_FX PEAKEQ，切歌自动重挂
-    bool eqEnabled() const { return m_eqEnabled; }
-    int eqPreset() const { return m_eqPreset; }
+    Snapshot snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        return m_snapshot;
+    }
+    State state() const { return snapshot().state; }
+    bool playing() const { return state() == State::Playing; }
+    std::wstring fileName() const { return snapshot().fileName; }
+    std::wstring currentPath() const { return snapshot().currentPath; }
+    double position() const { return snapshot().position; }
+    double duration() const { return snapshot().duration; }
+    double volume() const { return snapshot().volume; }
+    std::wstring errorString() const { return snapshot().error; }
+    bool flacPluginLoaded() const { return snapshot().flacPluginLoaded; }
+    bool bassReady() const { return snapshot().bassReady; }
+    int sampleRate() const { return snapshot().sampleRate; }
+    int channels() const { return snapshot().channels; }
+    int bitrateKbps() const { return snapshot().bitrateKbps; }
+    std::wstring formatName() const { return snapshot().formatName; }
+    bool lossless() const { return snapshot().lossless; }
+    std::wstring coverPath() const { return snapshot().coverPath; }
+    int bitDepth() const { return snapshot().bitDepth; }
+    std::wstring title() const { return snapshot().title; }
+    std::wstring artist() const { return snapshot().artist; }
+    std::wstring album() const { return snapshot().album; }
+    std::wstring codecName() const { return snapshot().codecName; }
+    std::vector<std::uint8_t> coverData() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        return m_coverData;
+    }
+    std::wstring embeddedLyrics() const { return snapshot().embeddedLyrics; }
+    bool usingFfmpeg() const { return snapshot().usingFfmpeg; }
+    bool eqEnabled() const { return snapshot().eqEnabled; }
+    int eqPreset() const { return snapshot().eqPreset; }
     double eqGain(int band) const
     {
-        return (band >= 0 && band < eq::kBandCount) ? m_eqGains[band] : 0.0;
+        const Snapshot s = snapshot();
+        return (band >= 0 && band < eq::kBandCount) ? s.eqGains[band] : 0.0;
     }
-    bool eqAvailable() const; // bass_fx.dll 是否在 exe 旁
+    bool eqAvailable() const { return snapshot().eqAvailable; }
+    std::array<double, 2> getLevels() const { return snapshot().levels; }
+    std::vector<float> getFft() const
+    {
+        std::vector<float> fft = snapshot().fft;
+        if (fft.size() != 512)
+            fft.assign(512, 0.0f);
+        return fft;
+    }
+    std::vector<double> getSpectrum(int bands = 32) const;
+    double positionNow() const { return position(); }
 
     static bool isSupportedFile(const std::wstring &path);
     static std::vector<std::wstring> supportedExtensions();
 
-    bool openPath(const std::wstring &path, bool autoplay = true);
-    // 在线试听：BASS 直链播放（不入播放列表）。标题/歌手/专辑由调用方
-    // 给定（搜索结果元信息），封面随后 setCoverData 补上。
-    bool openUrl(const std::wstring &url, const std::wstring &title,
-                 const std::wstring &artist, const std::wstring &album,
-                 int durationSec);
-    void setCoverData(std::vector<std::uint8_t> data)
-    {
-        m_tags.coverData = std::move(data);
-    }
+    // 以下全部只入队不阻塞；open 返回请求 id，结果经 onOpenFinished。
+    std::uint64_t openPath(const std::wstring &path, bool autoplay = true);
+    // 在线试听：BASS 直链播放（不入播放列表），取链在别处异步完成，
+    // 这里的直链打开（可能阻塞数秒）在播放线程执行。
+    std::uint64_t openUrl(const std::wstring &url, const std::wstring &title,
+                          const std::wstring &artist,
+                          const std::wstring &album, int durationSec);
+    void setCoverData(std::vector<std::uint8_t> data);
     void play();
     void pause();
     void togglePlayPause();
@@ -96,40 +151,97 @@ public:
     void seek(double seconds);
     void setVolume(double volume);
     void setEqEnabled(bool enabled);
-    void setEqPreset(int presetIndex);   // 应用预设增益并启用
-    void setEqGain(int band, double db); // 手动改一段 -> 自定义档
+    void setEqPreset(int presetIndex);
+    void setEqGain(int band, double db);
     void setEqState(bool enabled, int presetIndex,
-                    const std::array<double, eq::kBandCount> &gains); // 恢复持久化
-    void toggleVocal();                  // VOCAL 预设开关
+                    const std::array<double, eq::kBandCount> &gains);
+    void toggleVocal();
 
-    // 调用方节拍（替代原 QTimer）：处理播放结束标志；播放/暂停期间
-    // （原 timer 运行期间）刷新 position 并发 onPositionChanged。
+    // UI 线程节拍：排空播放线程事件并在 UI 线程触发回调。
     void tick();
-
-    std::array<double, 2> getLevels() const;
-    std::vector<float> getFft() const; // 512 个 FFT 幅度 bin
-    std::vector<double> getSpectrum(int bands = 32) const;
-    double positionNow() const;
+    // 测试/退出用：等已入队命令全部执行完（超时返回 false）
+    bool flushCommands(int timeoutMs = 5000);
 
 private:
+    struct Command {
+        enum class Kind {
+            OpenPath, OpenUrl, SetCover, Play, Pause, Toggle, Stop, Seek,
+            SetVolume, SetEqEnabled, SetEqPreset, SetEqGain, SetEqState,
+            ToggleVocal, Barrier
+        } kind = Kind::Play;
+        std::uint64_t id = 0;
+        std::wstring path;   // OpenPath 路径 / OpenUrl 直链
+        std::wstring title, artist, album;
+        bool flag = false;   // autoplay / eqEnabled
+        int intValue = 0;    // durationSec / preset / band
+        double doubleValue = 0.0; // seek / volume / gain
+        std::array<double, eq::kBandCount> gains{};
+        std::vector<std::uint8_t> cover;
+    };
+    struct PendingEvent {
+        enum class Kind {
+            State, File, Position, Volume, Error, Finished, Eq, OpenFinished
+        } kind = Kind::State;
+        std::uint64_t id = 0;
+        bool ok = false;
+    };
+
+    void enqueue(Command cmd);
+    void playbackLoop();
+    void executeOnThread(const Command &cmd);
+    void initOnThread();
+    void shutdownOnThread();
+    void publishSnapshot(bool includeCover);
+    void queueEvent(PendingEvent::Kind kind, std::uint64_t id = 0,
+                    bool ok = false);
+
+    // ---- 以下 *OnThread 与内部状态只在播放线程访问 ----
+    bool openPathOnThread(const std::wstring &path, bool autoplay);
+    bool openUrlOnThread(const std::wstring &url, const std::wstring &title,
+                         const std::wstring &artist,
+                         const std::wstring &album, int durationSec);
+    void playOnThread();
+    void pauseOnThread();
+    void stopOnThread();
+    void seekOnThread(double seconds);
+    void tickOnThread();
     void setState(State s);
     void setError(const std::wstring &msg);
     void releaseStream();
     void updatePosition();
-    bool tryPendingSeek(); // 在线流下载到目标位置后完成拖动 seek
-    void handlePlaybackEnd(); // tick() 内处理 BASS 结束同步
+    bool tryPendingSeek();
+    void handlePlaybackEnd();
     bool openBass(const std::wstring &path);
     bool openFfmpeg(const std::wstring &path, std::wstring &error);
     bool startFfmpegStream(double startPos);
     void applyTagsAndTelemetry(const std::wstring &path);
-    void applyEq();   // 给当前 stream 挂/更新 9 段 PEAKEQ（无流/DLL 时只记状态）
-    void detachEq();  // 释放流前清句柄（FX 随 stream 释放）
-    // BASS 同步回调在 BASS 线程执行：只置原子标志，真正的结束处理在 tick()。
-    static void __stdcall endSyncProc(unsigned long handle, unsigned long channel,
+    void applyEq();
+    void detachEq();
+    bool eqAvailableOnThread() const;
+    double positionNowOnThread() const;
+    std::array<double, 2> levelsOnThread() const;
+    static void __stdcall endSyncProc(unsigned long handle,
+                                      unsigned long channel,
                                       unsigned long data, void *user);
 
+    CommandQueue<Command> m_queue;
+    std::thread m_thread;
+    std::atomic<std::uint64_t> m_nextId{1};
+    std::atomic<std::uint64_t> m_enqueuedSeq{0};
+    std::atomic<std::uint64_t> m_completedSeq{0};
+    std::mutex m_flushMutex;
+    std::condition_variable m_flushCv;
+
+    mutable std::mutex m_snapshotMutex;
+    Snapshot m_snapshot;
+    std::vector<std::uint8_t> m_coverData; // 与快照同锁，单独存免 20Hz 拷贝
+
+    std::mutex m_eventsMutex;
     Events m_events;
-    // 原子：endSyncProc 在 BASS 线程读它核对是否仍是当前流
+    std::mutex m_pendingMutex;
+    std::vector<PendingEvent> m_pendingEvents;
+
+    // 播放线程内部状态（UI 线程绝不直接读）
     std::atomic<unsigned long> m_stream{0};
     unsigned long m_flacPlugin = 0;
     bool m_bassReady = false;
@@ -150,16 +262,17 @@ private:
     TrackTags m_tags;
     std::unique_ptr<FfmpegDecoder> m_decoder;
     bool m_usingFfmpeg = false;
-    bool m_urlStream = false; // 在线试听直链流（可 seek，下载未到时挂起）
-    double m_pendingSeek = -1.0; // >=0：等在线流下载到该秒数再落位
+    bool m_urlStream = false;
+    double m_pendingSeek = -1.0;
     bool m_ffNeedsRestart = false;
     double m_ffBasePos = 0.0;
     std::atomic<unsigned> m_ffGeneration{0};
-    bool m_tickActive = false; // 原 QTimer 是否在跑（play 后至 stop/结束/切歌）
+    bool m_tickActive = false;
     std::atomic<bool> m_endPending{false};
     bool m_eqEnabled = false;
     int m_eqPreset = 0;
     std::array<double, eq::kBandCount> m_eqGains = {};
     std::array<unsigned long, eq::kBandCount> m_eqFx = {};
-    unsigned long m_eqStream = 0; // FX 挂的 stream，防重复挂/挂错流
+    unsigned long m_eqStream = 0;
+    bool m_eqAvailable = false;
 };

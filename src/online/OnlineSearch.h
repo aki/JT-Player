@@ -121,6 +121,15 @@ void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                    const std::wstring &destDir,
                    std::function<void(std::int64_t, std::int64_t)> progress,
                    std::function<void(DownloadResult)> callback);
+// 同步版（下载 worker 线程用，4 worker 并行下文件）：阻塞到完成。
+DownloadResult downloadSync(
+    const OnlineTrack &track, const std::wstring &url,
+    const std::wstring &destDir,
+    const std::function<void(std::int64_t, std::int64_t)> &progress);
+// 目标目录已有同名音频文件（歌手 - 歌名.*）返回其路径，否则空。
+// 含目录扫描，只能在 worker 线程调用。
+std::wstring findDownloadedFile(const OnlineTrack &track,
+                                const std::wstring &destDir);
 
 // 通用抓取（封面、音源脚本导入）：限制最大字节数，回调在工作线程。
 void fetchBytesAsync(const std::wstring &url, std::size_t maxBytes,

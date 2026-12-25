@@ -64,6 +64,7 @@ constexpr UINT kTrayMsg = WM_APP + 2;
 constexpr UINT kOnlineEventMsg = WM_APP + 3; // 在线搜索/试听/下载后台结果
 constexpr UINT kCoverReadyMsg = WM_APP + 4; // 封面后台解码完成（P1-2）
 constexpr UINT kUpdateEventMsg = WM_APP + 5; // 在线更新后台结果
+constexpr UINT kImportEventMsg = WM_APP + 6; // 后台导入展开/属性标签结果
 constexpr int kPanelEditId = 1002;
 constexpr UINT kTrayIconId = 1;
 constexpr ULONG_PTR kCopyDataMagic = 0x4A54504C; // 'JTPL' 单实例转发标记
@@ -107,10 +108,12 @@ struct OnlineEvent {
         PreviewResolved,
         DownloadProgress,
         DownloadDone,
+        DownloadSkipped, // worker 查到已下载文件
+        DownloadQuality, // 降档明示（worker -> UI 状态行）
         SourceImportDone,
-        PlaylistImportDone,
         SourceUpdateDone,
     } kind = SearchDone;
+    std::uint64_t downloadId = 0; // 下载任务 id（并行多任务对应）
     int generation = 0;
     int index = -1;      // 结果序号
     int qualityPos = 0;  // 降级链位置
@@ -118,10 +121,23 @@ struct OnlineEvent {
     int bitDepth = 0;    // 下载完成 FLAC 实际位深
     std::string quality; // PreviewResolved 的取链音质（缓存用）
     online::SearchResult search;
-    online::PlaylistResult playlist; // 歌单导入结果
     bool ok = false;
     std::wstring url;    // 试听直链
     std::wstring text;   // 错误/提示/下载完成路径
+};
+
+// 后台导入展开结果：worker 扫描文件夹/解析歌单，UI 线程入列表
+struct ImportEvent {
+    std::vector<std::wstring> paths; // 已展开的音频文件
+    bool playFirst = false;
+    bool noticeAdded = false;
+};
+// 属性标签后台读取结果
+struct PropertiesEvent {
+    int row = -1;
+    Track track;
+    TrackTags tags;
+    bool haveTags = false;
 };
 
 std::wstring qualityLabel(const std::string &q)
@@ -205,6 +221,7 @@ std::wstring joinDisplay(const std::wstring &a, const std::wstring &b,
 
 JTApp::~JTApp()
 {
+    shutdownDownloads(); // 先关下载 worker，再销毁控制器/播放线程
     if (m_searchFont)
         DeleteObject(m_searchFont);
     if (m_searchBrush)
@@ -292,13 +309,25 @@ int JTApp::run(HINSTANCE instance, int showCmd)
             m_focusRow = row;
             m_anchorRow = row;
             m_selectedRows.clear();
-            if (!m_controller.playlist()->isCategoryRow(row))
-                m_selectedRows.insert(row);
+            m_selectedRows.insert(row);
             ensureRowVisible(row);
         }
         invalidate();
     };
     controllerEvents.onRepeatModeChanged = [this] { invalidate(); };
+    // 试听打开失败（播放线程异步结果）：缓存损坏删缓存走在线，
+    // 否则降一档音质重试，链尽由 resolveAndPlay 收尾恢复本地
+    controllerEvents.onPreviewOpenFailed = [this] {
+        if (!m_previewCachePath.empty()) {
+            ::DeleteFileW(m_previewCachePath.c_str());
+            m_previewCachePath.clear();
+            resolveAndPlay(m_previewIndex, 0, m_previewGeneration);
+        } else {
+            resolveAndPlay(m_previewIndex, m_previewQualityPos + 1,
+                           m_previewGeneration);
+        }
+        invalidate();
+    };
     controllerEvents.onSettingsChanged = [this] {
         m_formatsDirty = true;
         invalidate();
@@ -432,13 +461,12 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         m_focusRow = currentRow;
         m_anchorRow = currentRow;
         m_selectedRows.clear();
-        if (!m_controller.playlist()->isCategoryRow(currentRow))
-            m_selectedRows.insert(currentRow);
+        m_selectedRows.insert(currentRow);
         ensureRowVisible(currentRow);
     }
     m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
     if (!commandPaths.empty())
-        m_controller.addPathsAndPlay(commandPaths); // 双击文件打开即播
+        importPathsAsync(commandPaths, true, false); // 双击文件打开即播
     layoutSearchEdit();
     refreshSearchEditVisibility();
     if (m_controller.uiMode() == L"cat")
@@ -539,16 +567,6 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             static_cast<LONG_PTR>(reinterpret_cast<INT_PTR>(oldProc)));
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return ::CallWindowProcW(oldProc, hwnd, msg, wp, lp);
-    }
-    if (msg == WM_KEYDOWN && hwnd == m_panelEdit &&
-        m_overlay == Overlay::Prompt) {
-        if (wp == VK_RETURN)
-            confirmPrompt();
-        else if (wp == VK_ESCAPE) {
-            closeOverlay();
-            ::SetFocus(m_hwnd);
-        }
-        return 0;
     }
     if (msg == WM_KEYDOWN && hwnd == m_panelEdit) {
         if (wp == VK_RETURN) {
@@ -1554,11 +1572,6 @@ void JTApp::layoutSearchEdit()
 
 D2D1_RECT_F JTApp::panelEditRect() const
 {
-    if (m_overlay == Overlay::Prompt) {
-        const D2D1_RECT_F box = promptEditRect();
-        return D2D1::RectF(box.left + dip(10.0), box.top + dip(6.0),
-                           box.right - dip(10.0), box.bottom - dip(6.0));
-    }
     const D2D1_RECT_F panel = panelRect();
     if (m_panel == Panel::OnlineSearch) {
         // 关键词框：平台页签下方，右侧留搜索按钮
@@ -1590,11 +1603,9 @@ void JTApp::layoutPanelEdit()
                    RDW_INVALIDATE | RDW_UPDATENOW);
     ::SendMessageW(m_panelEdit, EM_SETCUEBANNER, TRUE,
                    reinterpret_cast<LPARAM>(
-                       m_overlay == Overlay::Prompt
-                           ? m_promptPlaceholder.c_str()
-                           : m_panel == Panel::OnlineSearch
-                                 ? L"歌名 / 歌手 / 歌单链接，空=热歌Top50"
-                                 : L"粘贴音源 .js 文件的 https 链接"));
+                       m_panel == Panel::OnlineSearch
+                           ? L"歌名 / 歌手 / 歌单链接，空=热歌Top50"
+                           : L"粘贴音源 .js 文件的 https 链接"));
 }
 
 D2D1_RECT_F JTApp::onlineListRect(const D2D1_RECT_F &panel) const
@@ -3101,6 +3112,8 @@ void JTApp::drawTopBar(const Layout &layout,
     if (m_controller.player()->playing()) {
         state = L"● PLAYING";
         stateColor = m_theme.colors.signal;
+    } else if (m_controller.player()->state() == PlayerEngine::State::Loading) {
+        state = L"● LOADING";
     } else if (m_controller.player()->state() == PlayerEngine::State::Paused) {
         state = L"● PAUSED";
         stateColor = m_theme.colors.gold;
@@ -3151,120 +3164,35 @@ void JTApp::drawLeftPanel(const Layout &layout)
     strokeRoundRect(layout.list, m_theme.colors.line,
                     dip(m_theme.metrics.borderWidth));
     const float rowH = dip(m_theme.metrics.rowHeight);
-    const int count = playlist->count();
-    const float headerH = rowH; // 本地列表吸顶占一行
-    const int displayCount = displayRowCount();
+    const int displayCount = displayRowCount(); // 无根行/吸顶，内容即列表
     {
         m_renderTarget->PushAxisAlignedClip(layout.list,
                                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         const int first = std::max(0, static_cast<int>(m_listScrollY / rowH));
         const int visible =
-            static_cast<int>((rectHeight(layout.list) - headerH) / rowH) + 2;
+            static_cast<int>(rectHeight(layout.list) / rowH) + 2;
         const int last = std::min(displayCount, first + visible);
         const float indexW = dip(38.0);
         const float durationW = dip(48.0);
         const float artistW = dip(82.0);
-        const float indent = dip(20.0); // 曲目行相对分类行缩进
-        int trackOrdinal = 0;           // 可见曲目序号（分类行不编号）
-        for (int d = 0; d < first; ++d) {
-            const int r = rowAtDisplayIndex(d);
-            if (r >= 0 && !playlist->isCategoryRow(r))
-                ++trackOrdinal;
-        }
+        int trackOrdinal = first; // 平铺可见序号
         if (displayCount == 0)
-            drawText(L"没有匹配的歌曲",
-                     D2D1::RectF(layout.list.left, layout.list.top + headerH,
-                                 layout.list.right, layout.list.bottom),
-                     m_formats.baseCenter.Get(), m_theme.colors.muted);
-        auto drawCategoryRow = [&](int row,
-                                   const PlaylistModel::Row *treeRow,
-                                   D2D1_RECT_F rowRect, bool floating) {
-            // 列表行：[-] 已展开 / [+] 已收起，点整行切换；多级按层级缩进
-            const float levelIndent = dip(18.0) * treeRow->depth;
-            const std::wstring currentCat =
-                playlist->currentIndex() >= 0
-                    ? playlist->trackAt(playlist->currentIndex()).category
-                    : std::wstring();
-            const bool hasCurrent =
-                !currentCat.empty()
-                && (currentCat == treeRow->category
-                    || (currentCat.size() > treeRow->category.size()
-                        && currentCat.compare(0, treeRow->category.size(),
-                                              treeRow->category)
-                               == 0
-                        && currentCat[treeRow->category.size()] == L'/'));
-            fillRect(rowRect, m_theme.colors.panelAlt, floating ? 1.0f : 0.85f);
-            if (hasCurrent && !treeRow->expanded) {
-                fillRect(D2D1::RectF(rowRect.left, rowRect.top,
-                                     rowRect.left + dip(3.0),
-                                     rowRect.bottom),
-                         m_theme.colors.accent);
-            }
-            if (row == m_focusRow) {
-                strokeRect(insetRect(rowRect, dip(1.0), dip(1.0)),
-                           m_theme.colors.signal,
-                           dip(m_theme.metrics.borderWidth), 0.65f);
-            }
-            const float boxSize = dip(15.0);
-            const float boxLeft = rowRect.left + dip(7.0) + levelIndent;
-            const float boxTop =
-                rowRect.top + (rowH - boxSize) * 0.5f;
-            D2D1_RECT_F box = D2D1::RectF(boxLeft, boxTop,
-                                          boxLeft + boxSize,
-                                          boxTop + boxSize);
-            strokeRect(box, m_theme.colors.muted,
-                       dip(m_theme.metrics.borderWidth));
-            drawText(treeRow->expanded ? L"-" : L"+", box,
-                     m_formats.monoCenter.Get(),
-                     hasCurrent ? m_theme.colors.signal
-                                : m_theme.colors.ink);
-            drawText(treeRow->category.substr(
-                         treeRow->category.find_last_of(L'/') ==
-                                 std::wstring::npos
-                             ? 0
-                             : treeRow->category.find_last_of(L'/') + 1),
-                     D2D1::RectF(box.right + dip(8.0), rowRect.top,
-                                 rowRect.right - durationW - spacing,
-                                 rowRect.bottom),
-                     m_formats.baseLeft.Get(),
-                     hasCurrent ? m_theme.colors.signal
-                                : m_theme.colors.ink);
-            drawText(std::to_wstring(treeRow->trackCount) + L" 首",
-                     D2D1::RectF(rowRect.right - durationW, rowRect.top,
-                                 rowRect.right - dip(6.0),
-                                 rowRect.bottom),
-                     m_formats.monoRight.Get(), m_theme.colors.muted);
-            drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
-                     rowRect.right - pad, rowRect.bottom - dip(1.0),
-                     m_theme.colors.line,
-                     dip(m_theme.metrics.borderWidth), 0.45f);
-            if (floating) {
-                // 浮空根列表：底部强调线 + 阴影，与下方曲目分开
-                drawLine(rowRect.left, rowRect.bottom - dip(1.0),
-                         rowRect.right, rowRect.bottom - dip(1.0),
-                         m_theme.colors.signal,
-                         dip(m_theme.metrics.borderWidth), 0.8f);
-                fillRect(D2D1::RectF(rowRect.left, rowRect.bottom,
-                                     rowRect.right,
-                                     rowRect.bottom + dip(4.0)),
-                         m_theme.colors.bg, 0.35f);
-            }
-        };
+            drawText(playlist->filter().empty()
+                         ? L"播放列表为空，右键空白区导入文件 / 文件夹"
+                         : L"没有匹配的歌曲",
+                     layout.list, m_formats.baseCenter.Get(),
+                     m_theme.colors.muted);
         for (int display = first; display < last; ++display) {
             const int row = rowAtDisplayIndex(display);
-            const PlaylistModel::Row *treeRow = playlist->rowAt(row);
-            if (!treeRow)
+            const PlaylistModel::Row *flatRow = playlist->rowAt(row);
+            if (!flatRow)
                 continue;
-            const float top = layout.list.top + headerH + display * rowH -
+            const float top = layout.list.top + display * rowH -
                               static_cast<float>(m_listScrollY);
             D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
                                               layout.list.right, top + rowH);
-            if (treeRow->isCategory) {
-                drawCategoryRow(row, treeRow, rowRect, false);
-                continue;
-            }
             ++trackOrdinal;
-            const int source = treeRow->sourceIndex;
+            const int source = flatRow->sourceIndex;
             const Track track = playlist->trackAt(source);
             const bool current = source == playlist->currentIndex();
             const bool selected = m_selectedRows.count(row) != 0;
@@ -3284,8 +3212,7 @@ void JTApp::drawLeftPanel(const Layout &layout)
             }
             wchar_t indexBuf[16] = {};
             swprintf_s(indexBuf, L"%02d", trackOrdinal);
-            const float trackIndent =
-                indent + dip(18.0) * std::max(0, treeRow->depth - 1);
+            const float trackIndent = dip(7.0); // 平铺统一缩进
             drawText(indexBuf,
                      D2D1::RectF(rowRect.left + trackIndent, rowRect.top,
                                  rowRect.left + trackIndent + indexW,
@@ -3311,26 +3238,14 @@ void JTApp::drawLeftPanel(const Layout &layout)
                      rowRect.right - pad, rowRect.bottom - dip(1.0),
                      m_theme.colors.line, dip(m_theme.metrics.borderWidth), 0.45f);
         }
-        // 本地列表吸顶一行，滚动区在其下（根行不重复画）
-        for (int i = 0; i < 1; ++i) {
-            const int root = pinnedRootRow(false);
-            const PlaylistModel::Row *rootRow = playlist->rowAt(root);
-            if (rootRow)
-                drawCategoryRow(root, rootRow,
-                                D2D1::RectF(layout.list.left,
-                                            layout.list.top + i * rowH,
-                                            layout.list.right,
-                                            layout.list.top + (i + 1) * rowH),
-                                true);
-        }
         m_renderTarget->PopAxisAlignedClip();
 
         const double contentH = displayCount * static_cast<double>(rowH);
-        const double viewportH = rectHeight(layout.list) - headerH;
+        const double viewportH = rectHeight(layout.list);
         if (contentH > viewportH) {
             const float trackW = dip(7.0);
             D2D1_RECT_F track = D2D1::RectF(layout.list.right - trackW,
-                                            layout.list.top + headerH,
+                                            layout.list.top,
                                             layout.list.right, layout.list.bottom);
             fillRect(track, m_theme.colors.panelAlt, 0.8f);
             const float thumbH = std::max(
@@ -4124,62 +4039,19 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
     return nullptr;
 }
 
-int JTApp::pinnedRootRow(bool online)
-{
-    if (online)
-        return -1; // 在线列表已取消
-    PlaylistModel *playlist = m_controller.playlist();
-    const std::wstring &name = PlaylistModel::localListName();
-    for (int r = 0; r < playlist->count(); ++r) {
-        const PlaylistModel::Row *row = playlist->rowAt(r);
-        if (row && row->isCategory && row->depth == 0
-            && row->category == name)
-            return r;
-    }
-    return -1;
-}
-
-bool JTApp::isPinnedRootRow(int row)
-{
-    return row >= 0 && (row == pinnedRootRow(false)
-                        || row == pinnedRootRow(true));
-}
-
 int JTApp::displayRowCount()
 {
-    int pinned = 0;
-    if (pinnedRootRow(false) >= 0)
-        ++pinned;
-    if (pinnedRootRow(true) >= 0)
-        ++pinned;
-    return std::max(0, m_controller.playlist()->count() - pinned);
+    return m_controller.playlist()->count();
 }
 
 int JTApp::displayIndexOfRow(int row)
 {
-    if (row < 0 || isPinnedRootRow(row))
-        return -1;
-    int display = row;
-    for (int r = 0; r < row; ++r)
-        if (isPinnedRootRow(r))
-            --display;
-    return display;
+    return row >= 0 && row < displayRowCount() ? row : -1;
 }
 
 int JTApp::rowAtDisplayIndex(int display)
 {
-    if (display < 0)
-        return -1;
-    int seen = 0;
-    PlaylistModel *playlist = m_controller.playlist();
-    for (int r = 0; r < playlist->count(); ++r) {
-        if (isPinnedRootRow(r))
-            continue; // 根列表只在吸顶区显示，滚动区不重复
-        if (seen == display)
-            return r;
-        ++seen;
-    }
-    return -1;
+    return display >= 0 && display < displayRowCount() ? display : -1;
 }
 
 int JTApp::listRowAt(float x, float y)
@@ -4187,12 +4059,9 @@ int JTApp::listRowAt(float x, float y)
     if (!contains(m_layout.list, x, y))
         return -1;
     const float rowH = dip(m_theme.metrics.rowHeight);
-    // 吸顶区优先命中（展开/收起、跳转、右键都作用于本地列表）
-    if (y < m_layout.list.top + rowH)
-        return pinnedRootRow(false);
     const int display = static_cast<int>(
-        (y - m_layout.list.top - rowH + m_listScrollY) / rowH);
-    return rowAtDisplayIndex(display);
+        (y - m_layout.list.top + m_listScrollY) / rowH);
+    return rowAtDisplayIndex(display); // 空白区返回 -1（顶层右键菜单）
 }
 
 void JTApp::clampListScroll()
@@ -4201,15 +4070,15 @@ void JTApp::clampListScroll()
         return; // 猫形不显示列表，滚动位置保持不变
     const float rowH = dip(m_theme.metrics.rowHeight);
     const double contentH = displayRowCount() * static_cast<double>(rowH);
-    const double viewportH = rectHeight(m_layout.list) - rowH;
+    const double viewportH = rectHeight(m_layout.list);
     m_listScrollY = std::clamp(m_listScrollY, 0.0,
                                std::max(0.0, contentH - viewportH));
 }
 
 void JTApp::ensureRowVisible(int row)
 {
-    if (row < 0 || catModeActive() || isPinnedRootRow(row))
-        return; // 根列表常显，永远可见
+    if (row < 0 || catModeActive())
+        return;
     if (rectHeight(m_layout.list) <= 0.0f)
         m_layout = computeLayout();
     const float rowH = dip(m_theme.metrics.rowHeight);
@@ -4218,7 +4087,7 @@ void JTApp::ensureRowVisible(int row)
         return;
     const double top = display * static_cast<double>(rowH);
     const double bottom = top + rowH;
-    const double viewportH = rectHeight(m_layout.list) - rowH;
+    const double viewportH = rectHeight(m_layout.list);
     if (top < m_listScrollY)
         m_listScrollY = top;
     else if (bottom > m_listScrollY + viewportH)
@@ -4237,22 +4106,17 @@ void JTApp::selectRow(int row, bool ctrl, bool shift, bool ensureVisible)
             m_selectedRows.clear();
         const int first = std::min(m_anchorRow, row);
         const int last = std::max(m_anchorRow, row);
-        for (int i = first; i <= last; ++i) {
-            if (!m_controller.playlist()->isCategoryRow(i))
-                m_selectedRows.insert(i); // 分类行不入选中集（删除只删曲目）
-        }
+        for (int i = first; i <= last; ++i)
+            m_selectedRows.insert(i);
     } else if (ctrl) {
-        if (!m_controller.playlist()->isCategoryRow(row)) {
-            if (m_selectedRows.count(row))
-                m_selectedRows.erase(row);
-            else
-                m_selectedRows.insert(row);
-        }
+        if (m_selectedRows.count(row))
+            m_selectedRows.erase(row);
+        else
+            m_selectedRows.insert(row);
         m_anchorRow = row;
     } else {
         m_selectedRows.clear();
-        if (!m_controller.playlist()->isCategoryRow(row))
-            m_selectedRows.insert(row);
+        m_selectedRows.insert(row);
         m_anchorRow = row;
     }
     m_focusRow = row;
@@ -4372,120 +4236,9 @@ std::wstring compactFileSize(unsigned long long bytes)
 }
 } // namespace
 
-// 增加子列表 / 导入歌单输入：主窗内自绘浮层（与属性/删除确认
-// 同一套 Theme 绘制，皮肤/深浅色自动跟随），不再弹原生灰色
-// 对话框。输入本体复用面板 EDIT（已在 DComp 宿主上层、底色
-// 随 Theme），浮层只画标题/标签/输入框衬底/按钮。
-D2D1_RECT_F JTApp::promptEditRect() const
-{
-    const D2D1_RECT_F box = overlayRect();
-    return D2D1::RectF(box.left + dip(24.0), box.top + dip(92.0),
-                       box.right - dip(24.0), box.top + dip(132.0));
-}
-
-void JTApp::openPrompt(PromptKind kind, const std::wstring &title,
-                       const std::wstring &label,
-                       const std::wstring &placeholder,
-                       const std::wstring &target)
-{
-    m_promptKind = kind;
-    m_promptTitle = title;
-    m_promptLabel = label;
-    m_promptPlaceholder = placeholder;
-    m_promptTarget = target;
-    m_overlay = Overlay::Prompt;
-    m_overlayRow = -1;
-    m_overlayHover = 0;
-    if (m_searchEdit)
-        ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
-    if (m_panelEdit)
-        ::SetWindowTextW(m_panelEdit, L"");
-    applyWindowRegion(); // 猫形时临时矩形，浮层四角不被裁
-    layoutPanelEdit();   // EDIT 移到浮层输入框内并显示
-    if (m_panelEdit) {
-        ::SetFocus(m_panelEdit); // 打开即输入
-        ::SendMessageW(m_panelEdit, EM_SETSEL, 0, -1);
-    }
-    invalidate();
-}
-
-void JTApp::confirmPrompt()
-{
-    if (m_overlay != Overlay::Prompt)
-        return;
-    const PromptKind kind = m_promptKind;
-    const std::wstring target = m_promptTarget;
-    const std::wstring value = text::trim(panelEditText());
-    closeOverlay(); // 先关浮层隐藏 EDIT，再执行动作
-    ::SetFocus(m_hwnd);
-    if (kind == PromptKind::AddSubList) {
-        if (value.empty()) {
-            showNotice(L"子列表名为空");
-        } else if (m_controller.playlist()->addSubList(target, value)) {
-            showNotice(L"已增加子列表：" + value);
-        } else {
-            showNotice(L"子列表已存在：" + value);
-        }
-    } else if (kind == PromptKind::ImportPlaylist) {
-        if (value.empty())
-            showNotice(L"链接为空");
-        else
-            doImportPlaylist(target, value);
-    }
-    invalidate();
-}
-
-
 void JTApp::openContextMenu(int row, float x, float y)
 {
-    PlaylistModel *playlist = m_controller.playlist();
-    m_contextIsList = playlist->isCategoryRow(row);
-    m_contextIsLocalSide = false;
-    m_contextIsOnlineSide = false;
-    m_contextIsOnlineList = false;
-    m_contextHasOnlineTrack = false;
-    m_contextDownloadCount = 0;
-    m_contextCacheBytes = 0;
-    auto underList = [](const std::wstring &path,
-                        const std::wstring &root) {
-        return path == root
-            || (path.size() > root.size()
-                && path.compare(0, root.size(), root) == 0
-                && path[root.size()] == L'/');
-    };
-    if (m_contextIsList) {
-        const PlaylistModel::Row *r = playlist->rowAt(row);
-        const std::wstring category = r ? r->category : std::wstring();
-        (void)underList;
-        m_contextIsLocalSide = true; // 在线列表已取消，列表全是本地
-        m_contextIsOnlineSide = false;
-        m_contextIsOnlineList = false;
-        if (m_contextIsOnlineList)
-            m_contextCacheBytes = onlineCacheBytes({});
-        // 整表下载数：该列表（含子列表）里的在线曲目
-        for (const Track &track : playlist->tracks())
-            if (track.isOnline() && underList(track.category, category))
-                ++m_contextDownloadCount;
-    } else {
-        for (int selected : m_selectedRows) {
-            const int source = playlist->sourceIndexAtRow(selected);
-            if (source >= 0 && playlist->trackAt(source).isOnline())
-                ++m_contextDownloadCount;
-        }
-        m_contextHasOnlineTrack = m_contextDownloadCount > 0;
-        if (m_contextHasOnlineTrack) {
-            std::vector<std::wstring> prefixes;
-            for (int selected : m_selectedRows) {
-                const int source = playlist->sourceIndexAtRow(selected);
-                if (source >= 0 && playlist->trackAt(source).isOnline()) {
-                    const Track &track = playlist->trackAt(source);
-                    prefixes.push_back(onlineCachePrefix(
-                        track.onlinePlatform, track.songmid));
-                }
-            }
-            m_contextCacheBytes = onlineCacheBytes(prefixes);
-        }
-    }
+    m_contextIsBlank = row < 0; // 空白区：导入文件/文件夹；歌曲行：歌曲项
     m_overlay = Overlay::ContextMenu;
     m_overlayRow = row;
     m_menuX = x;
@@ -4499,11 +4252,6 @@ void JTApp::openContextMenu(int row, float x, float y)
 
 void JTApp::closeOverlay()
 {
-    if (m_overlay == Overlay::Prompt) {
-        m_promptKind = PromptKind::None;
-        if (m_panelEdit)
-            ::ShowWindow(m_panelEdit, SW_HIDE);
-    }
     m_overlay = Overlay::None;
     m_overlayRow = -1;
     m_overlayHover = 0;
@@ -4521,13 +4269,7 @@ D2D1_RECT_F JTApp::overlayRect() const
         // 与 buildOverlayHits 项数一致：列表行基础 3 项（增子列表/
         // 导入/删列表），在线侧或含在线曲目多「下载」，在线根行
         // 再多「清除缓存」；曲目行基础 3 项，含在线曲目多下载+清缓存
-        const int items =
-            m_contextIsList
-                ? 3 + ((m_contextIsOnlineSide || m_contextDownloadCount > 0)
-                           ? 2 // 下载 + 定位缓存
-                           : 0)
-                      + (m_contextIsOnlineList ? 1 : 0)
-                : 3 + (m_contextHasOnlineTrack ? 3 : 0);
+        const int items = m_contextIsBlank ? 2 : 3; // 空白:导入x2 歌曲:属性/定位/删除
         const float height =
             dip(6.0) * 2 + dip(38.0) * items + dip(9.0);
         float left = m_menuX;
@@ -4540,10 +4282,6 @@ D2D1_RECT_F JTApp::overlayRect() const
     }
     float wantW = dip(460.0);
     float wantH = dip(216.0);
-    if (m_overlay == Overlay::Prompt) {
-        wantW = dip(560.0); // 歌单链接较长，输入框给宽一点
-        wantH = dip(216.0);
-    }
     if (m_overlay == Overlay::Properties) {
         wantW = dip(660.0);
         wantH = dip(56.0) + dip(30.0) *
@@ -4580,29 +4318,12 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
                 action);
             y += itemH;
         };
-        if (m_contextIsList) {
-            // 本地列表：增加子列表 / 导入文件夹 / 删除列表
-            // 在线列表：增加子列表 / 导入歌单 / 下载 /
-            //          （根行：清除缓存）/ 删除列表
-            item(kOverlayAddSubList);
-            item(m_contextIsLocalSide ? kOverlayImportFolder
-                                      : kOverlayImportPlaylist);
-            if (m_contextIsOnlineSide || m_contextDownloadCount > 0) {
-                item(kOverlayDownload);    // 下载整表在线曲目
-                item(kOverlayLocateCache); // 打开缓存目录
-            }
-            if (m_contextIsOnlineList)
-                item(kOverlayClearCache);
-            y += dip(9.0); // 分隔线
-            item(kOverlayDeleteList);
+        if (m_contextIsBlank) {
+            item(kOverlayImportFiles);
+            item(kOverlayImportFolder);
         } else {
             item(kOverlayProperties);
             item(kOverlayLocate);
-            if (m_contextHasOnlineTrack) {
-                item(kOverlayDownload);    // 下载选中在线曲目
-                item(kOverlayLocateCache); // 定位选中曲目的缓存文件
-                item(kOverlayClearCache);  // 清选中在线曲目的缓存
-            }
             y += dip(9.0); // 分隔线
             item(kOverlayDelete);
         }
@@ -4617,15 +4338,14 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
                         box.bottom - dip(48.0), box.right - dip(24.0),
                         box.bottom - dip(14.0)),
             kOverlayClose);
-    } else { // ConfirmDelete：取消 / 删除；Prompt：取消 / 确定
+    } else { // ConfirmDelete：取消 / 删除
         const float rowY = box.bottom - dip(52.0);
         add(D2D1::RectF(box.right - dip(24.0) - dip(216.0), rowY,
                         box.right - dip(24.0) - dip(112.0), rowY + dip(36.0)),
             kOverlayCancel);
         add(D2D1::RectF(box.right - dip(24.0) - dip(100.0), rowY,
                         box.right - dip(24.0), rowY + dip(36.0)),
-            m_overlay == Overlay::Prompt ? kOverlayPromptOk
-                                         : kOverlayConfirmDelete);
+            kOverlayConfirmDelete);
     }
     return hits;
 }
@@ -4667,14 +4387,34 @@ void JTApp::openProperties(int row)
     if (source < 0)
         return;
     const Track track = playlist->trackAt(source);
+    const HWND hwnd = m_hwnd;
+    showNotice(L"正在读取属性…");
+    // 标签读取（FFmpeg）在 worker，UI 只展示结果
+    std::thread([hwnd, row, track] {
+        auto *event = new PropertiesEvent();
+        event->row = row;
+        event->track = track;
+        event->haveTags = !track.isOnline() && ffmpeg::available()
+            && ffmpeg::readTags(track.path, event->tags, false);
+        ffmpeg::releaseIfIdle();
+        if (!::PostMessageW(hwnd, kImportEventMsg, 1,
+                            reinterpret_cast<LPARAM>(event)))
+            delete event;
+    }).detach();
+    invalidate();
+}
+
+void JTApp::handlePropertiesEvent(void *eventPtr)
+{
+    std::unique_ptr<PropertiesEvent> event(
+        static_cast<PropertiesEvent *>(eventPtr));
+    const int row = event->row;
+    const Track track = event->track;
     const std::wstring path = track.isOnline()
         ? L"QQ音乐在线歌曲（双击播放）"
         : nativePath(track.path);
-
-    TrackTags tags;
-    const bool haveTags =
-        ffmpeg::available() && ffmpeg::readTags(track.path, tags, false);
-    ffmpeg::releaseIfIdle(); // 属性读完即卸载（播放中 FFmpeg 格式不受影响）
+    const TrackTags &tags = event->tags;
+    const bool haveTags = event->haveTags;
 
     auto pick = [](const std::wstring &a, const std::wstring &b) {
         return !a.empty() ? a : (!b.empty() ? b : std::wstring(L"—"));
@@ -4755,10 +4495,8 @@ void JTApp::openProperties(int row)
 void JTApp::requestDeleteSelected()
 {
     m_pendingDeleteRows.clear();
-    for (int row : m_selectedRows) {
-        if (!m_controller.playlist()->isCategoryRow(row))
-            m_pendingDeleteRows.push_back(row);
-    }
+    for (int row : m_selectedRows)
+        m_pendingDeleteRows.push_back(row);
     if (m_pendingDeleteRows.empty())
         return;
     m_overlay = Overlay::ConfirmDelete;
@@ -4799,114 +4537,16 @@ bool JTApp::overlayMouseDown(float x, float y)
             openProperties(row);
             break;
         case kOverlayDelete:
-            // 右键行已在选中集里（未选中时右键已单选），按选中集确认
             requestDeleteSelected();
             break;
-        case kOverlayAddSubList: {
-            const PlaylistModel::Row *r =
-                m_controller.playlist()->rowAt(row);
-            const std::wstring parent = r ? r->category : std::wstring();
-            if (!parent.empty())
-                openPrompt(PromptKind::AddSubList, L"增加子列表",
-                           L"在「" + parent + L"」下增加子列表：",
-                           L"输入子列表名称，回车确定", parent);
-            else
-                closeOverlay();
-            break;
-        }
-        case kOverlayClearCache: {
-            const bool all = m_contextIsOnlineList;
+        case kOverlayImportFiles:
             closeOverlay();
-            clearOnlineCache(all); // 根行清全部，曲目清选中
+            addFilesDialog();
             break;
-        }
-        case kOverlayLocateCache: {
-            const bool all = m_contextIsList;
+        case kOverlayImportFolder:
             closeOverlay();
-            locateOnlineCache(all); // 列表开缓存目录，曲目定位缓存文件
+            addFolderDialog(false); // 空白区导入不自动播放
             break;
-        }
-        case kOverlayPromptOk:
-            confirmPrompt();
-            break;
-        case kOverlayDeleteList: {
-            const PlaylistModel::Row *r =
-                m_controller.playlist()->rowAt(row);
-            const std::wstring name = r ? r->category : std::wstring();
-            closeOverlay();
-            if (m_controller.playlist()->isDefaultList(name)) {
-                showNotice(L"本地列表不能删除");
-            } else if (!name.empty()
-                       && ::MessageBoxW(
-                              m_hwnd,
-                              (L"删除列表「" + name +
-                               L"」及其子列表和其中歌曲？\n"
-                               L"仅从播放列表移除，不删除磁盘文件。")
-                                  .c_str(),
-                              L"JT Player", MB_YESNO | MB_ICONQUESTION
-                                                | MB_DEFBUTTON2)
-                              == IDYES) {
-                m_controller.playlist()->removeList(name);
-                m_selectedRows.clear();
-                m_focusRow = -1;
-                clampListScroll();
-                showNotice(L"已删除列表：" + name);
-            }
-            break;
-        }
-        case kOverlayImportFolder: {
-            const PlaylistModel::Row *r =
-                m_controller.playlist()->rowAt(row);
-            const std::wstring target = r ? r->category : std::wstring();
-            closeOverlay();
-            // 本地根列表传空（已有曲目不搬动）；子列表进该子列表。
-            // 右键导入不自动播放，只报新增数
-            addFolderDialog(
-                target == PlaylistModel::localListName()
-                    ? std::wstring()
-                    : target,
-                false);
-            break;
-        }
-        case kOverlayDownload: {
-            std::vector<int> indices;
-            PlaylistModel *playlist = m_controller.playlist();
-            if (m_contextIsList) {
-                const PlaylistModel::Row *r = playlist->rowAt(row);
-                const std::wstring category =
-                    r ? r->category : std::wstring();
-                for (int i = 0; i < playlist->totalCount(); ++i) {
-                    const Track &track = playlist->tracks()[size_t(i)];
-                    if (track.isOnline()
-                        && (track.category == category
-                            || (track.category.size() > category.size()
-                                && track.category.compare(
-                                       0, category.size(), category)
-                                       == 0
-                                && track.category[category.size()]
-                                       == L'/')))
-                        indices.push_back(i); // 整表（含子列表）
-                }
-            } else {
-                for (int selected : m_selectedRows) {
-                    const int source =
-                        playlist->sourceIndexAtRow(selected);
-                    if (source >= 0
-                        && playlist->trackAt(source).isOnline())
-                        indices.push_back(source); // 选中多少下多少
-                }
-            }
-            closeOverlay();
-            queuePlaylistDownloads(indices);
-            break;
-        }
-        case kOverlayImportPlaylist: {
-            const PlaylistModel::Row *r =
-                m_controller.playlist()->rowAt(row);
-            const std::wstring target = r ? r->category : std::wstring();
-            importPlaylist(target); // 打开自绘输入浮层，进该列表
-            break;
-        }
         case kOverlayConfirmDelete:
             confirmDelete();
             break;
@@ -4922,10 +4562,8 @@ bool JTApp::overlayMouseDown(float x, float y)
         return true;
     }
     if (!contains(box, x, y)) {
-        closeOverlay(); // 点浮层外关闭（确认框/输入框点外 = 取消）
+        closeOverlay();
         ::SetFocus(m_hwnd);
-    } else if (m_overlay == Overlay::Prompt && m_panelEdit) {
-        ::SetFocus(m_panelEdit); // 点浮层空白处回到输入框
     }
     invalidate();
     return true; // 浮层打开时吞掉所有点击
@@ -4955,8 +4593,7 @@ void JTApp::drawOverlay()
         const int selected = static_cast<int>(m_selectedRows.size());
         for (const PanelHit &hit : m_overlayHits) {
             const bool hover = m_overlayHover == hit.action;
-            const bool danger = hit.action == kOverlayDelete
-                                || hit.action == kOverlayDeleteList;
+            const bool danger = hit.action == kOverlayDelete;
             if (hover)
                 fillRoundRect(hit.rect,
                               danger ? m_theme.colors.accent
@@ -4969,34 +4606,12 @@ void JTApp::drawOverlay()
             } else if (hit.action == kOverlayProperties) {
                 label = L"属性";
                 hint = L"INFO";
-            } else if (hit.action == kOverlayAddSubList) {
-                label = L"增加子列表";
-                hint = L"ADD";
-            } else if (hit.action == kOverlayImportPlaylist) {
-                label = L"导入歌单";
-                hint = L"LINK";
+            } else if (hit.action == kOverlayImportFiles) {
+                label = L"导入文件";
+                hint = L"FILE";
             } else if (hit.action == kOverlayImportFolder) {
                 label = L"导入文件夹";
                 hint = L"DIR";
-            } else if (hit.action == kOverlayDownload) {
-                label = (!m_contextIsList && m_contextDownloadCount > 1)
-                    ? L"下载选中（"
-                          + std::to_wstring(m_contextDownloadCount)
-                          + L" 首）"
-                    : L"下载";
-                hint = m_contextDownloadCount > 0
-                    ? std::to_wstring(m_contextDownloadCount) + L"首"
-                    : L"DL";
-            } else if (hit.action == kOverlayLocateCache) {
-                label = L"定位缓存";
-                hint = L"CACHE";
-            } else if (hit.action == kOverlayClearCache) {
-                label = m_contextIsOnlineList ? L"清除缓存"
-                                              : L"清除选中缓存";
-                hint = compactFileSize(m_contextCacheBytes);
-            } else if (hit.action == kOverlayDeleteList) {
-                label = L"删除列表";
-                hint = L"DELETE";
             } else {
                 label = selected > 1
                     ? L"删除（" + std::to_wstring(selected) + L" 首）"
@@ -5019,8 +4634,7 @@ void JTApp::drawOverlay()
         }
         // 删除项上方分隔线
         for (const PanelHit &hit : m_overlayHits) {
-            if (hit.action == kOverlayDelete
-                || hit.action == kOverlayDeleteList) {
+            if (hit.action == kOverlayDelete) {
                 drawLine(box.left + dip(10.0), hit.rect.top - dip(4.5),
                          box.right - dip(10.0), hit.rect.top - dip(4.5),
                          m_theme.colors.line,
@@ -5031,9 +4645,7 @@ void JTApp::drawOverlay()
     }
 
     // 属性 / 删除确认 / 输入浮层：标题 + 关闭 ×（同一套面板风格）
-    drawText(m_overlay == Overlay::Properties ? L"属性"
-             : m_overlay == Overlay::Prompt   ? m_promptTitle
-                                              : L"删除歌曲",
+    drawText(m_overlay == Overlay::Properties ? L"属性" : L"删除歌曲",
              D2D1::RectF(box.left + dip(24.0), box.top + dip(6.0),
                          box.right - dip(60.0), box.top + dip(42.0)),
              m_formats.titleLeft.Get(),
@@ -5079,39 +4691,6 @@ void JTApp::drawOverlay()
                 hit.rect.top > box.top + dip(48.0)) {
                 drawPanelButton(hit.rect, L"关闭", false,
                                 m_overlayHover == kOverlayClose);
-            }
-        }
-        return;
-    }
-
-    if (m_overlay == Overlay::Prompt) {
-        drawText(m_promptLabel,
-                 D2D1::RectF(box.left + dip(24.0), box.top + dip(56.0),
-                             box.right - dip(24.0), box.top + dip(86.0)),
-                 m_formats.baseLeft.Get(), m_theme.colors.muted);
-        // 输入框衬底与搜索/关键词框同款：panelAlt 底 + signal 边
-        const D2D1_RECT_F editBox = promptEditRect();
-        fillRoundRect(editBox, m_theme.colors.panelAlt);
-        strokeRoundRect(editBox, m_theme.colors.signal,
-                        std::max(1.0f, dip(m_theme.metrics.borderWidth)));
-        drawText(L"回车确定 · Esc 取消",
-                 D2D1::RectF(box.left + dip(24.0), box.top + dip(138.0),
-                             box.right - dip(24.0), box.top + dip(162.0)),
-                 m_formats.smallLeft.Get(), m_theme.colors.muted);
-        for (const PanelHit &hit : m_overlayHits) {
-            if (hit.action == kOverlayCancel) {
-                drawPanelButton(hit.rect, L"取消", false,
-                                m_overlayHover == kOverlayCancel);
-            } else if (hit.action == kOverlayPromptOk) {
-                // 确定键信号色主按钮（与通知条/当前歌词同色系）
-                fillRoundRect(hit.rect, m_theme.colors.signal);
-                strokeRoundRect(hit.rect,
-                                m_overlayHover == kOverlayPromptOk
-                                    ? m_theme.colors.buttonHover
-                                    : m_theme.colors.signal,
-                                dip(m_theme.metrics.borderWidth));
-                drawText(L"确定", hit.rect, m_formats.smallCenter.Get(),
-                         m_theme.colors.bg);
             }
         }
         return;
@@ -5239,6 +4818,44 @@ void JTApp::activateButton(ButtonId id)
     invalidate();
 }
 
+void JTApp::importPathsAsync(std::vector<std::wstring> paths,
+                             bool playFirst, bool noticeAdded)
+{
+    if (paths.empty())
+        return;
+    const HWND hwnd = m_hwnd;
+    showNotice(L"正在导入…");
+    // 文件夹扫描/歌单解析在 worker，UI 线程只把展开结果入列表
+    std::thread([hwnd, paths = std::move(paths), playFirst,
+                 noticeAdded] {
+        auto *event = new ImportEvent();
+        event->paths = PlaylistModel::expandImportPaths(paths);
+        event->playFirst = playFirst;
+        event->noticeAdded = noticeAdded;
+        if (!::PostMessageW(hwnd, kImportEventMsg, 0,
+                            reinterpret_cast<LPARAM>(event)))
+            delete event;
+    }).detach();
+    invalidate();
+}
+
+void JTApp::handleImportEvent(void *eventPtr)
+{
+    std::unique_ptr<ImportEvent> event(static_cast<ImportEvent *>(eventPtr));
+    const int before = m_controller.playlist()->totalCount();
+    const int added =
+        m_controller.playlist()->addPaths(event->paths);
+    if (event->playFirst
+        && m_controller.playlist()->totalCount() > before)
+        m_controller.playAtIndex(before);
+    else if (event->noticeAdded)
+        showNotice(added > 0
+                       ? L"已导入：新增 " + std::to_wstring(added) + L" 首"
+                       : L"没有新增歌曲");
+    clampListScroll();
+    invalidate();
+}
+
 void JTApp::addFilesDialog()
 {
     std::vector<wchar_t> buffer(65536, L'\0');
@@ -5269,11 +4886,10 @@ void JTApp::addFilesDialog()
             p += name.size() + 1;
         }
     }
-    if (!paths.empty())
-        m_controller.addPathsAndPlay(paths);
+    importPathsAsync(std::move(paths), true, false);
 }
 
-void JTApp::addFolderDialog(const std::wstring &category, bool playFirst)
+void JTApp::addFolderDialog(bool playFirst)
 {
     BROWSEINFOW bi = {};
     bi.hwndOwner = m_hwnd;
@@ -5287,54 +4903,24 @@ void JTApp::addFolderDialog(const std::wstring &category, bool playFirst)
     CoTaskMemFree(pidl);
     if (!ok)
         return;
-    const int before = m_controller.playlist()->totalCount();
-    const int added =
-        m_controller.playlist()->addFolderPath(path, category);
-    if (playFirst && m_controller.playlist()->totalCount() > before)
-        m_controller.playAtIndex(before);
-    else if (!playFirst)
-        showNotice(added > 0
-                       ? L"已导入文件夹：新增 "
-                             + std::to_wstring(added) + L" 首"
-                       : L"文件夹里没有新增歌曲");
-    invalidate();
+    importPathsAsync({path}, playFirst, !playFirst);
 }
 
 void JTApp::handleDroppedFiles(HDROP drop)
 {
     const UINT count = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-    std::vector<std::wstring> files;
-    int firstAdded = -1;
+    std::vector<std::wstring> paths;
     for (UINT i = 0; i < count; ++i) {
         const UINT len = ::DragQueryFileW(drop, i, nullptr, 0);
         if (len == 0)
             continue;
         std::vector<wchar_t> buf(len + 1, L'\0');
-        if (::DragQueryFileW(drop, i, buf.data(), len + 1) == 0)
-            continue;
-        std::wstring path(buf.data());
-        const DWORD attrs = GetFileAttributesW(path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES &&
-            (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-            const int before = m_controller.playlist()->totalCount();
-            m_controller.playlist()->addFolderPath(path);
-            if (firstAdded < 0 &&
-                m_controller.playlist()->totalCount() > before)
-                firstAdded = before;
-        } else {
-            files.push_back(std::move(path));
-        }
+        if (::DragQueryFileW(drop, i, buf.data(), len + 1) > 0)
+            paths.emplace_back(buf.data());
     }
     ::DragFinish(drop);
-    if (!files.empty()) {
-        const int before = m_controller.playlist()->totalCount();
-        m_controller.playlist()->addPaths(files);
-        if (firstAdded < 0 && m_controller.playlist()->totalCount() > before)
-            firstAdded = before;
-    }
-    if (firstAdded >= 0)
-        m_controller.playAtIndex(firstAdded);
-    invalidate();
+    // 文件夹/歌单展开在 worker，追加平铺列表并播第一首新增
+    importPathsAsync(std::move(paths), true, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -5591,7 +5177,7 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                             std::min(y + rowH, listRect.bottom)),
                 kPanelOnlineRow, i);
         }
-        // 底行：上一页/下一页 + 停止试听
+        // 底行：上一页/下一页 + 停止试听 + 一键下载整批
         const float rowY = panel.bottom - dip(52.0);
         add(D2D1::RectF(panel.left + padX, rowY,
                         panel.left + padX + dip(100.0), rowY + dip(36.0)),
@@ -5600,9 +5186,13 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
                         panel.left + padX + dip(212.0), rowY + dip(36.0)),
             kPanelOnlineNextPage);
         if (m_controller.previewActive())
-            add(D2D1::RectF(panel.right - padX - dip(160.0), rowY,
-                            panel.right - padX, rowY + dip(36.0)),
+            add(D2D1::RectF(panel.right - padX - dip(344.0), rowY,
+                            panel.right - padX - dip(184.0),
+                            rowY + dip(36.0)),
                 kPanelOnlineStopPreview);
+        add(D2D1::RectF(panel.right - padX - dip(172.0), rowY,
+                        panel.right - padX, rowY + dip(36.0)),
+            kPanelOnlineDownloadAll);
         return hits;
     }
 
@@ -6432,6 +6022,20 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
             drawPanelButton(hit.rect, L"停止试听", true,
                             hovered(hit.action, hit.arg));
             break;
+        case kPanelOnlineDownloadAll: {
+            const auto &st = m_downloadBatch.stats();
+            const std::wstring label = downloading()
+                ? L"下载中 " + std::to_wstring(st.processed()) + L"/"
+                      + std::to_wstring(st.total)
+                : m_onlineResults.empty()
+                      ? L"一键下载"
+                      : L"一键下载（"
+                            + std::to_wstring(m_onlineResults.size())
+                            + L"）";
+            drawPanelButton(hit.rect, label, downloading(),
+                            hovered(hit.action, hit.arg));
+            break;
+        }
         default:
             break;
         }
@@ -6456,18 +6060,8 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                   L"（设置→音源可改，徽章为可用音质）。"
             : L"尚未导入音源：先到「音源管理」导入第三方音源文件。";
     }
-    if (m_downloading) {
-        status = L"下载中：" + m_downloadName +
-                 (m_downloadQualityLabel.empty()
-                      ? std::wstring()
-                      : L"（" + m_downloadQualityLabel + L"）") +
-                 (m_downloadPercent >= 0
-                      ? L"  " + std::to_wstring(m_downloadPercent) + L"%"
-                      : L"  取链中…");
-        if (!m_downloadQueue.empty())
-            status += L"（队列 " +
-                      std::to_wstring(m_downloadQueue.size()) + L" 首）";
-    }
+    if (downloading())
+        status = downloadStatusText();
     drawText(status,
              D2D1::RectF(panel.left + dip(24.0), panel.top + dip(144.0),
                          panel.right - dip(24.0), panel.top + dip(178.0)),
@@ -6557,16 +6151,23 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                         row.right - dip(92.0), y + rowH - dip(6.0)),
             isPreview ? L"试听中" : L"试听", isPreview,
             hovered(kPanelOnlinePreview, i));
-        const bool isDownloading = m_downloading && i == m_downloadIndex;
+        const DownloadTask *rowTask = nullptr;
+        for (const DownloadTask &task : m_downloadQueue) {
+            if (task.resultIndex == i) {
+                rowTask = &task;
+                break;
+            }
+        }
         drawPanelButton(
             D2D1::RectF(row.right - dip(84.0), y + dip(6.0),
                         row.right - dip(8.0), y + rowH - dip(6.0)),
-            isDownloading
-                ? (m_downloadPercent >= 0
-                       ? std::to_wstring(m_downloadPercent) + L"%"
-                       : L"取链中")
-                : L"下载",
-            isDownloading, hovered(kPanelOnlineDownload, i));
+            rowTask ? (rowTask->active
+                           ? (rowTask->percent >= 0
+                                  ? std::to_wstring(rowTask->percent) + L"%"
+                                  : L"取链中")
+                           : L"排队中")
+                    : L"下载",
+            rowTask != nullptr, hovered(kPanelOnlineDownload, i));
     }
     m_renderTarget->PopAxisAlignedClip();
     // 页码（歌单/Top50 整表不分页，显示标题+首数）
@@ -6582,7 +6183,7 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
                                   L" 首"
                             : L""),
              D2D1::RectF(panel.left + dip(240.0), panel.bottom - dip(52.0),
-                         panel.right - dip(190.0), panel.bottom - dip(16.0)),
+                         panel.right - dip(364.0), panel.bottom - dip(16.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
 }
 
@@ -6615,19 +6216,30 @@ void JTApp::importSourcesDialog()
             p += name.size() + 1;
         }
     }
-    int imported = 0;
-    std::wstring lastError;
-    for (const std::wstring &path : paths) {
-        std::wstring error;
-        if (m_controller.sourceEngine()->importSource(path, &error))
-            ++imported;
-        else
-            lastError = error;
-    }
-    if (imported > 0)
-        showNotice(L"已导入 " + std::to_wstring(imported) + L" 个音源");
-    else if (!lastError.empty())
-        showNotice(lastError);
+    // 沙箱校验（QuickJS 试运行）在 worker，UI 不阻塞
+    const HWND hwnd = m_hwnd;
+    showNotice(L"正在导入音源…");
+    online::SourceEngine *engine = m_controller.sourceEngine();
+    std::thread([hwnd, engine, paths] {
+        int imported = 0;
+        std::wstring lastError;
+        for (const std::wstring &path : paths) {
+            std::wstring error;
+            if (engine->importSource(path, &error))
+                ++imported;
+            else
+                lastError = error;
+        }
+        auto *event = new OnlineEvent();
+        event->kind = OnlineEvent::SourceImportDone;
+        event->ok = imported > 0;
+        event->text = imported > 0
+            ? L"已导入 " + std::to_wstring(imported) + L" 个音源"
+            : lastError;
+        if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                            reinterpret_cast<LPARAM>(event)))
+            delete event;
+    }).detach();
     invalidate();
 }
 
@@ -6912,74 +6524,6 @@ void JTApp::previewOnlineTrack(int index)
     invalidate();
 }
 
-namespace {
-// 播放列表在线曲目 -> 在线曲目（取链播放/下载共用）
-online::OnlineTrack onlineTrackFromPlaylist(const Track &t)
-{
-    online::OnlineTrack track;
-    track.platform = t.onlinePlatform;
-    track.name = t.title;
-    track.singer = t.artist;
-    track.albumName = t.album;
-    track.albumId = t.albumId;
-    track.songmid = t.songmid;
-    track.strMediaMid = t.strMediaMid;
-    track.intervalSec = int(t.duration);
-    track.imgUrl = t.imgUrl;
-    track.musicInfoJson = t.musicInfoJson;
-    return track;
-}
-} // namespace
-
-void JTApp::playOnlineListTrack(int sourceIndex)
-{
-    const Track t = m_controller.playlist()->trackAt(sourceIndex);
-    if (!t.isOnline())
-        return;
-    if (m_controller.sourceEngine()->enabledCount() == 0) {
-        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
-        invalidate();
-        return;
-    }
-    const online::OnlineTrack track = onlineTrackFromPlaylist(t);
-    m_previewIndex = -1;
-    m_previewTrack = track;
-    m_controller.playlist()->setCurrentIndex(sourceIndex);
-    showNotice(L"取链中：" + t.title + L"…");
-    resolveAndPlay(-1, 0, ++m_onlineGeneration);
-    invalidate();
-}
-
-void JTApp::importPlaylist(const std::wstring &targetList)
-{
-    // 自绘输入浮层（随皮肤），确定后 confirmPrompt 调 doImportPlaylist
-    openPrompt(PromptKind::ImportPlaylist, L"导入歌单",
-               L"粘贴QQ音乐/网易云/酷我歌单分享链接：",
-               L"粘贴歌单分享链接，回车导入",
-               targetList.empty() ? PlaylistModel::localListName()
-                                  : targetList);
-}
-
-void JTApp::doImportPlaylist(const std::wstring &targetList,
-                             const std::wstring &link)
-{
-    m_importTargetList = targetList.empty()
-        ? PlaylistModel::localListName()
-        : targetList;
-    showNotice(L"正在导入歌单…");
-    const HWND hwnd = m_hwnd;
-    online::fetchPlaylistAsync(
-        link, [hwnd](online::PlaylistResult result) {
-            auto *event = new OnlineEvent();
-            event->kind = OnlineEvent::PlaylistImportDone;
-            event->playlist = std::move(result);
-            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
-                                reinterpret_cast<LPARAM>(event)))
-                delete event;
-        });
-    invalidate();
-}
-
 std::wstring JTApp::onlineCachePath(const online::OnlineTrack &track,
                                     const std::string &quality,
                                     const std::wstring &ext) const
@@ -7054,105 +6598,6 @@ void JTApp::pruneOnlineCache()
     }
 }
 
-void JTApp::clearOnlineCache(bool all)
-{
-    std::vector<std::wstring> prefixes;
-    if (!all) {
-        // 只清选中在线曲目的缓存（各音质/扩展名都算）
-        PlaylistModel *playlist = m_controller.playlist();
-        for (int selected : m_selectedRows) {
-            const int source = playlist->sourceIndexAtRow(selected);
-            if (source >= 0 && playlist->trackAt(source).isOnline()) {
-                const Track &track = playlist->trackAt(source);
-                prefixes.push_back(
-                    onlineCachePrefix(track.onlinePlatform, track.songmid));
-            }
-        }
-        if (prefixes.empty()) {
-            showNotice(L"选中无在线歌曲");
-            invalidate();
-            return;
-        }
-    }
-    ++m_onlineCacheGeneration; // 后台正在下载的缓存不再写回
-    unsigned long long freed = 0;
-    int removed = 0;
-    int failed = 0;
-    for (const OnlineCacheFile &file : listOnlineCacheFiles()) {
-        if (!cacheFileMatches(file, prefixes))
-            continue;
-        if (::DeleteFileW(file.path.c_str())) {
-            freed += file.size;
-            ++removed;
-        } else {
-            ++failed; // 正在播放的缓存文件删不掉，停播后再清
-        }
-    }
-    if (removed == 0 && failed == 0)
-        showNotice(all ? L"在线缓存为空" : L"选中歌曲没有缓存");
-    else if (failed > 0)
-        showNotice(L"已清缓存 " + compactFileSize(freed) + L"， " +
-                   std::to_wstring(failed) + L" 个使用中");
-    else
-        showNotice((all ? L"已清除在线缓存 " : L"已清选中缓存 ") +
-                   compactFileSize(freed));
-    invalidate();
-}
-
-bool JTApp::openCacheForTrack(const Track &track)
-{
-    const std::wstring prefix =
-        onlineCachePrefix(track.onlinePlatform, track.songmid);
-    std::wstring best;
-    unsigned long long bestSize = 0;
-    for (const OnlineCacheFile &file : listOnlineCacheFiles()) {
-        if (file.name.rfind(prefix, 0) != 0)
-            continue;
-        if (file.name.size() > 5
-            && file.name.compare(file.name.size() - 5, 5, L".part") == 0)
-            continue; // 下载中的半成品不算缓存
-        if (file.size > bestSize) { // 多音质缓存取最大的那份
-            bestSize = file.size;
-            best = file.path;
-        }
-    }
-    if (best.empty())
-        return false;
-    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(best.c_str());
-    if (!pidl)
-        return false;
-    ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-    ::ILFree(pidl);
-    return true;
-}
-
-void JTApp::locateOnlineCache(bool all)
-{
-    if (all) {
-        const std::wstring dir =
-            text::joinPath(text::appDataDir(), L"online-cache");
-        text::ensureDir(dir); // 没缓存也打开空目录，位置一目了然
-        if (reinterpret_cast<INT_PTR>(::ShellExecuteW(
-                m_hwnd, L"open", dir.c_str(), nullptr, nullptr,
-                SW_SHOWNORMAL))
-            <= 32)
-            showNotice(L"缓存目录：" + dir);
-        invalidate();
-        return;
-    }
-    PlaylistModel *playlist = m_controller.playlist();
-    for (int selected : m_selectedRows) {
-        const int source = playlist->sourceIndexAtRow(selected);
-        if (source >= 0 && playlist->trackAt(source).isOnline()
-            && openCacheForTrack(playlist->trackAt(source))) {
-            invalidate();
-            return; // 定位第一首有缓存的选中曲目
-        }
-    }
-    showNotice(L"选中歌曲没有缓存，播放或下载后才有");
-    invalidate();
-}
-
 void JTApp::cacheOnlineTrack(const online::OnlineTrack &track,
                              const std::string &quality,
                              const std::wstring &url)
@@ -7202,17 +6647,20 @@ void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
         // 在线缓存本地：有缓存直接播本地，免取链
         const std::wstring cached = findOnlineCache(track, chain);
         if (!cached.empty()) {
-            if (m_controller.playPreview(track, cached)) {
-                m_onlineStatus = L"本地缓存播放：" + track.name + L" - " +
-                                 track.singer;
-                showNotice(m_onlineStatus);
-                invalidate();
-                return;
-            }
-            ::DeleteFileW(cached.c_str()); // 缓存损坏，删掉走在线
+            // 异步打开：失败经 onPreviewOpenFailed 删缓存走在线
+            m_previewCachePath = cached;
+            m_previewQualityPos = 0;
+            m_previewGeneration = generation;
+            m_controller.playPreview(track, cached);
+            m_onlineStatus = L"本地缓存播放：" + track.name + L" - "
+                             + track.singer;
+            showNotice(m_onlineStatus);
+            invalidate();
+            return;
         }
     }
     if (qualityPos >= static_cast<int>(chain.size())) {
+        m_previewCachePath.clear();
         m_onlineStatus = L"试听失败：所有音质取链都失败，换个音源试试。";
         m_previewIndex = -1;
         if (m_controller.previewActive())
@@ -7240,132 +6688,268 @@ void JTApp::resolveAndPlay(int index, int qualityPos, int generation)
         });
 }
 
-void JTApp::downloadOnlineTrack(int index)
+namespace {
+std::string downloadKeyOf(const online::OnlineTrack &track)
 {
-    if (index < 0 || index >= static_cast<int>(m_onlineResults.size()))
-        return;
-    if (m_controller.sourceEngine()->enabledCount() == 0) {
-        m_onlineStatus = L"尚未导入音源，先到「音源管理」导入第三方音源文件。";
-        invalidate();
-        return;
+    if (!track.songmid.empty())
+        return track.platform + "|" + text::wideToUtf8(track.songmid);
+    return track.platform + "|" + text::wideToUtf8(track.singer)
+        + "|" + text::wideToUtf8(track.name);
+}
+std::string requestedQuality(AppController &controller)
+{
+    return controller.downloadQuality() == L"128k" ? "128k"
+        : controller.downloadQuality() == L"320k" ? "320k"
+        : controller.downloadQuality() == L"flac24bit" ? "flac24bit"
+                                                        : "flac";
+}
+} // namespace
+
+std::wstring JTApp::downloadStatusText() const
+{
+    const auto &st = m_downloadBatch.stats();
+    if (st.total == 0)
+        return std::wstring();
+    std::wstring text = L"下载 " + std::to_wstring(st.processed())
+        + L"/" + std::to_wstring(st.total)
+        + L"（成功 " + std::to_wstring(st.done)
+        + L"，进行中 " + std::to_wstring(st.active)
+        + L"，排队 " + std::to_wstring(st.queued);
+    if (st.failed > 0)
+        text += L"，失败 " + std::to_wstring(st.failed);
+    const int skipped = st.skippedQueued + st.skippedDownloaded;
+    if (skipped > 0)
+        text += L"，跳过 " + std::to_wstring(skipped);
+    text += L"）";
+    // 进行中任务的档位/百分比（降档明示，取第一项）
+    for (const DownloadTask &task : m_downloadQueue) {
+        if (!task.active)
+            continue;
+        text += L" · " + task.track.name;
+        if (!task.qualityLabel.empty())
+            text += L"（" + task.qualityLabel + L"）";
+        text += task.percent >= 0
+            ? L" " + std::to_wstring(task.percent) + L"%"
+            : L" 取链中…";
+        break;
     }
-    DownloadTask task;
-    task.track = m_onlineResults[size_t(index)];
-    task.resultIndex = index;
-    const std::string requested =
-        m_controller.downloadQuality() == L"128k" ? "128k"
-        : m_controller.downloadQuality() == L"320k" ? "320k"
-        : m_controller.downloadQuality() == L"flac24bit" ? "flac24bit"
-                                                          : "flac";
-    task.chain = online::qualityFallbackChain(task.track, requested);
-    m_downloadQueue.push_back(std::move(task));
-    m_onlineStatus = L"已加入下载队列：" +
-                     m_onlineResults[size_t(index)].name;
-    startNextDownload();
-    invalidate();
+    return text;
 }
 
-void JTApp::queuePlaylistDownloads(const std::vector<int> &sourceIndices)
+void JTApp::enqueueDownloads(
+    const std::vector<online::OnlineTrack> &tracks,
+    const std::vector<int> &resultIndices, bool fromPlaylist)
 {
-    if (sourceIndices.empty()) {
-        showNotice(L"没有可下载的在线歌曲");
+    if (tracks.empty()) {
+        m_onlineStatus = L"当前没有可下载的歌曲";
         invalidate();
         return;
     }
     if (m_controller.sourceEngine()->enabledCount() == 0) {
-        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
+        m_onlineStatus = L"尚未导入音源，先到「音源管理」导入第三方音源文件。";
+        showNotice(m_onlineStatus);
         invalidate();
         return;
     }
-    const std::string requested =
-        m_controller.downloadQuality() == L"128k" ? "128k"
-        : m_controller.downloadQuality() == L"320k" ? "320k"
-        : m_controller.downloadQuality() == L"flac24bit" ? "flac24bit"
-                                                          : "flac";
-    int queued = 0;
-    int skipped = 0;
-    for (int source : sourceIndices) {
-        const Track t = m_controller.playlist()->trackAt(source);
-        if (!t.isOnline())
-            continue;
-        // 已在下载队列的同一首不重复排队
+    const std::string requested = requestedQuality(m_controller);
+    int added = 0;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const online::OnlineTrack &track = tracks[i];
+        const std::string key = downloadKeyOf(track);
+        // 已下载：播放列表已有同名同歌手（下载完成入平铺列表）
         bool already = false;
-        for (const DownloadTask &queuedTask : m_downloadQueue) {
-            if (queuedTask.track.platform == t.onlinePlatform
-                && queuedTask.track.songmid == t.songmid) {
+        for (const Track &local : m_controller.playlist()->tracks()) {
+            if (text::toLower(local.title) == text::toLower(track.name)
+                && text::toLower(local.artist)
+                       == text::toLower(track.singer)) {
                 already = true;
                 break;
             }
         }
-        if (already) {
-            ++skipped;
+        const auto result = m_downloadBatch.enqueue(key, already);
+        if (result != online::DownloadBatch::Enqueue::Added)
             continue;
-        }
         DownloadTask task;
-        task.track = onlineTrackFromPlaylist(t);
-        task.resultIndex = -1;
-        task.fromPlaylist = true;
-        task.chain = online::qualityFallbackChain(task.track, requested);
+        task.id = m_nextDownloadId++;
+        task.key = key;
+        task.track = track;
+        task.resultIndex =
+            i < resultIndices.size() ? resultIndices[i] : -1;
+        task.fromPlaylist = fromPlaylist;
+        task.chain = online::qualityFallbackChain(track, requested);
+        task.qualityLabel = task.chain.empty()
+            ? std::wstring() : qualityLabel(task.chain.front());
         m_downloadQueue.push_back(std::move(task));
-        ++queued;
+        ++added;
     }
-    if (queued > 0) {
-        m_onlineStatus = L"已加入下载队列 " + std::to_wstring(queued)
-                         + L" 首";
-        showNotice(m_onlineStatus
-                   + (skipped > 0
-                          ? L"（" + std::to_wstring(skipped)
-                                + L" 首已在队列）"
-                          : std::wstring()));
-        startNextDownload();
-    } else {
-        showNotice(L"已在下载队列中");
-    }
+    m_onlineStatus = downloadStatusText();
+    if (added > 0)
+        showNotice(L"已加入下载队列 " + std::to_wstring(added)
+                   + L" 首（4 线程并行）");
+    else
+        showNotice(L"已在队列或已下载，跳过 "
+                   + std::to_wstring(tracks.size()) + L" 首");
+    pumpDownloads();
     invalidate();
 }
 
-void JTApp::startNextDownload()
+void JTApp::downloadOnlineTrack(int index)
 {
-    if (m_downloading || m_downloadQueue.empty())
+    if (index < 0 || index >= static_cast<int>(m_onlineResults.size()))
         return;
-    m_downloading = true;
-    m_downloadPercent = -1;
-    DownloadTask &task = m_downloadQueue.front();
-    m_downloadIndex = task.resultIndex;
-    m_downloadName = task.track.name;
-    m_downloadQualityLabel =
-        task.chain.empty() ? std::wstring()
-                           : qualityLabel(task.chain[size_t(task.qualityPos)]);
-    const HWND hwnd = m_hwnd;
-    const int qualityPos = task.qualityPos;
-    m_controller.sourceEngine()->resolveMusicUrl(
-        task.track.platform, task.chain[size_t(qualityPos)],
-        task.track.musicInfoJson,
-        [hwnd, qualityPos](online::ResolveResult result) {
-            // 取链回调在工作线程：下载也在这里接力，进度/结果投递 UI
-            if (!result.ok) {
-                auto *event = new OnlineEvent();
-                event->kind = OnlineEvent::DownloadDone;
-                event->ok = false;
-                event->qualityPos = qualityPos;
-                event->text = result.error;
+    enqueueDownloads({m_onlineResults[size_t(index)]}, {index}, false);
+}
+
+void JTApp::downloadAllOnline()
+{
+    // 当前显示整批：空搜索 Top50 / 歌单全部 / 关键词当前页，
+    // 即 m_onlineResults 当前内容；重复点击靠队列去重不重复入队
+    std::vector<int> indices;
+    for (int i = 0; i < static_cast<int>(m_onlineResults.size()); ++i)
+        indices.push_back(i);
+    enqueueDownloads(m_onlineResults, indices, false);
+}
+
+void JTApp::pumpDownloads()
+{
+    // 固定 4 worker 并行下文件；取链经 SourceEngine 串行锁
+    // （QuickJS 会话不并发），文件下载本身并行，UI 不阻塞。
+    while (!m_downloadShutdown.load() && m_downloadBatch.canStartMore()) {
+        DownloadTask *next = nullptr;
+        for (DownloadTask &task : m_downloadQueue) {
+            if (!task.active && m_downloadBatch.tryStart(task.key)) {
+                task.active = true;
+                next = &task;
+                break;
+            }
+        }
+        if (!next)
+            break;
+        const DownloadTask task = *next;
+        const HWND hwnd = m_hwnd;
+        const std::wstring destDir = m_controller.downloadDir();
+        online::SourceEngine *engine = m_controller.sourceEngine();
+        std::lock_guard<std::mutex> lock(m_downloadThreadsMutex);
+        // 清理已结束的 worker 句柄，避免 vector 无限增长
+        for (auto it = m_downloadThreads.begin();
+             it != m_downloadThreads.end();) {
+            // 无法非阻塞判活：靠 shutdown 时统一 join，这里只在
+            // 数量过大时 join 最旧的（它多半已结束）
+            if (m_downloadThreads.size() > 64 && it->joinable()) {
+                it->join();
+                it = m_downloadThreads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        m_downloadThreads.emplace_back([this, hwnd, task, destDir, engine] {
+            auto post = [hwnd](OnlineEvent *event) {
                 if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
                                     reinterpret_cast<LPARAM>(event)))
                     delete event;
+            };
+            // 已下载文件（目标目录同名）跳过，不重复下
+            const std::wstring existing =
+                online::findDownloadedFile(task.track, destDir);
+            if (!existing.empty()) {
+                auto *event = new OnlineEvent();
+                event->kind = OnlineEvent::DownloadSkipped;
+                event->downloadId = task.id;
+                event->ok = true;
+                event->text = existing;
+                post(event);
                 return;
             }
-            // 任务数据在 UI 线程队列里，这里只带走直链；
-            // 真正下载由 UI 线程收到 DownloadDone(ok,url) 后启动，
-            // 避免跨线程碰队列。
+            std::wstring lastError;
+            for (size_t pos = 0; pos < task.chain.size(); ++pos) {
+                if (m_downloadShutdown.load())
+                    break;
+                const std::string quality = task.chain[pos];
+                // 取链串行化：SourceEngine 内部 resolve 锁
+                const online::ResolveResult resolved =
+                    engine->resolveMusicUrlSync(task.track.platform, quality,
+                                                task.track.musicInfoJson);
+                if (!resolved.ok) {
+                    lastError = resolved.error;
+                    if (pos + 1 < task.chain.size()) {
+                        auto *event = new OnlineEvent();
+                        event->kind = OnlineEvent::DownloadQuality;
+                        event->downloadId = task.id;
+                        event->quality = task.chain[pos + 1];
+                        event->text = qualityLabel(quality)
+                            + L" 取链失败，降为 "
+                            + qualityLabel(task.chain[pos + 1])
+                            + L" 下载：" + task.track.name;
+                        post(event);
+                    }
+                    continue;
+                }
+                int lastPercent = -2;
+                const online::DownloadResult result = online::downloadSync(
+                    task.track, resolved.url, destDir,
+                    [&](std::int64_t done, std::int64_t total) {
+                        const int percent =
+                            total > 0 ? int(done * 100 / total) : -1;
+                        if (percent == lastPercent)
+                            return; // 节流：百分比不变不投递
+                        lastPercent = percent;
+                        auto *event = new OnlineEvent();
+                        event->kind = OnlineEvent::DownloadProgress;
+                        event->downloadId = task.id;
+                        event->percent = percent;
+                        post(event);
+                    });
+                if (!result.ok) {
+                    lastError = result.error;
+                    break; // 下载阶段失败不降档（与旧行为一致）
+                }
+                // 下载完成顺手入在线缓存，下次试听直接播本地
+                if (findOnlineCache(task.track, {quality}).empty()) {
+                    std::wstring ext =
+                        online::guessExtension(result.path, std::wstring());
+                    if (ext.empty())
+                        ext = quality.rfind("flac", 0) == 0 ? L"flac"
+                                                            : L"mp3";
+                    const std::wstring cachePath =
+                        onlineCachePath(task.track, quality, ext);
+                    text::ensureDir(text::dirName(cachePath));
+                    if (::CopyFileW(result.path.c_str(),
+                                    cachePath.c_str(), FALSE))
+                        pruneOnlineCache();
+                }
+                auto *event = new OnlineEvent();
+                event->kind = OnlineEvent::DownloadDone;
+                event->downloadId = task.id;
+                event->ok = true;
+                event->quality = quality;
+                event->bitDepth = result.bitDepth;
+                event->text = result.path;
+                post(event);
+                return;
+            }
             auto *event = new OnlineEvent();
             event->kind = OnlineEvent::DownloadDone;
-            event->ok = true;
-            event->qualityPos = qualityPos;
-            event->url = result.url;
-            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
-                                reinterpret_cast<LPARAM>(event)))
-                delete event;
+            event->downloadId = task.id;
+            event->ok = false;
+            event->text = lastError.empty() ? L"取链失败" : lastError;
+            post(event);
         });
+    }
+}
+
+void JTApp::shutdownDownloads()
+{
+    m_downloadShutdown.store(true);
+    m_downloadBatch.cancelQueued();
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(m_downloadThreadsMutex);
+        threads.swap(m_downloadThreads);
+    }
+    for (std::thread &thread : threads) {
+        if (thread.joinable())
+            thread.join(); // 进行中的下载/取链收尾后退出，不死锁
+    }
 }
 
 void JTApp::updateAllSources()
@@ -7556,39 +7140,6 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     std::unique_ptr<OnlineEvent> event(
         static_cast<OnlineEvent *>(eventPtr));
     switch (event->kind) {
-    case OnlineEvent::PlaylistImportDone: {
-        if (!event->playlist.ok) {
-            showNotice(event->playlist.error.empty()
-                           ? L"歌单导入失败"
-                           : event->playlist.error);
-            break;
-        }
-        std::vector<Track> tracks;
-        for (const online::OnlineTrack &ot : event->playlist.tracks) {
-            Track t;
-            t.path = L"online://" +
-                     std::wstring(ot.platform.begin(), ot.platform.end()) +
-                     L"/" + ot.songmid;
-            t.title = ot.name;
-            t.artist = ot.singer;
-            t.album = ot.albumName;
-            t.duration = ot.intervalSec;
-            t.onlinePlatform = ot.platform;
-            t.songmid = ot.songmid;
-            t.strMediaMid = ot.strMediaMid;
-            t.albumId = ot.albumId;
-            t.imgUrl = ot.imgUrl;
-            t.musicInfoJson = ot.musicInfoJson;
-            tracks.push_back(std::move(t));
-        }
-        const int added = m_controller.playlist()->addOnlineTracks(
-            tracks, m_importTargetList);
-        showNotice(L"歌单「" + event->playlist.name + L"」导入 " +
-                   std::to_wstring(event->playlist.tracks.size()) +
-                   L" 首（新增 " + std::to_wstring(added) + L"）到" +
-                   m_importTargetList);
-        break;
-    }
     case OnlineEvent::SearchDone: {
         if (event->generation != m_onlineGeneration)
             return;
@@ -7623,155 +7174,101 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         if (event->generation != m_onlineGeneration)
             return;
         const auto &track = m_previewTrack;
-        if (event->ok &&
-            m_controller.playPreview(track, event->url)) {
-            m_onlineStatus = L"在线播放：" + track.name + L" - " +
-                             track.singer;
+        if (event->ok) {
+            // 打开在播放线程异步执行，失败经 onPreviewOpenFailed 降档
+            m_previewQualityPos = event->qualityPos;
+            m_previewGeneration = event->generation;
+            m_previewCachePath.clear();
+            m_controller.playPreview(track, event->url);
+            m_onlineStatus = L"在线播放：" + track.name + L" - "
+                             + track.singer;
             showNotice(m_onlineStatus);
             cacheOnlineTrack(track, event->quality, event->url);
         } else {
-            // 取链失败或直链打不开：降一档音质重试
             resolveAndPlay(event->index, event->qualityPos + 1,
                            event->generation);
             return;
         }
         break;
     }
-    case OnlineEvent::DownloadProgress:
-        // 进度只变状态行+行内按钮百分比：百分比没变不重绘，
-        // 变了也只失效在线面板区域，不再全窗 invalidate
-        // （逐块全窗重绘+Present 是下载屏闪主因）。
-        if (event->percent == m_downloadPercent)
-            return;
-        m_downloadPercent = event->percent;
+    case OnlineEvent::DownloadProgress: {
+        // 节流已在 worker 做（百分比变化才投递）；只刷在线面板
+        for (DownloadTask &task : m_downloadQueue) {
+            if (task.id == event->downloadId) {
+                if (task.percent == event->percent)
+                    return;
+                task.percent = event->percent;
+                break;
+            }
+        }
         if (m_panel == Panel::OnlineSearch)
             invalidateRect(panelRect());
         return;
+    }
+    case OnlineEvent::DownloadQuality: {
+        for (DownloadTask &task : m_downloadQueue) {
+            if (task.id == event->downloadId) {
+                task.qualityLabel = qualityLabel(event->quality);
+                task.percent = -1;
+                break;
+            }
+        }
+        m_onlineStatus = event->text; // 降档明示
+        if (m_panel == Panel::OnlineSearch)
+            invalidateRect(panelRect());
+        return;
+    }
+    case OnlineEvent::DownloadSkipped:
     case OnlineEvent::DownloadDone: {
-        if (m_downloadQueue.empty()) {
-            m_downloading = false;
+        auto it = std::find_if(
+            m_downloadQueue.begin(), m_downloadQueue.end(),
+            [&](const DownloadTask &task) {
+                return task.id == event->downloadId;
+            });
+        if (it == m_downloadQueue.end())
             break;
-        }
-        DownloadTask &task = m_downloadQueue.front();
-        if (!event->ok && event->url.empty()) {
-            // 取链失败：降音质重试，链尽则放弃本首
-            if (task.qualityPos + 1 < static_cast<int>(task.chain.size())) {
-                const std::wstring from =
-                    qualityLabel(task.chain[size_t(task.qualityPos)]);
-                ++task.qualityPos;
-                m_onlineStatus = from + L" 取链失败，降为 " +
-                                 qualityLabel(task.chain[size_t(task.qualityPos)]) +
-                                 L" 下载：" + task.track.name;
-                showNotice(m_onlineStatus);
-                m_downloading = false;
-                startNextDownload();
-            } else {
-                showNotice(L"下载失败：" + task.track.name +
-                           (event->text.empty() ? L"" : L"（" + event->text + L"）"));
-                m_downloadQueue.erase(m_downloadQueue.begin());
-                m_downloading = false;
-                m_downloadIndex = -1;
-                startNextDownload();
-            }
-            break;
-        }
-        if (!event->url.empty() && event->text.empty()) {
-            // 取链成功：在 UI 线程启动实际下载
-            const HWND hwnd = m_hwnd;
-            const online::OnlineTrack track = task.track;
-            online::downloadAsync(
-                track, event->url, m_controller.downloadDir(),
-                [hwnd](std::int64_t done, std::int64_t total) {
-                    auto *progress = new OnlineEvent();
-                    progress->kind = OnlineEvent::DownloadProgress;
-                    progress->percent =
-                        total > 0 ? int(done * 100 / total) : -1;
-                    if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
-                                        reinterpret_cast<LPARAM>(progress)))
-                        delete progress;
-                },
-                [hwnd](online::DownloadResult result) {
-                    auto *done = new OnlineEvent();
-                    done->kind = OnlineEvent::DownloadDone;
-                    done->ok = result.ok;
-                    done->bitDepth = result.bitDepth;
-                    done->text = result.ok ? result.path : result.error;
-                    done->url = L"done"; // 标记下载阶段完成
-                    if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
-                                        reinterpret_cast<LPARAM>(done)))
-                        delete done;
-                });
-            break;
-        }
-        // 下载阶段完成
-        if (event->ok) {
-            // 下载完成入本地列表（在线列表已取消）
-            if (!task.fromPlaylist)
+        const DownloadTask task = *it;
+        m_downloadQueue.erase(it);
+        if (event->kind == OnlineEvent::DownloadSkipped) {
+            m_downloadBatch.markSkippedDownloaded(task.key);
+            // 已有文件确保入平铺列表（去重）
+            if (!event->text.empty())
                 m_controller.playlist()->addPaths({event->text});
-            // 下载完成顺手入在线缓存，下次试听直接播本地
-            {
-                const std::string quality =
-                    task.chain.empty()
-                        ? std::string("flac")
-                        : task.chain[size_t(std::min(
-                              task.qualityPos,
-                              static_cast<int>(task.chain.size()) - 1))];
-                if (findOnlineCache(task.track, {quality}).empty()) {
-                    std::wstring ext =
-                        online::guessExtension(event->text, std::wstring());
-                    if (ext.empty())
-                        ext = quality.rfind("flac", 0) == 0 ? L"flac"
-                                                            : L"mp3";
-                    const std::wstring cachePath =
-                        onlineCachePath(task.track, quality, ext);
-                    text::ensureDir(text::dirName(cachePath));
-                    if (::CopyFileW(event->text.c_str(), cachePath.c_str(),
-                                    FALSE))
-                        pruneOnlineCache();
-                }
-            }
-            const std::string gotQuality =
-                task.chain.empty()
-                    ? std::string()
-                    : task.chain[size_t(std::min(
-                          task.qualityPos,
-                          static_cast<int>(task.chain.size()) - 1))];
-            if (gotQuality == "flac24bit" && event->bitDepth > 0 &&
-                event->bitDepth < 24) {
-                // 请求 24bit 但音源实际返回低位深：明示，不冒充 24bit
-                m_onlineStatus = L"下载完成，但音源返回 " +
-                                 std::to_wstring(event->bitDepth) +
-                                 L"bit（非 24bit）：" + event->text;
-                showNotice(L"音源返回 " +
-                           std::to_wstring(event->bitDepth) +
-                           L"bit，非 24bit，换个音源试试");
-            } else if (m_downloadQueue.size() > 1) {
-                // 整表/批量下载：报剩余数，不逐首刷完成提示
-                showNotice(L"下载完成：" + task.track.name + L"，剩余 "
-                           + std::to_wstring(m_downloadQueue.size() - 1)
-                           + L" 首");
-                m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality)
-                                 + L"）：" + event->text;
-            } else {
-                showNotice(task.fromPlaylist ? L"下载完成："
-                                                  + task.track.name
-                                             : L"下载完成，已加入本地列表");
-                m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality) +
-                                 (event->bitDepth > 0
-                                      ? L" · " +
-                                            std::to_wstring(event->bitDepth) +
-                                            L"bit"
-                                      : std::wstring()) +
-                                 L"）：" + event->text;
+        } else if (event->ok) {
+            m_downloadBatch.finish(task.key, true);
+            // 下载完成追加平铺列表（去重）
+            m_controller.playlist()->addPaths({event->text});
+            if (event->quality == "flac24bit" && event->bitDepth > 0
+                && event->bitDepth < 24) {
+                // 请求 24bit 但音源实际返回低位深：明示，不冒充
+                showNotice(L"音源返回 " + std::to_wstring(event->bitDepth)
+                           + L"bit，非 24bit：" + task.track.name);
             }
         } else {
-            showNotice(L"下载失败：" + event->text);
+            m_downloadBatch.finish(task.key, false);
+            if (m_downloadLastError.empty())
+                m_downloadLastError = task.track.name + L"（"
+                    + event->text + L"）";
+            // 失败只汇总，不中断整批
         }
-        m_downloadQueue.erase(m_downloadQueue.begin());
-        m_downloading = false;
-        m_downloadIndex = -1;
-        m_downloadPercent = -1;
-        startNextDownload();
+        const auto &st = m_downloadBatch.stats();
+        m_onlineStatus = downloadStatusText();
+        if (st.idle() && st.total > 0) {
+            std::wstring summary = L"下载完成：成功 "
+                + std::to_wstring(st.done) + L"/"
+                + std::to_wstring(st.total);
+            if (st.failed > 0)
+                summary += L"，失败 " + std::to_wstring(st.failed)
+                    + L"（" + m_downloadLastError + L"）";
+            const int skipped =
+                st.skippedQueued + st.skippedDownloaded;
+            if (skipped > 0)
+                summary += L"，跳过 " + std::to_wstring(skipped);
+            m_onlineStatus = summary;
+            showNotice(summary);
+            m_downloadLastError.clear();
+        }
+        pumpDownloads(); // 空位补下一个（保持 4 并行）
         break;
     }
     case OnlineEvent::SourceImportDone:
@@ -8118,6 +7615,9 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         if (!m_onlineListMode &&
             (m_onlineTotal == 0 || m_onlinePage * 30 < m_onlineTotal))
             doOnlineSearch(m_onlinePage + 1);
+        break;
+    case kPanelOnlineDownloadAll:
+        downloadAllOnline();
         break;
     case kPanelOnlineStopPreview:
         ++m_onlineGeneration;
@@ -8669,6 +8169,12 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case kUpdateEventMsg:
         handleUpdateEvent(reinterpret_cast<void *>(lp));
         return 0;
+    case kImportEventMsg:
+        if (wp == 1)
+            handlePropertiesEvent(reinterpret_cast<void *>(lp));
+        else
+            handleImportEvent(reinterpret_cast<void *>(lp));
+        return 0;
     case kTrayMsg:
         if (lp == WM_LBUTTONDBLCLK) {
             restoreFromTray();
@@ -8709,7 +8215,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             restoreFromTray();
             if (!paths.empty())
-                m_controller.addPathsAndPlay(paths);
+                importPathsAsync(paths, true, false);
             invalidate();
             return TRUE;
         }
@@ -8935,8 +8441,41 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        if (m_dragRow >= 0 && (wp & MK_LBUTTON)) {
+            if (!m_draggingRow
+                && std::abs(y - m_dragStartY) > dip(6.0))
+                m_draggingRow = true;
+            if (m_draggingRow) {
+                const int target = listRowAt(
+                    std::clamp(x, m_layout.list.left + 1.0f,
+                               m_layout.list.right - 1.0f),
+                    std::clamp(y, m_layout.list.top + 1.0f,
+                               m_layout.list.bottom - 1.0f));
+                if (target >= 0 && target != m_dragTargetRow) {
+                    m_dragTargetRow = target;
+                    selectRow(target, false, false, false);
+                    invalidateRect(m_layout.list);
+                }
+                return 0;
+            }
+        }
         if (m_draggingVolume) {
             setVolumeFromX(x);
+            return 0;
+        }
+        if (m_dragRow >= 0) {
+            const int from = m_dragRow;
+            const int to = m_dragTargetRow;
+            const bool moved = m_draggingRow && to >= 0 && to != from;
+            m_dragRow = -1;
+            m_dragTargetRow = -1;
+            m_draggingRow = false;
+            ::ReleaseCapture();
+            if (moved) {
+                m_controller.playlist()->moveRow(from, to);
+                selectRow(to, false, false, false);
+            }
+            invalidate();
             return 0;
         }
         if (m_draggingWaveform) {
@@ -8964,14 +8503,14 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const float rowH = dip(m_theme.metrics.rowHeight);
             const double contentH = displayRowCount() *
                                     static_cast<double>(rowH);
-            const double viewportH = rectHeight(m_layout.list) - rowH;
+            const double viewportH = rectHeight(m_layout.list);
             const float thumbH = std::max(
                 dip(28.0), static_cast<float>(viewportH * viewportH /
                                               std::max(1.0, contentH)));
             const double trackRange = std::max(1.0, viewportH - thumbH);
             const double ratio = std::clamp(
                 static_cast<double>((y - m_scrollbarGrabOffset -
-                                     m_layout.list.top - rowH)
+                                     m_layout.list.top)
                                     / trackRange),
                 0.0, 1.0);
             m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
@@ -9045,9 +8584,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const float rowH = dip(m_theme.metrics.rowHeight);
         const double contentH = displayRowCount() *
                                 static_cast<double>(rowH);
-        const double listViewportH = rectHeight(m_layout.list) - rowH;
+        const double listViewportH = rectHeight(m_layout.list);
         if (contains(m_layout.list, x, y) &&
-            y >= m_layout.list.top + rowH &&
             x >= m_layout.list.right - dip(10.0) &&
             contentH > listViewportH) {
             const float thumbH = std::max(
@@ -9055,7 +8593,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 static_cast<float>(listViewportH * listViewportH / contentH));
             const float maxScroll = static_cast<float>(
                 contentH - listViewportH);
-            const float thumbTop = m_layout.list.top + rowH +
+            const float thumbTop = m_layout.list.top +
                 (static_cast<float>(listViewportH) - thumbH) *
                     static_cast<float>(m_listScrollY / std::max(1.0f, maxScroll));
             m_scrollbarGrabOffset = y >= thumbTop && y <= thumbTop + thumbH
@@ -9067,36 +8605,13 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         const int row = listRowAt(x, y);
         if (row >= 0) {
-            if (m_controller.playlist()->isCategoryRow(row)) {
-                selectRow(row, false, false, false);
-                if (isPinnedRootRow(row)
-                    && x >= m_layout.list.left + dip(30.0)) {
-                    // 点吸顶根名称：展开并滚到该列表开头（+/- 框才收起）
-                    const PlaylistModel::Row *rootRow =
-                        m_controller.playlist()->rowAt(row);
-                    if (rootRow && !rootRow->expanded)
-                        m_controller.playlist()->toggleCategoryAtRow(row);
-                    int next = -1;
-                    for (int r = row + 1;
-                         r < m_controller.playlist()->count(); ++r) {
-                        if (!isPinnedRootRow(r)) {
-                            next = r;
-                            break;
-                        }
-                    }
-                    const int display = displayIndexOfRow(next);
-                    m_listScrollY = display >= 0
-                        ? display * static_cast<double>(rowH)
-                        : 1e9; // 空列表滚到底，clamp 收尾
-                    clampListScroll();
-                } else {
-                    // 点分类行（+/-）展开/收起
-                    m_controller.playlist()->toggleCategoryAtRow(row);
-                    clampListScroll();
-                }
-            } else {
-                selectRow(row, (wp & MK_CONTROL) != 0,
-                          (wp & MK_SHIFT) != 0);
+            selectRow(row, (wp & MK_CONTROL) != 0, (wp & MK_SHIFT) != 0);
+            if (!(wp & (MK_CONTROL | MK_SHIFT))) {
+                m_dragRow = row; // 平铺拖动排序候选
+                m_dragTargetRow = row;
+                m_dragStartY = y;
+                m_draggingRow = false;
+                ::SetCapture(hwnd);
             }
             invalidate();
             return 0;
@@ -9129,10 +8644,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         if (display >= 0) {
                             m_listScrollY =
                                 display * static_cast<double>(rowH) -
-                                (rectHeight(m_layout.list) - rowH * 2.0)
-                                    * 0.5;
+                                (rectHeight(m_layout.list) - rowH) * 0.5;
                             clampListScroll();
-                        } // 当前曲在收起的根列表里：吸顶已可见
+                        }
                     }
                 }
                 invalidate();
@@ -9202,16 +8716,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_panel != Panel::None || m_overlay != Overlay::None)
             return 0;
         const int row = listRowAt(x, y);
-        if (row >= 0
-            && !m_controller.playlist()->isCategoryRow(row)) {
+        if (row >= 0) {
+            m_dragRow = -1;
             selectRow(row, false, false);
-            const int source =
-                m_controller.playlist()->sourceIndexAtRow(row);
-            if (source >= 0
-                && m_controller.playlist()->trackAt(source).isOnline())
-                playOnlineListTrack(source);
-            else
-                m_controller.playAtRow(row);
+            m_controller.playAtRow(row);
             invalidate();
         }
         return 0;
@@ -9220,21 +8728,20 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_panel != Panel::None)
             return 0;
         if (m_overlay == Overlay::Properties ||
-            m_overlay == Overlay::ConfirmDelete ||
-            m_overlay == Overlay::Prompt)
+            m_overlay == Overlay::ConfirmDelete)
             return 0; // 模态浮层打开时右键不响应
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
         const int row = listRowAt(x, y);
         if (row < 0) {
-            if (m_overlay != Overlay::None)
+            // 空白区/标题区右键：导入文件 / 导入文件夹
+            m_layout = computeLayout();
+            if (contains(m_layout.list, x, y)
+                || contains(m_layout.listTitle, x, y)) {
+                openContextMenu(-1, x, y);
+            } else if (m_overlay != Overlay::None) {
                 closeOverlay();
-            return 0;
-        }
-        if (m_controller.playlist()->isCategoryRow(row)) {
-            // 列表行右键：本地导入文件夹，在线导入歌单/下载
-            selectRow(row, false, false, false);
-            openContextMenu(row, x, y);
+            }
             return 0;
         }
         if (m_selectedRows.count(row) == 0)
@@ -9291,8 +8798,6 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (wp == VK_RETURN &&
                      m_overlay == Overlay::ConfirmDelete)
                 confirmDelete();
-            else if (wp == VK_RETURN && m_overlay == Overlay::Prompt)
-                confirmPrompt();
             return 0;
         }
         if (m_panel != Panel::None) {
@@ -9329,66 +8834,35 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             deleteSelectedRows();
             break;
         case VK_RETURN:
-            if (m_focusRow >= 0
-                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
-                m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
-                clampListScroll();
-            } else if (m_focusRow >= 0) {
-                const int source =
-                    m_controller.playlist()->sourceIndexAtRow(m_focusRow);
-                if (source >= 0
-                    && m_controller.playlist()->trackAt(source).isOnline())
-                    playOnlineListTrack(source);
-                else
-                    m_controller.playAtRow(m_focusRow);
-            }
-            break;
-        case VK_OEM_PLUS:
-        case VK_OEM_MINUS:
-        case VK_ADD:
-        case VK_SUBTRACT:
-            if (m_focusRow >= 0
-                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
-                m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
-                clampListScroll();
-            }
+            if (m_focusRow >= 0)
+                m_controller.playAtRow(m_focusRow);
             break;
         case VK_LEFT:
-            if (m_focusRow >= 0
-                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
-                const PlaylistModel::Row *r =
-                    m_controller.playlist()->rowAt(m_focusRow);
-                if (r && r->expanded) {
-                    m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
-                    clampListScroll();
-                }
-            } else {
-                m_controller.player()->seek(
-                    std::max(0.0, m_controller.player()->positionNow() - 5.0));
-            }
+            m_controller.player()->seek(
+                std::max(0.0, m_controller.player()->positionNow() - 5.0));
             break;
         case VK_RIGHT:
-            if (m_focusRow >= 0
-                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
-                const PlaylistModel::Row *r =
-                    m_controller.playlist()->rowAt(m_focusRow);
-                if (r && !r->expanded) {
-                    m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
-                    clampListScroll();
-                }
-            } else {
-                m_controller.player()->seek(
-                    std::min(m_controller.player()->duration(),
-                             m_controller.player()->positionNow() + 5.0));
-            }
+            m_controller.player()->seek(
+                std::min(m_controller.player()->duration(),
+                         m_controller.player()->positionNow() + 5.0));
             break;
         case VK_UP:
-            if (count > 0)
+            if (count > 0 && (::GetKeyState(VK_MENU) & 0x8000)
+                && m_focusRow > 0) {
+                m_controller.playlist()->moveRow(m_focusRow, m_focusRow - 1);
+                selectRow(m_focusRow - 1, false, false);
+            } else if (count > 0) {
                 selectRow(m_focusRow < 0 ? 0 : m_focusRow - 1, ctrl, shift);
+            }
             break;
         case VK_DOWN:
-            if (count > 0)
+            if (count > 0 && (::GetKeyState(VK_MENU) & 0x8000)
+                && m_focusRow >= 0 && m_focusRow + 1 < count) {
+                m_controller.playlist()->moveRow(m_focusRow, m_focusRow + 1);
+                selectRow(m_focusRow + 1, false, false);
+            } else if (count > 0) {
                 selectRow(m_focusRow < 0 ? 0 : m_focusRow + 1, ctrl, shift);
+            }
             break;
         case VK_HOME:
             if (count > 0)
@@ -9403,8 +8877,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (count > 0) {
                 const int page = std::max(
                     1, static_cast<int>(rectHeight(m_layout.list) /
-                                        dip(m_theme.metrics.rowHeight))
-                           - 1); // 扣吸顶一行
+                                        dip(m_theme.metrics.rowHeight)));
                 selectRow((m_focusRow < 0 ? 0 : m_focusRow) +
                               (wp == VK_NEXT ? page : -page),
                           ctrl, shift);
@@ -9414,10 +8887,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case 'A':
             if (ctrl && count > 0) {
                 m_selectedRows.clear();
-                for (int i = 0; i < count; ++i) {
-                    if (!m_controller.playlist()->isCategoryRow(i))
-                        m_selectedRows.insert(i);
-                }
+                for (int i = 0; i < count; ++i)
+                    m_selectedRows.insert(i);
                 if (m_focusRow < 0)
                     m_focusRow = 0;
                 m_anchorRow = m_focusRow;

@@ -1592,6 +1592,112 @@ int flacBitDepthOfFile(const std::wstring &path)
 }
 } // namespace
 
+DownloadResult downloadSync(
+    const OnlineTrack &track, const std::wstring &url,
+    const std::wstring &destDir,
+    const std::function<void(std::int64_t, std::int64_t)> &progress)
+{
+DownloadResult result;
+const std::wstring dir =
+    destDir.empty() ? defaultDownloadDir() : destDir;
+if (!text::ensureDir(dir)) {
+    result.error = L"无法创建下载目录：" + dir;
+    return result;
+}
+std::wstring ext = guessExtension(url, std::wstring());
+if (ext.empty())
+    ext = L"mp3"; // 内容类型在响应后才知道，先按 mp3 占位再修正
+std::wstring base = sanitizeFileName(
+    track.singer.empty() ? track.name
+                         : track.singer + L" - " + track.name);
+// 同名处理：加 (1)(2)…，不覆盖已有文件
+auto uniquePath = [&](const std::wstring &extension) {
+    std::wstring candidate =
+        text::joinPath(dir, base + L"." + extension);
+    for (int i = 1; text::fileExists(candidate); ++i) {
+        candidate = text::joinPath(
+            dir, base + L" (" + std::to_wstring(i) + L")." + extension);
+    }
+    return candidate;
+};
+std::wstring finalPath = uniquePath(ext);
+const std::wstring partPath = finalPath + L".part";
+#ifdef _WIN32
+HANDLE file = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                          nullptr);
+if (file == INVALID_HANDLE_VALUE) {
+    result.error = L"无法创建文件：" + partPath;
+    return result;
+}
+// 进度节流：WinHTTP 每块（可小至几 KB）都回调，若逐块
+// PostMessage 到 UI 线程全窗重绘，下载时严重屏闪。只在
+// 百分比变化时上报（全程至多 101 次）；总长未知时每
+// 1MB 上报一次。
+int lastPercent = -2;
+std::int64_t lastReportBytes = 0;
+const HttpResponse resp = httpRequest(
+    url, L"GET", std::string(), std::wstring(), 0,
+    [&](const std::uint8_t *data, std::size_t size,
+        std::int64_t done, std::int64_t total) {
+        DWORD written = 0;
+        if (!WriteFile(file, data, DWORD(size), &written, nullptr) ||
+            written != size)
+            return false;
+        if (progress) {
+            const int percent =
+                total > 0 ? int(done * 100 / total) : -1;
+            const bool report =
+                total > 0
+                    ? percent != lastPercent
+                    : done - lastReportBytes >= (1 << 20);
+            if (report) {
+                lastPercent = percent;
+                lastReportBytes = done;
+                progress(done, total);
+            }
+        }
+        return true;
+    });
+CloseHandle(file);
+if (!resp.ok) {
+    DeleteFileW(partPath.c_str());
+    result.error = L"下载失败：" +
+                   (resp.error.empty() ? L"网络错误" : resp.error);
+    return result;
+}
+// 扩展名按响应内容类型修正（直链无扩展名时）
+const std::wstring realExt = guessExtension(url, resp.contentType);
+if (!realExt.empty() && realExt != ext)
+    finalPath = uniquePath(realExt);
+if (!MoveFileExW(partPath.c_str(), finalPath.c_str(),
+                 MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(partPath.c_str());
+    result.error = L"下载文件保存失败";
+    return result;
+}
+#else
+(void)partPath;
+result.error = L"当前平台不支持下载";
+return result;
+return;
+#endif
+// 写标签（含封面）：失败不影响下载成果
+std::vector<std::uint8_t> cover;
+if (!track.imgUrl.empty()) {
+    const HttpResponse img = httpRequest(track.imgUrl, L"GET",
+                                         std::string(), std::wstring(),
+                                         4u << 20, nullptr);
+    if (img.ok)
+        cover = img.body;
+}
+writeTags(finalPath, track.name, track.singer, track.albumName, cover);
+result.bitDepth = flacBitDepthOfFile(finalPath);
+result.ok = true;
+result.path = finalPath;
+return result;
+}
+
 void downloadAsync(const OnlineTrack &track, const std::wstring &url,
                    const std::wstring &destDir,
                    std::function<void(std::int64_t, std::int64_t)> progress,
@@ -1599,116 +1705,30 @@ void downloadAsync(const OnlineTrack &track, const std::wstring &url,
 {
     std::thread([track, url, destDir, progress = std::move(progress),
                  callback = std::move(callback)] {
-        DownloadResult result;
-        const std::wstring dir =
-            destDir.empty() ? defaultDownloadDir() : destDir;
-        if (!text::ensureDir(dir)) {
-            result.error = L"无法创建下载目录：" + dir;
-            if (callback)
-                callback(std::move(result));
-            return;
-        }
-        std::wstring ext = guessExtension(url, std::wstring());
-        if (ext.empty())
-            ext = L"mp3"; // 内容类型在响应后才知道，先按 mp3 占位再修正
-        std::wstring base = sanitizeFileName(
-            track.singer.empty() ? track.name
-                                 : track.singer + L" - " + track.name);
-        // 同名处理：加 (1)(2)…，不覆盖已有文件
-        auto uniquePath = [&](const std::wstring &extension) {
-            std::wstring candidate =
-                text::joinPath(dir, base + L"." + extension);
-            for (int i = 1; text::fileExists(candidate); ++i) {
-                candidate = text::joinPath(
-                    dir, base + L" (" + std::to_wstring(i) + L")." + extension);
-            }
-            return candidate;
-        };
-        std::wstring finalPath = uniquePath(ext);
-        const std::wstring partPath = finalPath + L".part";
-#ifdef _WIN32
-        HANDLE file = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                                  nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            result.error = L"无法创建文件：" + partPath;
-            if (callback)
-                callback(std::move(result));
-            return;
-        }
-        // 进度节流：WinHTTP 每块（可小至几 KB）都回调，若逐块
-        // PostMessage 到 UI 线程全窗重绘，下载时严重屏闪。只在
-        // 百分比变化时上报（全程至多 101 次）；总长未知时每
-        // 1MB 上报一次。
-        int lastPercent = -2;
-        std::int64_t lastReportBytes = 0;
-        const HttpResponse resp = httpRequest(
-            url, L"GET", std::string(), std::wstring(), 0,
-            [&](const std::uint8_t *data, std::size_t size,
-                std::int64_t done, std::int64_t total) {
-                DWORD written = 0;
-                if (!WriteFile(file, data, DWORD(size), &written, nullptr) ||
-                    written != size)
-                    return false;
-                if (progress) {
-                    const int percent =
-                        total > 0 ? int(done * 100 / total) : -1;
-                    const bool report =
-                        total > 0
-                            ? percent != lastPercent
-                            : done - lastReportBytes >= (1 << 20);
-                    if (report) {
-                        lastPercent = percent;
-                        lastReportBytes = done;
-                        progress(done, total);
-                    }
-                }
-                return true;
-            });
-        CloseHandle(file);
-        if (!resp.ok) {
-            DeleteFileW(partPath.c_str());
-            result.error = L"下载失败：" +
-                           (resp.error.empty() ? L"网络错误" : resp.error);
-            if (callback)
-                callback(std::move(result));
-            return;
-        }
-        // 扩展名按响应内容类型修正（直链无扩展名时）
-        const std::wstring realExt = guessExtension(url, resp.contentType);
-        if (!realExt.empty() && realExt != ext)
-            finalPath = uniquePath(realExt);
-        if (!MoveFileExW(partPath.c_str(), finalPath.c_str(),
-                         MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileW(partPath.c_str());
-            result.error = L"下载文件保存失败";
-            if (callback)
-                callback(std::move(result));
-            return;
-        }
-#else
-        (void)partPath;
-        result.error = L"当前平台不支持下载";
-        if (callback)
-            callback(std::move(result));
-        return;
-#endif
-        // 写标签（含封面）：失败不影响下载成果
-        std::vector<std::uint8_t> cover;
-        if (!track.imgUrl.empty()) {
-            const HttpResponse img = httpRequest(track.imgUrl, L"GET",
-                                                 std::string(), std::wstring(),
-                                                 4u << 20, nullptr);
-            if (img.ok)
-                cover = img.body;
-        }
-        writeTags(finalPath, track.name, track.singer, track.albumName, cover);
-        result.bitDepth = flacBitDepthOfFile(finalPath);
-        result.ok = true;
-        result.path = finalPath;
+        DownloadResult result = downloadSync(track, url, destDir, progress);
         if (callback)
             callback(std::move(result));
     }).detach();
+}
+
+std::wstring findDownloadedFile(const OnlineTrack &track,
+                                const std::wstring &destDir)
+{
+    const std::wstring dir =
+        destDir.empty() ? defaultDownloadDir() : destDir;
+    const std::wstring base = sanitizeFileName(
+        track.singer.empty() ? track.name
+                             : track.singer + L" - " + track.name);
+    static const wchar_t *kExts[] = {L"flac", L"mp3", L"m4a", L"aac",
+                                     L"ogg",  L"wav", L"opus", L"ape",
+                                     L"wma",  L"dsf", L"dff"};
+    for (const wchar_t *ext : kExts) {
+        const std::wstring candidate =
+            text::joinPath(dir, base + L"." + ext);
+        if (text::fileExists(candidate))
+            return candidate;
+    }
+    return std::wstring();
 }
 
 // ---------- 写标签 ----------

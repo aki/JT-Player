@@ -16,9 +16,11 @@
 #include "audio/EqSettings.h"
 #include "audio/FfmpegDecoder.h"
 #include "audio/FormatRoute.h"
+#include "audio/CommandQueue.h"
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
+#include "online/DownloadBatch.h"
 #include "online/OnlineSearch.h"
 #include "online/SourceEngine.h"
 #include "online/Updater.h"
@@ -111,6 +113,7 @@ void testEngineBasics()
     engine.pause();
     engine.stop();
     engine.seek(10.0);
+    engine.flushCommands(2000); // 命令在播放线程执行完
     engine.tick();
     CHECK(!engine.playing());
     CHECK(engine.getLevels().size() == 2);
@@ -129,6 +132,7 @@ void testEngineBasics()
     CHECK(engine.eqPreset() == eq::customPresetIndex());
     engine.setEqState(false, 0, {});
     CHECK(!engine.eqEnabled());
+    engine.flushCommands(2000);
 
     // FFmpeg 缺文件安全
     TrackTags tags;
@@ -142,11 +146,16 @@ void testEngineBasics()
 
 void testPlaylist()
 {
+    // 纯平铺：无根行/分类行，count == 可见歌曲数
     PlaylistModel list;
+    CHECK(list.count() == 0);
     CHECK(list.addPaths({L"D:/m/a.mp3", L"D:/m/b.flac", L"D:/m/cover.jpg"}) == 2);
     CHECK(list.totalCount() == 2);
+    CHECK(list.count() == 2);
     CHECK(list.addPaths({L"D:/m/a.mp3"}) == 0); // 去重
     CHECK(list.trackAt(0).title == L"a");
+    CHECK(list.firstTrackRow() == 0);
+    CHECK(list.sourceIndexAtRow(1) == 1);
 
     list.updateTrackTags(L"D:/m/a.mp3", L"渡口", L"蔡琴", L"机遇", 227.0);
     CHECK(list.trackAt(0).title == L"渡口");
@@ -156,31 +165,30 @@ void testPlaylist()
     list2.addPaths({L"D:/m/Alpha.mp3", L"D:/m/Beta.mp3", L"D:/m/Alphabet.mp3"});
     list2.setCurrentIndex(2);
     list2.setFilter(L"alpha");
-    CHECK(list2.count() == 3); // 本地行 + 2 首
-    CHECK(list2.isCategoryRow(0));
-    CHECK(list2.currentRow() == 2);
-    CHECK(list2.sourceIndexAtRow(0) == -1);
-    CHECK(list2.sourceIndexAtRow(1) == 0);
-    CHECK(list2.firstTrackRow() == 1);
+    CHECK(list2.count() == 2);
+    CHECK(list2.currentRow() == 1);
+    CHECK(list2.sourceIndexAtRow(0) == 0);
+    list2.setFilter(L"beta");
+    CHECK(list2.currentRow() == -1); // 当前曲被过滤
     list2.setFilter(L"");
-    CHECK(list2.count() == 4); // 本地+3 首
-    CHECK(list2.currentRow() == 3);
+    CHECK(list2.count() == 3);
+    CHECK(list2.currentRow() == 2);
 
-    // 排序 current 跟随
+    // 拖动排序：行号即歌曲序号，current 跟随
     PlaylistModel list3;
     list3.addPaths({L"D:/m/a.mp3", L"D:/m/b.mp3", L"D:/m/c.mp3"});
     list3.setCurrentIndex(0);
-    list3.moveRow(1, 3); // 树状行：0=分类，1..3=曲目
+    list3.moveRow(0, 2);
     CHECK(list3.trackAt(0).title == L"b");
     CHECK(list3.trackAt(2).title == L"a");
     CHECK(list3.currentIndex() == 2);
-    // 删除当前曲
     list3.removeSourceIndices({2});
     CHECK(list3.currentIndex() == -1);
     list3.clear();
     CHECK(list3.totalCount() == 0);
+    CHECK(list3.count() == 0);
 
-    // 文件夹递归 + 持久化往返（Qt 版格式兼容）
+    // 文件夹递归 + 持久化往返（version 3，无 lists/category）
     const std::wstring dir = tempDir();
     writeText(dir + L"/x.mp3", "x");
     writeText(dir + L"/y.flac", "x");
@@ -191,18 +199,25 @@ void testPlaylist()
     PlaylistModel list4;
     list4.setStoragePath(dir + L"/playlist.json");
     CHECK(list4.addFolderPath(dir) == 4);
-    // 本地子列表右键导入文件夹：进该子列表，不进本地根列表
-    PlaylistModel folderList;
-    CHECK(folderList.addSubList(L"本地列表", L"摇滚"));
-    CHECK(folderList.addFolderPath(dir, L"本地列表/摇滚") == 4);
-    CHECK(folderList.trackAt(0).category == L"本地列表/摇滚");
+    CHECK(list4.count() == 4);
     list4.setCurrentIndex(1);
     CHECK(list4.save());
+    std::vector<uint8_t> saved;
+    CHECK(text::readFileBytes(dir + L"/playlist.json", saved));
+    const std::string savedText(saved.begin(), saved.end());
+    CHECK(savedText.find("\"version\":3") != std::string::npos
+          || savedText.find("\"version\": 3") != std::string::npos);
+    CHECK(savedText.find("category") == std::string::npos);
+    CHECK(savedText.find("\"lists\"") == std::string::npos);
     PlaylistModel restored;
     restored.setStoragePath(dir + L"/playlist.json");
     CHECK(restored.load());
     CHECK(restored.totalCount() == 4);
     CHECK(restored.currentIndex() == 1);
+
+    // expandImportPaths：worker 展开文件夹/过滤非音频
+    const auto expanded = PlaylistModel::expandImportPaths({dir});
+    CHECK(expanded.size() == 4);
 
     // 同一文件只入一次：斜杠/反斜杠/大小写视为同一路径
     PlaylistModel list5;
@@ -210,78 +225,62 @@ void testPlaylist()
     CHECK(list5.addPaths({L"D:\\m\\A.MP3", L"D:/m/./a.mp3"}) == 0);
     CHECK(list5.totalCount() == 1);
 
-    // 旧 playlist.json 里已有重复项：加载即去重，current 映射到保留项
-    const std::wstring dupDir = tempDir();
-    writeText(dupDir + L"/playlist.json",
-              "{\"currentIndex\":2,\"tracks\":["
-              "{\"path\":\"D:/m/a.mp3\",\"title\":\"a\"},"
-              "{\"path\":\"D:/m/b.mp3\",\"title\":\"b\"},"
-              "{\"path\":\"D:\\\\m\\\\A.mp3\",\"title\":\"a2\"}],"
-              "\"version\":1}");
-    PlaylistModel dup;
-    dup.setStoragePath(dupDir + L"/playlist.json");
-    CHECK(dup.load());
-    CHECK(dup.totalCount() == 2);
-    CHECK(dup.currentIndex() == 0);
-
-    // 列表：只有本地列表一根（在线列表已取消），散文件/文件夹/歌单都进本地；
-    // 右键增删多级子列表，+/- 收起/展开，收起与列表结构持久化
-    PlaylistModel tree;
-    tree.setStoragePath(dir + L"/tree.json");
-    CHECK(tree.count() == 1); // 空也显示本地列表
-    CHECK(tree.rowAt(0)->category == L"本地列表");
-    tree.addPaths({L"D:/rock/a.mp3", L"D:/rock/b.mp3", L"D:/pop/c.mp3"});
-    CHECK(tree.count() == 4); // 本地+3 首
-    CHECK(tree.trackAt(0).category == L"本地列表");
-    CHECK(tree.addSubList(L"本地列表", L"摇滚"));
-    CHECK(!tree.addSubList(L"本地列表", L"摇滚")); // 重名
-    CHECK(tree.addSubList(L"本地列表/摇滚", L"经典")); // 多级
-    CHECK(tree.addPaths({L"D:/rock/d.mp3"}, L"本地列表/摇滚/经典") == 1);
-    // 行：本地(4首) a b c / 摇滚 / 经典 d
-    CHECK(tree.count() == 7);
-    CHECK(tree.rowAt(0)->trackCount == 4); // 子列表计入父级
-    CHECK(tree.rowAt(4)->category == L"本地列表/摇滚");
-    CHECK(tree.rowAt(4)->depth == 1);
-    CHECK(tree.rowAt(5)->depth == 2);
-    CHECK(tree.rowAt(6)->category == L"本地列表/摇滚/经典");
-    tree.setCurrentIndex(3);
-    CHECK(tree.toggleCategoryAtRow(4)); // 收起摇滚，经典+d 隐藏
-    CHECK(tree.count() == 5);
-    CHECK(tree.currentRow() == 4); // 当前曲在收起子树里定位到摇滚行
-    CHECK(tree.toggleCategoryAtRow(4)); // 展开
-    CHECK(tree.count() == 7);
-    CHECK(tree.save());
-    PlaylistModel tree2;
-    tree2.setStoragePath(dir + L"/tree.json");
-    CHECK(tree2.load());
-    CHECK(tree2.count() == 7); // 多级结构持久化
-    CHECK(tree2.trackAt(3).category == L"本地列表/摇滚/经典");
-    // 搜索强制展开且命中列表名整表显示
-    tree2.setFilter(L"经典");
-    CHECK(tree2.count() == 4); // 本地/摇滚/经典三行 + d
-    CHECK(!tree2.toggleCategoryAtRow(0));
-    tree2.setFilter(L"");
-    // 删子列表连同曲目，默认根列表不可删
-    CHECK(!tree2.removeList(L"本地列表"));
-    CHECK(tree2.removeList(L"本地列表/摇滚"));
-    CHECK(tree2.totalCount() == 3);
-    CHECK(tree2.count() == 4); // 本地+3
-
-    // 在线列表已取消：在线曲目不再入列表，旧存盘在线曲目载入时丢弃
-    Track onlineTrack;
-    onlineTrack.path = L"online://tx/mid123";
-    onlineTrack.title = L"晴天";
-    onlineTrack.artist = L"周杰伦";
-    onlineTrack.duration = 269;
-    onlineTrack.category = L"在线列表";
-    onlineTrack.onlinePlatform = "tx";
-    onlineTrack.songmid = L"mid123";
-    onlineTrack.musicInfoJson = "{\"songmid\":\"mid123\"}";
-    CHECK(tree2.addOnlineTracks({onlineTrack}, L"在线列表") == 0);
-    CHECK(tree2.totalCount() == 3);
-    // 旧版 playlist.json 里的在线列表+在线曲目：载入后只剩本地
+    // 旧 playlist.json 多层子列表拍平迁移：
+    // lists 顺序 = 原显示顺序，tracks 交错乱序；
+    // 拍平后 本地根组 -> 摇滚组 -> 经典组 -> 自建组 -> 未知组，
+    // 在线丢弃，重复去重保留第一条，当前曲映射到保留项，无分类行
     const std::wstring oldDir = tempDir();
     writeText(oldDir + L"/playlist.json",
+              "{\"lists\":[\"本地列表\",\"本地列表/摇滚\","
+              "\"本地列表/摇滚/经典\",\"自建\",\"在线列表\"],"
+              "\"collapsed\":[\"本地列表/摇滚\"],\"tracks\":["
+              "{\"path\":\"D:/classic1.mp3\",\"title\":\"classic1\","
+              "\"category\":\"本地列表/摇滚/经典\"},"
+              "{\"path\":\"D:/root1.mp3\",\"title\":\"root1\","
+              "\"category\":\"本地列表\"},"
+              "{\"path\":\"D:/rock1.mp3\",\"title\":\"rock1\","
+              "\"category\":\"本地列表/摇滚\"},"
+              "{\"path\":\"online://tx/mid1\",\"title\":\"online1\","
+              "\"category\":\"在线列表\",\"onlinePlatform\":\"tx\","
+              "\"songmid\":\"mid1\"},"
+              "{\"path\":\"D:/root2.mp3\",\"title\":\"root2\","
+              "\"category\":\"\"},"
+              "{\"path\":\"D:/mine1.mp3\",\"title\":\"mine1\","
+              "\"category\":\"自建\"},"
+              "{\"path\":\"D:\\\\ROOT1.mp3\",\"title\":\"dup\","
+              "\"category\":\"本地列表/摇滚\"},"
+              "{\"path\":\"D:/classic2.mp3\",\"title\":\"classic2\","
+              "\"category\":\"本地列表/摇滚/经典\"},"
+              "{\"path\":\"D:/unknown1.mp3\",\"title\":\"unknown1\","
+              "\"category\":\"没登记的列表\"}],"
+              "\"currentIndex\":6,\"version\":2}");
+    PlaylistModel flat;
+    flat.setStoragePath(oldDir + L"/playlist.json");
+    CHECK(flat.load());
+    CHECK(flat.totalCount() == 7); // 9 - 在线1 - 重复1
+    CHECK(flat.count() == 7);      // 无分类行
+    CHECK(flat.trackAt(0).title == L"root1");
+    CHECK(flat.trackAt(1).title == L"root2");
+    CHECK(flat.trackAt(2).title == L"rock1");
+    CHECK(flat.trackAt(3).title == L"classic1");
+    CHECK(flat.trackAt(4).title == L"classic2");
+    CHECK(flat.trackAt(5).title == L"mine1");
+    CHECK(flat.trackAt(6).title == L"unknown1");
+    CHECK(flat.currentIndex() == 0); // 当前是重复项 -> 保留项 root1
+    CHECK(flat.currentRow() == 0);
+    // 迁移后保存再载入顺序不变
+    CHECK(flat.save());
+    PlaylistModel flat2;
+    flat2.setStoragePath(oldDir + L"/playlist.json");
+    CHECK(flat2.load());
+    CHECK(flat2.totalCount() == 7);
+    CHECK(flat2.trackAt(0).title == L"root1");
+    CHECK(flat2.trackAt(6).title == L"unknown1");
+    CHECK(flat2.currentIndex() == 0);
+
+    // 当前曲为在线曲目：丢弃后 current 清空
+    const std::wstring oldDir2 = tempDir();
+    writeText(oldDir2 + L"/playlist.json",
               "{\"lists\":[\"本地列表\",\"在线列表\"],\"tracks\":["
               "{\"path\":\"D:/a.mp3\",\"title\":\"a\","
               "\"category\":\"本地列表\"},"
@@ -289,14 +288,14 @@ void testPlaylist()
               "\"category\":\"在线列表\",\"onlinePlatform\":\"tx\","
               "\"songmid\":\"mid123\"}],\"currentIndex\":1,"
               "\"version\":1}");
-    PlaylistModel tree3;
-    tree3.setStoragePath(oldDir + L"/playlist.json");
-    CHECK(tree3.load());
-    CHECK(tree3.totalCount() == 1);
-    CHECK(tree3.count() == 2); // 本地列表 + a
-    CHECK(tree3.currentIndex() == -1); // 当前是在线曲目则清空
+    PlaylistModel flat3;
+    flat3.setStoragePath(oldDir2 + L"/playlist.json");
+    CHECK(flat3.load());
+    CHECK(flat3.totalCount() == 1);
+    CHECK(flat3.count() == 1);
+    CHECK(flat3.currentIndex() == -1);
 
-    // 导入歌单 m3u：进本地列表，相对路径解析，同一文件仍只一条
+    // 导入歌单 m3u：追加平铺，相对路径解析，同一文件仍只一条
     const std::wstring plDir = tempDir();
     writeText(plDir + L"/s1.mp3", "x");
     writeText(plDir + L"/s2.flac", "x");
@@ -305,11 +304,79 @@ void testPlaylist()
               "https://example.com/x.mp3\n");
     PlaylistModel imported;
     imported.addPaths({plDir + L"/s1.mp3"});
-    CHECK(imported.addPaths({plDir + L"/我的歌单.m3u"}) == 1); // 只新增 s2
+    CHECK(imported.addPaths({plDir + L"/我的歌单.m3u"}) == 1);
     CHECK(imported.totalCount() == 2);
-    CHECK(imported.trackAt(0).category == L"本地列表");
-    CHECK(imported.trackAt(1).category == L"本地列表");
-    CHECK(imported.count() == 3); // 本地+2
+    CHECK(imported.count() == 2);
+}
+
+void testDownloadBatchAndQueue()
+{
+    using online::DownloadBatch;
+    DownloadBatch batch;
+    CHECK(batch.enqueue("kw|1", false) == DownloadBatch::Enqueue::Added);
+    CHECK(batch.enqueue("kw|1", false)
+          == DownloadBatch::Enqueue::Duplicate); // 重复点击不重复入队
+    CHECK(batch.enqueue("kw|2", true)
+          == DownloadBatch::Enqueue::AlreadyDownloaded);
+    for (int i = 3; i <= 8; ++i)
+        CHECK(batch.enqueue("kw|" + std::to_string(i), false)
+              == DownloadBatch::Enqueue::Added);
+    // 并发上限 4
+    int started = 0;
+    for (int i = 1; i <= 8; ++i) {
+        if (batch.tryStart("kw|" + std::to_string(i)))
+            ++started;
+    }
+    CHECK(started == DownloadBatch::kMaxWorkers);
+    CHECK(batch.stats().active == 4);
+    CHECK(!batch.canStartMore());
+    // 失败不中断：收尾一个失败后可再启动
+    batch.finish("kw|1", false);
+    CHECK(batch.stats().failed == 1);
+    CHECK(batch.canStartMore());
+    CHECK(batch.tryStart("kw|6"));
+    batch.finish("kw|6", true);
+    CHECK(batch.stats().done == 1);
+    // 本会话已下载再入队跳过
+    CHECK(batch.enqueue("kw|6", false)
+          == DownloadBatch::Enqueue::AlreadyDownloaded);
+    // worker 查到已有文件跳过
+    batch.markSkippedDownloaded("kw|2");
+    CHECK(batch.stats().skippedDownloaded >= 2);
+    // 取消排队（退出）
+    batch.cancelQueued();
+    CHECK(batch.stats().queued == 0);
+
+    // 新一批重置统计
+    DownloadBatch batch2;
+    batch2.enqueue("a|1", false);
+    batch2.tryStart("a|1");
+    batch2.finish("a|1", true);
+    CHECK(batch2.stats().idle());
+    CHECK(batch2.enqueue("a|2", false) == DownloadBatch::Enqueue::Added);
+    CHECK(batch2.stats().total == 1);
+    CHECK(batch2.stats().done == 0);
+    // 上批成功曲目仍记得已下载
+    batch2.tryStart("a|2");
+    batch2.finish("a|2", true);
+    CHECK(batch2.enqueue("a|1", false)
+          == DownloadBatch::Enqueue::AlreadyDownloaded);
+
+    // CommandQueue：FIFO、close 后排空、push 失败、超时不死锁
+    CommandQueue<int> queue;
+    CHECK(queue.push(1));
+    CHECK(queue.push(2));
+    CHECK(queue.push(3));
+    CHECK(queue.popWait(std::chrono::milliseconds(0)).value_or(-1) == 1);
+    queue.close();
+    CHECK(!queue.push(4));
+    CHECK(queue.popWait(std::chrono::milliseconds(0)).value_or(-1) == 2);
+    CHECK(queue.popWait(std::chrono::milliseconds(0)).value_or(-1) == 3);
+    CHECK(!queue.popWait(std::chrono::milliseconds(10)).has_value());
+    CommandQueue<int> empty;
+    CHECK(!empty.popWait(std::chrono::milliseconds(10)).has_value()); // 超时返回
+    empty.close();
+    CHECK(!empty.popWait(std::chrono::milliseconds(10)).has_value());
 }
 
 void testLyrics()
@@ -664,7 +731,9 @@ int playFile(const std::wstring &path)
 {
     AppController app;
     app.setOnlineLyricsEnabled(false);
-    if (!app.player()->openPath(path, true)) {
+    app.player()->openPath(path, true); // 播放线程异步打开
+    app.player()->flushCommands(10000);
+    if (app.player()->state() == PlayerEngine::State::Error) {
         std::printf("open failed: %s\n",
                     text::wideToUtf8(app.player()->errorString()).c_str());
         return 1;
@@ -684,6 +753,7 @@ int playFile(const std::wstring &path)
                         app.player()->getLevels()[1]);
     }
     app.player()->stop();
+    app.player()->flushCommands(2000);
     std::printf("ok\n");
     return 0;
 }
@@ -1072,6 +1142,7 @@ int wmain(int argc, wchar_t *argv[])
     testFormats();
     testEngineBasics();
     testPlaylist();
+    testDownloadBatchAndQueue();
     testLyrics();
     testOnlineLyrics();
     testEqAndVisual();

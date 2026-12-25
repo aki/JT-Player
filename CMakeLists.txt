@@ -225,6 +225,7 @@ endforeach()
 add_library(player_engine STATIC
     src/audio/PlayerEngine.cpp
     src/audio/PlayerEngine.h
+    src/audio/CommandQueue.h
     src/audio/FfmpegDecoder.cpp
     src/audio/FfmpegDecoder.h
     src/audio/FormatRoute.h
@@ -242,6 +243,7 @@ add_library(player_engine STATIC
     src/online/SourceEngine.h
     src/online/OnlineSearch.cpp
     src/online/OnlineSearch.h
+    src/online/DownloadBatch.h
     src/online/Updater.cpp
     src/online/Updater.h
     src/app/AppController.cpp

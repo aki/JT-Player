@@ -12,15 +12,18 @@
 // OnlineLyrics 的事件在后台线程触发，控制器只把结果暂存，
 // 在 tick()（调用方线程）里才填入 LyricsModel，界面无需跨线程处理。
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "audio/CommandQueue.h"
 #include "audio/PlayerEngine.h"
 #include "lyrics/LyricsModel.h"
 #include "lyrics/OnlineLyrics.h"
@@ -37,6 +40,8 @@ public:
         std::function<void()> onRepeatModeChanged;
         std::function<void()> onCurrentChanged; // 当前曲/标题歌手专辑变化
         std::function<void()> onSettingsChanged; // 歌词字号/颜色/偏移/在线开关
+        // 试听直链/缓存打开失败（异步）：上层据此降音质重试或删缓存走在线
+        std::function<void()> onPreviewOpenFailed;
     };
 
     AppController();
@@ -103,8 +108,10 @@ public:
     // 在线试听（S2）：不入播放列表；停止/播完回到试听前的本地曲目与位置
     bool previewActive() const { return m_previewActive; }
     std::wstring previewPlatform() const { return m_previewPlatform; }
+    // 入队打开（播放线程执行）；返回是否已入队，打开失败经
+    // Events::onPreviewOpenFailed 异步通知（上层降音质重试）
     bool playPreview(const online::OnlineTrack &track,
-                     const std::wstring &url); // 直链打开失败返回 false
+                     const std::wstring &url);
     void stopPreview(); // 回到本地播放（恢复位置，原在播放则继续播）
     void playAtRow(int row);          // 双击列表行（可见行）
     void playAtIndex(int sourceIndex);
@@ -120,15 +127,20 @@ public:
 
 private:
     void onPlaybackFinished();
+    void onOpenFinished(std::uint64_t id, bool ok);
     void loadLyricsForCurrent(); // 本地 > 内嵌 > 在线（开关关则不搜）
     void applyLyricsPosition();  // 播放位置 + 用户偏移 -> 歌词当前行
     void scheduleSaveDebounce() const; // 2 秒防抖（标签回填/EQ 拖动等高频变化）
     void drainPendingOnlineLyrics();   // tick 里把后台歌词结果填入模型
+    void lyricsWorkerLoop();           // 本地 .lrc 读取专用线程
+    void drainPendingLocalLyrics();    // tick 里应用本地/内嵌/在线歌词决策
 
     // 同步/暂存成员声明在子对象之前：析构时后销毁，
     // 后台线程（在线歌词/列表标签扫描）回调不会碰到已销毁的 mutex/atomic
-    mutable bool m_savePending = false; // saveState 为 const 故 mutable
-    mutable std::chrono::steady_clock::time_point m_saveDeadline{};
+    // 防抖标志可被 worker 线程置位（音源导入回调），故原子；
+    // 真正落盘只在 UI tick / 退出时做
+    mutable std::atomic<bool> m_savePending{false};
+    mutable std::atomic<std::int64_t> m_saveDeadlineMs{0};
     std::chrono::steady_clock::time_point m_lastPeriodicSave{};
     mutable std::mt19937 m_rng; // Shuffle 用
     std::atomic<bool> m_tagUpdatesPending{false}; // 列表后台标签待回填
@@ -139,6 +151,26 @@ private:
     int m_pendingSeq = -1;
     bool m_pendingFailed = false;
 
+    // 本地歌词读取队列/线程（UI 不做文件读取）；析构先关队列再 join
+    struct LyricsJob {
+        int seq = 0;
+        std::wstring path;
+        std::wstring embedded;
+        std::wstring title;
+        std::wstring artist;
+    };
+    struct LyricsResult {
+        int seq = 0;
+        bool hasLocal = false;
+        std::wstring localText;
+        std::wstring embedded;
+        std::wstring title;
+        std::wstring artist;
+    };
+    CommandQueue<LyricsJob> m_lyricsQueue;
+    std::thread m_lyricsThread;
+    std::mutex m_localLyricsMutex;
+    std::optional<LyricsResult> m_pendingLocalLyrics;
     PlayerEngine m_player;
     PlaylistModel m_playlist;
     LyricsModel m_lyrics;
@@ -170,6 +202,11 @@ private:
     // 随机模式「上一首」按历史回退而非列表顺序；存路径免列表增删错位
     mutable std::vector<std::wstring> m_playHistory;
     bool m_historyNav = false; // 历史回退切歌时不把当前曲再压回栈顶
+    // 异步打开的后续动作（seek 恢复位置/试听失败通知），按请求 id 对应
+    enum class PendingOpen { None, Preview, RestoreLocal, RestoreState };
+    PendingOpen m_pendingOpen = PendingOpen::None;
+    std::uint64_t m_pendingOpenId = 0;
+    double m_pendingOpenSeek = 0.0;
     int m_savedLocalIndex = -1;
     double m_savedLocalPosition = 0.0;
     bool m_savedLocalPlaying = false;

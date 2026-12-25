@@ -156,12 +156,11 @@ void LyricsModel::setStatusLabel(const std::wstring &label)
     fireLyrics();
 }
 
-bool LyricsModel::loadForTrack(const std::wstring &trackPath)
+bool LyricsModel::readLocalLyricsText(const std::wstring &trackPath,
+                                      std::wstring &outText)
 {
-    if (trackPath.empty()) {
-        clear();
+    if (trackPath.empty())
         return false;
-    }
     const std::wstring dir = text::dirName(trackPath);
     const std::wstring base = text::baseName(trackPath);
     const std::wstring candidates[2] = {
@@ -173,14 +172,21 @@ bool LyricsModel::loadForTrack(const std::wstring &trackPath)
         if (!text::readFileBytes(path, raw))
             continue;
         const std::string bytes(raw.begin(), raw.end());
-        // 优先 UTF-8；解码出错（老歌词文件常见 GBK）退回 GBK（CP936）
-        std::wstring text;
-        if (!text::tryUtf8ToWide(bytes, text))
-            text = text::gbkToWide(bytes);
-        return loadFromText(text, L"本地歌词 · .lrc");
+        if (!text::tryUtf8ToWide(bytes, outText))
+            outText = text::gbkToWide(bytes); // 老歌词文件常见 GBK
+        return true;
     }
-    clear();
     return false;
+}
+
+bool LyricsModel::loadForTrack(const std::wstring &trackPath)
+{
+    std::wstring text;
+    if (!readLocalLyricsText(trackPath, text)) {
+        clear();
+        return false;
+    }
+    return loadFromText(text, L"本地歌词 · .lrc");
 }
 
 bool LyricsModel::loadFromText(const std::wstring &textIn,

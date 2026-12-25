@@ -40,6 +40,9 @@ public:
 
     // 按歌曲路径找同名 .lrc（同目录、同主名，大小写扩展名都试），找不到清空
     bool loadForTrack(const std::wstring &trackPath);
+    // 后台线程用：只读同名 .lrc 文本（不碰模型），找不到返回 false
+    static bool readLocalLyricsText(const std::wstring &trackPath,
+                                    std::wstring &outText);
     // 直接解析 LRC 文本（测试与在线歌词共用）
     bool loadFromText(const std::wstring &text,
                       const std::wstring &sourceLabel = L"");

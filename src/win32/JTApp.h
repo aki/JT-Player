@@ -24,6 +24,9 @@
 #include <shellapi.h>
 
 #include <array>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <set>
 #include <unordered_map>
@@ -34,6 +37,7 @@
 #include "app/AppController.h"
 #include "audio/FfmpegDecoder.h"
 #include "audio/WaveformScanner.h"
+#include "online/DownloadBatch.h"
 #include "online/Updater.h"
 #include "ui/Theme.h"
 #include "visual/VisualMath.h"
@@ -264,6 +268,7 @@ private:
         kPanelOnlineRow,       // arg: 结果序号（单击只选中，双击试听）
         kPanelOnlinePreview,   // arg: 结果序号（行内试听按钮）
         kPanelOnlineDownload,  // arg: 结果序号（行内下载按钮）
+        kPanelOnlineDownloadAll, // 一键下载当前显示整批
         kPanelOnlinePrevPage,
         kPanelOnlineNextPage,
         kPanelOnlineStopPreview,
@@ -303,11 +308,6 @@ private:
     void doOnlineSearch(int page);
     void previewOnlineTrack(int index);
     void resolveAndPlay(int index, int qualityPos, int generation);
-    // 在线列表曲目双击：按存的 musicInfo 取链播放（同试听通道）
-    void playOnlineListTrack(int sourceIndex);
-    void importPlaylist(const std::wstring &targetList);
-    void doImportPlaylist(const std::wstring &targetList,
-                          const std::wstring &link);
     // 在线缓存本地：试听/在线播放的音频缓存到 appDataDir/online-cache，
     // 下次同曲优先播缓存（免取链）；总量超 500MB 删最旧
     std::wstring onlineCachePath(const online::OnlineTrack &track,
@@ -319,18 +319,16 @@ private:
                           const std::string &quality,
                           const std::wstring &url);
     void pruneOnlineCache();
-    // 清除在线缓存：all=true 清全部（在线列表根行右键），
-    // 否则只清选中在线曲目的缓存（曲目右键「清除选中缓存」）
-    void clearOnlineCache(bool all);
-    // 定位缓存：all=true 打开缓存目录（在线列表右键），否则在
-    // 资源管理器里定位选中在线曲目的缓存文件（无缓存时提示）
-    void locateOnlineCache(bool all);
-    bool openCacheForTrack(const Track &track); // 定位单首缓存文件
     void downloadOnlineTrack(int index);
-    // 在线列表右键「下载」：整表/选中在线曲目入下载队列（顺序下载，
-    // 已在队列的跳过；完成不重复入列表，在线曲目仍在原列表）
-    void queuePlaylistDownloads(const std::vector<int> &sourceIndices);
-    void startNextDownload();
+    // 一键下载：当前显示整批（空搜索 Top50/歌单全部/关键词当前页）
+    void downloadAllOnline();
+    // 批量入队（去重/已下载跳过计数，4 worker 并行，取链串行锁）
+    void enqueueDownloads(const std::vector<online::OnlineTrack> &tracks,
+                          const std::vector<int> &resultIndices,
+                          bool fromPlaylist);
+    void pumpDownloads(); // 有空位就启动排队任务（最多 4 并行）
+    void shutdownDownloads(); // 退出：取消排队、join 进行中的 worker
+    std::wstring downloadStatusText() const;
     void importSourceFromUrl();
     void updateAllSources(); // 一键更新：按 @updateUrl/导入链接逐个更新
     void handleOnlineEvent(void *eventPtr);
@@ -361,8 +359,7 @@ private:
         None,
         ContextMenu,
         Properties,
-        ConfirmDelete,
-        Prompt // 增加子列表 / 导入歌单：主窗内自绘输入浮层（随皮肤）
+        ConfirmDelete
     };
     enum OverlayAction {
         kOverlayLocate = 101,
@@ -371,22 +368,9 @@ private:
         kOverlayClose,
         kOverlayConfirmDelete,
         kOverlayCancel,
-        kOverlayAddSubList,   // 列表行右键：增加子列表
-        kOverlayDeleteList,   // 列表行右键：删除列表
-        kOverlayImportPlaylist,     // 在线/自建列表行右键：导入歌单
-        kOverlayImportFolder,       // 本地列表行右键：导入文件夹
-        kOverlayDownload,           // 在线列表/在线曲目右键：下载
-        kOverlayLocateCache,        // 在线列表/在线曲目右键：定位缓存
-        kOverlayClearCache,         // 在线列表/在线曲目右键：清除缓存
-        kOverlayPromptOk,           // 输入浮层：确定
+        kOverlayImportFiles,        // 空白区右键：导入文件
+        kOverlayImportFolder,       // 空白区右键：导入文件夹
     };
-    enum class PromptKind { None, AddSubList, ImportPlaylist };
-    void openPrompt(PromptKind kind, const std::wstring &title,
-                    const std::wstring &label,
-                    const std::wstring &placeholder,
-                    const std::wstring &target);
-    void confirmPrompt();
-    D2D1_RECT_F promptEditRect() const; // 输入浮层 EDIT 外框（衬底）
     void openContextMenu(int row, float x, float y);
     void openProperties(int row);
     void requestDeleteSelected(); // 弹确认，确认后才删（按钮/Delete/右键共用）
@@ -399,23 +383,23 @@ private:
     void confirmDelete();
 
     const Button *buttonAt(float x, float y) const;
-    int listRowAt(float x, float y);
-    // 双根常显：本地/在线根列表吸顶占列表顶部两行，内容在其下滚动；
-    // 根行不在滚动区重复出现，display 索引 = 去掉双根后的行序
-    int pinnedRootRow(bool online);
-    bool isPinnedRootRow(int row);
+    int listRowAt(float x, float y); // 无根行/吸顶：行序即显示序
     int displayRowCount();
-    int displayIndexOfRow(int row); // 双根行返回 -1
+    int displayIndexOfRow(int row);
     int rowAtDisplayIndex(int display);
+    // 后台展开导入（文件夹扫描/歌单解析不在 UI 线程），结果 PostMessage 回 UI
+    void importPathsAsync(std::vector<std::wstring> paths, bool playFirst,
+                          bool noticeAdded);
+    void handleImportEvent(void *eventPtr);
+    void handlePropertiesEvent(void *eventPtr);
     void activateButton(ButtonId id);
     void selectRow(int row, bool ctrl, bool shift, bool ensureVisible = true);
     void ensureRowVisible(int row);
     void clampListScroll();
     void deleteSelectedRows();
     void addFilesDialog();
-    // category 空=本地列表；playFirst=false 为右键导入（不自动播放）
-    void addFolderDialog(const std::wstring &category = L"",
-                         bool playFirst = true);
+    // playFirst=false 为空白区右键导入（不自动播放）
+    void addFolderDialog(bool playFirst = true);
     void handleDroppedFiles(HDROP drop);
     void setVolumeFromX(float x);
     void showNotice(const std::wstring &text);
@@ -564,6 +548,10 @@ private:
     bool m_mouseTracking = false;
     bool m_draggingVolume = false;
     bool m_draggingScrollbar = false;
+    int m_dragRow = -1;      // 平铺拖动排序：按下行
+    int m_dragTargetRow = -1;
+    float m_dragStartY = 0.0f;
+    bool m_draggingRow = false;
     float m_scrollbarGrabOffset = 0.0f;
     bool m_windowActive = true;
 
@@ -613,20 +601,29 @@ private:
     int m_onlineSelectedIndex = -1; // 搜索结果选中行（-1 无）
     int m_previewIndex = -1;        // 正在试听的结果序号（-1 无）
     online::OnlineTrack m_previewTrack; // 正在取链/试听的在线曲目（搜索或在线列表）
-    std::wstring m_importTargetList;    // 歌单导入目标列表
     struct DownloadTask {
+        std::uint64_t id = 0;
+        std::string key; // platform|songmid（去重键）
         online::OnlineTrack track;
         int resultIndex = -1;
-        bool fromPlaylist = false; // 在线列表下载：完成不重复入列表
-        int qualityPos = 0;
+        bool fromPlaylist = false;
         std::vector<std::string> chain;
+        int percent = -1; // -1 取链中/未知
+        std::wstring qualityLabel; // 当前档位（降档明示）
+        bool active = false;
     };
-    std::vector<DownloadTask> m_downloadQueue;
-    bool m_downloading = false;
-    int m_downloadIndex = -1;   // 正在下载的结果序号
-    int m_downloadPercent = -1; // -1 未知/取链中
-    std::wstring m_downloadName;
-    std::wstring m_downloadQualityLabel; // 当前下载实际取链档位（降档后同步更新）
+    std::vector<DownloadTask> m_downloadQueue; // 排队+进行中（UI 线程维护）
+    online::DownloadBatch m_downloadBatch;     // 并发上限 4/去重/计数
+    std::uint64_t m_nextDownloadId = 1;
+    std::vector<std::thread> m_downloadThreads;
+    std::mutex m_downloadThreadsMutex;
+    std::atomic<bool> m_downloadShutdown{false};
+    std::wstring m_downloadLastError; // 失败汇总（首个错误）
+    // 试听异步打开失败降档所需的上下文
+    int m_previewQualityPos = 0;
+    int m_previewGeneration = 0;
+    std::wstring m_previewCachePath; // 非空=本次试听走本地缓存
+    bool downloading() const { return m_downloadBatch.stats().active > 0; }
     // 在线更新状态（设置面板底部状态行）
     bool m_updateBusy = false;
     int m_updatePercent = -1; // 下载进度，-1 非下载阶段
@@ -650,19 +647,8 @@ private:
 
     // 右键菜单/属性/删除确认状态
     Overlay m_overlay = Overlay::None;
-    bool m_contextIsList = false; // 右键菜单针对列表行
-    bool m_contextIsLocalSide = false;  // 本地列表/其子列表（导入文件夹）
-    bool m_contextIsOnlineSide = false; // 在线列表/其子列表（导入歌单/下载）
-    bool m_contextIsOnlineList = false; // 在线列表根行（多一项清除缓存）
-    bool m_contextHasOnlineTrack = false; // 选中含在线曲目（下载/清缓存）
-    int m_contextDownloadCount = 0; // 可下载在线曲目数（整表或选中）
-    unsigned long long m_contextCacheBytes = 0; // 打开菜单时的缓存大小
+    bool m_contextIsBlank = false; // 空白区右键（导入文件/文件夹）
     int m_onlineCacheGeneration = 0; // 清缓存后后台下载不再写回
-    PromptKind m_promptKind = PromptKind::None;
-    std::wstring m_promptTitle;
-    std::wstring m_promptLabel;
-    std::wstring m_promptPlaceholder;
-    std::wstring m_promptTarget; // 父列表 / 导入目标列表
     int m_overlayRow = -1; // 菜单/属性针对的可见行
     float m_menuX = 0.0f;
     float m_menuY = 0.0f;
