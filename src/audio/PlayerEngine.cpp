@@ -299,6 +299,11 @@ bool PlayerEngine::openUrl(const std::wstring &url,
         setState(State::Error);
         return false;
     }
+    if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0) {
+        setError(L"在线试听链接无效");
+        setState(State::Error);
+        return false;
+    }
     releaseStream();
     m_currentPath = url;
     m_fileName = title;
@@ -328,8 +333,9 @@ bool PlayerEngine::openUrl(const std::wstring &url,
     // 这里通常 1-2 秒；失败返回 false 供上层降音质重试）。
     const HSTREAM stream = BASS_StreamCreateURL(
         url.c_str(), 0,
-        BASS_UNICODE | BASS_SAMPLE_FLOAT | BASS_STREAM_BLOCK |
-            BASS_STREAM_STATUS,
+        // 不带 BASS_STREAM_STATUS：该标志要求 DOWNLOADPROC 接收
+        // 服务器状态，这里不用状态回调，传空 proc 有被调用的风险
+        BASS_UNICODE | BASS_SAMPLE_FLOAT | BASS_STREAM_BLOCK,
         nullptr, nullptr);
     if (!stream) {
         setError(L"在线试听打开失败（BASS 错误码 " +

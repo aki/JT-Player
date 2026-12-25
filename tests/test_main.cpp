@@ -195,6 +195,26 @@ void testPlaylist()
     CHECK(restored.load());
     CHECK(restored.totalCount() == 4);
     CHECK(restored.currentIndex() == 1);
+
+    // 同一文件只入一次：斜杠/反斜杠/大小写视为同一路径
+    PlaylistModel list5;
+    CHECK(list5.addPaths({L"D:/m/a.mp3"}) == 1);
+    CHECK(list5.addPaths({L"D:\\m\\A.MP3", L"D:/m/./a.mp3"}) == 0);
+    CHECK(list5.totalCount() == 1);
+
+    // 旧 playlist.json 里已有重复项：加载即去重，current 映射到保留项
+    const std::wstring dupDir = tempDir();
+    writeText(dupDir + L"/playlist.json",
+              "{\"currentIndex\":2,\"tracks\":["
+              "{\"path\":\"D:/m/a.mp3\",\"title\":\"a\"},"
+              "{\"path\":\"D:/m/b.mp3\",\"title\":\"b\"},"
+              "{\"path\":\"D:\\\\m\\\\A.mp3\",\"title\":\"a2\"}],"
+              "\"version\":1}");
+    PlaylistModel dup;
+    dup.setStoragePath(dupDir + L"/playlist.json");
+    CHECK(dup.load());
+    CHECK(dup.totalCount() == 2);
+    CHECK(dup.currentIndex() == 0);
 }
 
 void testLyrics()

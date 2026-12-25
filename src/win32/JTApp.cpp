@@ -697,6 +697,16 @@ LRESULT JTApp::hitTestFrame(HWND hwnd, LPARAM lp)
     // 顶栏空白区 = 标题栏：系统负责拖动、贴边吸附、双击最大化/还原
     if (contains(layout.topBar, x, y))
         return HTCAPTION;
+    // 底栏空白区（按键/音量条除外）同样可拖动窗口
+    if (contains(layout.bottomBar, x, y)) {
+        if (contains(insetRect(layout.volumeTrack, 0.0f, -dip(12.0)), x, y))
+            return HTCLIENT;
+        for (const Button &button : buildButtons(layout)) {
+            if (contains(button.rect, x, y))
+                return HTCLIENT;
+        }
+        return HTCAPTION;
+    }
     return HTCLIENT;
 }
 

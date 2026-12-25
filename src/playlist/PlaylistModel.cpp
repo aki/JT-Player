@@ -188,7 +188,9 @@ int PlaylistModel::addPaths(const std::vector<std::wstring> &paths)
 {
     std::set<std::wstring> existing;
     for (const Track &t : m_tracks)
-        existing.insert(text::toLower(t.path));
+        // 规范化后再比：旧列表里可能是反斜杠路径，新加入是斜杠，
+        // 不规范化同一文件会重复出现两次
+        existing.insert(text::toLower(text::cleanPath(t.path)));
 
     std::vector<Track> fresh;
     for (const std::wstring &p : paths) {
@@ -369,8 +371,15 @@ bool PlaylistModel::load()
         return false;
 
     std::vector<Track> tracks;
+    std::set<std::wstring> seen;
+    int loadedCurrent = -1;
+    if (const json::Value *p = doc->find(L"currentIndex"))
+        loadedCurrent = p->asInt(-1);
+    int newCurrent = -1;
+    int rawIndex = -1;
     if (const json::Value *arr = doc->find(L"tracks")) {
         for (const json::Value &v : arr->asArray()) {
+            ++rawIndex;
             Track t;
             if (const json::Value *p = v.find(L"path"))
                 t.path = p->asString();
@@ -386,14 +395,31 @@ bool PlaylistModel::load()
                 t.album = p->asString();
             if (const json::Value *p = v.find(L"duration"))
                 t.duration = p->asNumber();
+            // 加载即去重：同一文件只保留第一条（旧 playlist.json
+            // 里已有的重复项重启后自动消失），current 跟随映射
+            const std::wstring key =
+                text::toLower(text::cleanPath(t.path));
+            if (seen.count(key)) {
+                if (rawIndex == loadedCurrent && newCurrent < 0) {
+                    for (int i = 0; i < int(tracks.size()); ++i) {
+                        if (text::toLower(text::cleanPath(
+                                tracks[size_t(i)].path)) == key) {
+                            newCurrent = i;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            seen.insert(key);
+            if (rawIndex == loadedCurrent)
+                newCurrent = int(tracks.size());
             tracks.push_back(std::move(t));
         }
     }
 
     m_tracks = std::move(tracks);
-    m_current = -1;
-    if (const json::Value *p = doc->find(L"currentIndex"))
-        m_current = p->asInt(-1);
+    m_current = newCurrent;
     if (m_current < -1 || m_current >= int(m_tracks.size()))
         m_current = -1;
     rebuildVisible();

@@ -970,6 +970,12 @@ struct JsSession {
 
     ~JsSession()
     {
+        // HTTP 工作线程持有裸 session 指针并在完成后 enqueue 回调：
+        // 必须等它们全部结束才能释放 ctx/rt，否则试听取链超时或
+        // Promise 先 settle 时线程会触碰已销毁的 session（崩溃）。
+        // nativeHttp 已把超时钳到会话剩余时间，等待有界。
+        while (pendingHttp.load() > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if (ctx) {
             for (auto &cb : queue)
                 JS_FreeValue(ctx, cb.fn);
@@ -1197,7 +1203,15 @@ JSValue nativeHttp(JSContext *ctx, JSValueConst, int argc,
     base64Decode(jsToStdString(ctx, argv[3]), req.body);
     int32_t timeout = 15000;
     JS_ToInt32(ctx, &timeout, argv[4]);
-    req.timeoutMs = timeout;
+    // 钳到会话剩余时间（+1s 宽限），保证析构等待 HTTP 线程有界，
+    // 也避免脚本给超大 timeout 把取链线程拖死
+    const auto remainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              session->deadline -
+                              std::chrono::steady_clock::now())
+                              .count();
+    timeout = int(std::clamp<int64_t>(timeout, 1000,
+                                  std::max<int64_t>(1000, remainMs + 1000)));
+    req.timeoutMs = int(timeout);
     JSValue callback = JS_DupValue(ctx, argv[5]);
     session->pendingHttp++;
     std::thread([session, req, callback]() {
