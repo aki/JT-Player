@@ -44,6 +44,14 @@ std::wstring platformLabel(const std::string &platform);
 SearchResult parseKuwoSearch(const std::string &body, int page);
 SearchResult parseNeteaseSearch(const std::string &body, int page);
 SearchResult parseQqSearch(const std::string &body, int page);
+// QQ smartbox 联想接口解析（签名搜索无结果时的兜底，只有歌名/歌手/mid）
+SearchResult parseQqSmartbox(const std::string &body, int page);
+// QQ 签名搜索请求体（musics.fcg，DoSearchForQQMusicDesktop）与 zzc 签名：
+// 旧 client_search_cp 接口已返回 500，无签名 musicu 搜索返回空列表，
+// 必须带 sign 才能拿到结果。纯逻辑，供测试与歌词搜索共用。
+std::string qqSearchPayload(const std::wstring &keyword, int page,
+                            int perPage);
+std::string qqZzcSign(const std::string &payload);
 // 按平台分发解析
 SearchResult parseSearch(const std::string &platform, const std::string &body,
                          int page);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "online/OnlineSearch.h"
 #include "platform/Json.h"
 #include "platform/Text.h"
 
@@ -161,8 +162,11 @@ struct WinHttpHandle {
 };
 #endif
 
-std::string httpGet(const std::wstring &host, const std::wstring &pathAndQuery,
-                    const std::wstring &referer)
+std::string httpRequest(const std::wstring &host,
+                        const std::wstring &pathAndQuery,
+                        const std::wstring &referer,
+                        const std::wstring &method = L"GET",
+                        const std::string &postBody = std::string())
 {
 #ifdef _WIN32
     WinHttpHandle session;
@@ -181,8 +185,9 @@ std::string httpGet(const std::wstring &host, const std::wstring &pathAndQuery,
         return std::string();
 
     WinHttpHandle request;
-    request.h = WinHttpOpenRequest(connect.h, L"GET", pathAndQuery.c_str(),
-                                   nullptr, WINHTTP_NO_REFERER,
+    request.h = WinHttpOpenRequest(connect.h, method.c_str(),
+                                   pathAndQuery.c_str(), nullptr,
+                                   WINHTTP_NO_REFERER,
                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
                                    WINHTTP_FLAG_SECURE);
     if (!request)
@@ -191,11 +196,16 @@ std::string httpGet(const std::wstring &host, const std::wstring &pathAndQuery,
     // 解析/连接 5 秒，发送/接收 12 秒（对应 Qt 版 12 秒传输超时）
     WinHttpSetTimeouts(request.h, 5000, 5000, 12000, 12000);
 
-    const std::wstring headers = L"Referer: " + referer
+    std::wstring headers = L"Referer: " + referer
         + L"\r\nAccept: application/json,text/plain,*/*\r\n";
+    if (method == L"POST")
+        headers += L"Content-Type: application/json;charset=utf-8\r\n";
+    const void *bodyPtr = postBody.empty() ? WINHTTP_NO_REQUEST_DATA
+                                           : postBody.data();
     if (!WinHttpSendRequest(request.h, headers.c_str(),
-                            DWORD(headers.size()), WINHTTP_NO_REQUEST_DATA, 0,
-                            0, 0)
+                            DWORD(headers.size()),
+                            const_cast<void *>(bodyPtr),
+                            DWORD(postBody.size()), DWORD(postBody.size()), 0)
         || !WinHttpReceiveResponse(request.h, nullptr))
         return std::string();
 
@@ -230,8 +240,17 @@ std::string httpGet(const std::wstring &host, const std::wstring &pathAndQuery,
     (void)host;
     (void)pathAndQuery;
     (void)referer;
+    (void)method;
+    (void)postBody;
     return std::string(); // 非 Windows 无 WinHTTP：按网络失败处理
 #endif
+}
+
+std::string httpGet(const std::wstring &host,
+                    const std::wstring &pathAndQuery,
+                    const std::wstring &referer)
+{
+    return httpRequest(host, pathAndQuery, referer);
 }
 
 // ---- 缓存文件（格式同 Qt 版：首行 [by:jt-online:来源]，UTF-8 落盘） ----
@@ -382,6 +401,11 @@ std::wstring parseQqSearch(const std::string &body, const std::wstring &title,
         return std::wstring();
     const json::Value *list =
         child(child(child(&*doc, L"data"), L"song"), L"list");
+    if (!list) // 签名搜索: search.data.body.song.list
+        list = child(child(child(child(&*doc, L"search"), L"data"), L"body"),
+                     L"song");
+    if (list && !list->isArray())
+        list = child(list, L"list");
     if (!list)
         return std::wstring();
     std::wstring bestMid;
@@ -555,12 +579,13 @@ void OnlineLyrics::runFetch(int generation, std::wstring title,
         }
     }
 
-    // QQ 音乐兜底：搜索 -> 歌词
-    const std::string qqSearch = httpGet(
-        L"c.y.qq.com",
-        L"/soso/fcgi-bin/client_search_cp?w=" + urlEncode(keyword)
-            + L"&p=1&n=8&format=json&cr=1&g_tk=5381",
-        L"https://y.qq.com/");
+    // QQ 音乐兜底：签名搜索（旧 client_search_cp 已返回 500）-> 歌词
+    const std::string qqPayload = online::qqSearchPayload(keyword, 1, 8);
+    const std::string qqSearch = httpRequest(
+        L"u.y.qq.com",
+        L"/cgi-bin/musics.fcg?sign="
+            + text::utf8ToWide(online::qqZzcSign(qqPayload)),
+        L"https://y.qq.com/", L"POST", qqPayload);
     if (isStale(generation))
         return;
     const std::wstring qqMid =

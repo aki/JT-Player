@@ -238,7 +238,8 @@ HttpResponse httpRequest(const std::wstring &url, const std::wstring &method,
                          const std::wstring &referer, std::size_t maxBytes,
                          const std::function<bool(const std::uint8_t *,
                                                   std::size_t, std::int64_t,
-                                                  std::int64_t)> &sink)
+                                                  std::int64_t)> &sink,
+                         const std::wstring &contentType = std::wstring())
 {
     HttpResponse resp;
     URL_COMPONENTSW parts = {};
@@ -293,7 +294,11 @@ HttpResponse httpRequest(const std::wstring &url, const std::wstring &method,
     if (!referer.empty())
         headers += L"Referer: " + referer + L"\r\n";
     if (method == L"POST")
-        headers += L"Content-Type: application/x-www-form-urlencoded\r\n";
+        headers += L"Content-Type: " +
+                   (contentType.empty()
+                        ? std::wstring(L"application/x-www-form-urlencoded")
+                        : contentType) +
+                   L"\r\n";
     const void *bodyPtr = postBody.empty() ? WINHTTP_NO_REQUEST_DATA
                                            : postBody.data();
     if (!WinHttpSendRequest(request.h, headers.c_str(),
@@ -369,7 +374,8 @@ HttpResponse httpRequest(const std::wstring &, const std::wstring &,
                          std::size_t,
                          const std::function<bool(const std::uint8_t *,
                                                   std::size_t, std::int64_t,
-                                                  std::int64_t)> &)
+                                                  std::int64_t)> &,
+                         const std::wstring & = std::wstring())
 {
     HttpResponse resp;
     resp.error = L"当前平台不支持网络请求";
@@ -545,17 +551,26 @@ SearchResult parseQqSearch(const std::string &body, int page)
         result.error = L"QQ音乐搜索响应解析失败";
         return result;
     }
-    // client_search_cp: data.song.list；musicu: search.data.body.song.list
+    // client_search_cp: data.song.list；签名搜索: search.data.body.song.list
     const json::Value *song = child(child(&*doc, L"data"), L"song");
+    const json::Value *meta = nullptr;
     if (!song) {
         const json::Value *search = child(&*doc, L"search");
-        const json::Value *bodyNode = child(child(search, L"data"), L"body");
-        song = child(bodyNode, L"song");
+        if (!search)
+            search = child(&*doc, L"req_0");
+        const json::Value *dataNode = child(search, L"data");
+        song = child(child(dataNode, L"body"), L"song");
+        meta = child(dataNode, L"meta");
     }
     if (song) {
         result.total = int(numField(*song, L"totalnum"));
         if (result.total == 0)
             result.total = int(numField(*song, L"total"));
+    }
+    if (result.total == 0 && meta) {
+        result.total = int(numField(*meta, L"estimate_sum"));
+        if (result.total == 0)
+            result.total = int(numField(*meta, L"sum"));
     }
     const json::Value *list = child(song, L"list");
     if (list) {
@@ -607,6 +622,178 @@ SearchResult parseQqSearch(const std::string &body, int page)
     return result;
 }
 
+SearchResult parseQqSmartbox(const std::string &body, int page)
+{
+    SearchResult result;
+    result.page = page;
+    const auto doc = json::parse(stripCallback(body));
+    if (!doc) {
+        result.error = L"QQ音乐搜索响应解析失败";
+        return result;
+    }
+    const json::Value *song = child(child(&*doc, L"data"), L"song");
+    const json::Value *list = child(song, L"itemlist");
+    if (list) {
+        for (const json::Value &item : list->asArray()) {
+            OnlineTrack t;
+            t.platform = "tx";
+            t.name = strField(item, L"name");
+            t.songmid = strField(item, L"mid");
+            t.singer = strField(item, L"singer");
+            if (t.name.empty() || t.songmid.empty())
+                continue;
+            buildMusicInfo(t);
+            result.tracks.push_back(std::move(t));
+        }
+    }
+    result.total = int(result.tracks.size());
+    result.ok = true;
+    return result;
+}
+
+namespace {
+
+// SHA-1（zzc 签名用，纯逻辑无平台依赖）
+void sha1Digest(const std::string &input, std::uint8_t digest[20])
+{
+    std::uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu,
+                          0x10325476u, 0xC3D2E1F0u};
+    std::vector<std::uint8_t> msg(input.begin(), input.end());
+    const std::uint64_t bitLen = std::uint64_t(msg.size()) * 8;
+    msg.push_back(0x80);
+    while (msg.size() % 64 != 56)
+        msg.push_back(0);
+    for (int i = 7; i >= 0; --i)
+        msg.push_back(std::uint8_t(bitLen >> (i * 8)));
+    auto rol = [](std::uint32_t v, int n) {
+        return (v << n) | (v >> (32 - n));
+    };
+    for (std::size_t off = 0; off < msg.size(); off += 64) {
+        std::uint32_t w[80] = {};
+        for (int i = 0; i < 16; ++i)
+            w[i] = (std::uint32_t(msg[off + i * 4]) << 24) |
+                   (std::uint32_t(msg[off + i * 4 + 1]) << 16) |
+                   (std::uint32_t(msg[off + i * 4 + 2]) << 8) |
+                   std::uint32_t(msg[off + i * 4 + 3]);
+        for (int i = 16; i < 80; ++i)
+            w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            std::uint32_t f = 0, k = 0;
+            if (i < 20) {
+                f = (b & c) | (~b & d);
+                k = 0x5A827999u;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            const std::uint32_t tmp = rol(a, 5) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rol(b, 30);
+            b = a;
+            a = tmp;
+        }
+        h[0] += a;
+        h[1] += b;
+        h[2] += c;
+        h[3] += d;
+        h[4] += e;
+    }
+    for (int i = 0; i < 5; ++i) {
+        digest[i * 4] = std::uint8_t(h[i] >> 24);
+        digest[i * 4 + 1] = std::uint8_t(h[i] >> 16);
+        digest[i * 4 + 2] = std::uint8_t(h[i] >> 8);
+        digest[i * 4 + 3] = std::uint8_t(h[i]);
+    }
+}
+
+std::string base64NoPad(const std::uint8_t *data, std::size_t size)
+{
+    static const char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (std::size_t i = 0; i < size; i += 3) {
+        const std::size_t remain = size - i;
+        const std::uint32_t v = (std::uint32_t(data[i]) << 16) |
+                                (remain > 1 ? std::uint32_t(data[i + 1]) << 8
+                                            : 0) |
+                                (remain > 2 ? data[i + 2] : 0);
+        out.push_back(kTable[(v >> 18) & 63]);
+        out.push_back(kTable[(v >> 12) & 63]);
+        if (remain > 1)
+            out.push_back(kTable[(v >> 6) & 63]);
+        if (remain > 2)
+            out.push_back(kTable[v & 63]);
+    }
+    // zzc 签名去掉 /+= 字符
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [](char c) { return c == '/' || c == '+'; }),
+              out.end());
+    return out;
+}
+
+} // namespace
+
+std::string qqSearchPayload(const std::wstring &keyword, int page,
+                            int perPage)
+{
+    json::Value comm = json::Value::object();
+    comm.set(L"ct", json::Value(L"19"));
+    comm.set(L"cv", json::Value(L"1859"));
+    comm.set(L"uin", json::Value(L"0"));
+    json::Value param = json::Value::object();
+    param.set(L"grp", json::Value(1));
+    param.set(L"num_per_page", json::Value(perPage));
+    param.set(L"page_num", json::Value(std::max(1, page)));
+    param.set(L"query", json::Value(keyword));
+    param.set(L"search_type", json::Value(0));
+    json::Value search = json::Value::object();
+    search.set(L"method", json::Value(L"DoSearchForQQMusicDesktop"));
+    search.set(L"module", json::Value(L"music.search.SearchCgiService"));
+    search.set(L"param", param);
+    json::Value root = json::Value::object();
+    root.set(L"comm", comm);
+    root.set(L"search", search);
+    return json::stringifyCompact(root);
+}
+
+std::string qqZzcSign(const std::string &payload)
+{
+    std::uint8_t digest[20] = {};
+    sha1Digest(payload, digest);
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string hex;
+    for (std::uint8_t byte : digest) {
+        hex.push_back(kHex[byte >> 4]);
+        hex.push_back(kHex[byte & 0xF]);
+    }
+    static const int kPart1[] = {23, 14, 6, 36, 16, 7, 19};
+    static const int kPart2[] = {16, 1, 32, 12, 19, 27, 8, 5};
+    static const std::uint8_t kScramble[20] = {
+        89, 39, 179, 150, 218, 82, 58, 252, 177, 52,
+        186, 123, 120, 64, 242, 133, 143, 161, 121, 179};
+    std::uint8_t scrambled[20] = {};
+    for (int i = 0; i < 20; ++i)
+        scrambled[i] = std::uint8_t(kScramble[i] ^ digest[i]);
+    std::string sign = "zzc";
+    for (int idx : kPart1)
+        sign.push_back(hex[size_t(idx)]);
+    sign += base64NoPad(scrambled, sizeof(scrambled));
+    for (int idx : kPart2)
+        sign.push_back(hex[size_t(idx)]);
+    for (char &c : sign)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    return sign;
+}
+
 SearchResult parseSearch(const std::string &platform, const std::string &body,
                          int page)
 {
@@ -653,6 +840,9 @@ void searchAsync(const std::string &platform, const std::wstring &keyword,
         result.page = page;
         std::wstring url;
         std::wstring referer;
+        std::wstring method = L"GET";
+        std::string postBody;
+        std::wstring contentType;
         const std::wstring kw = urlEncode(keyword);
         if (platform == "kw") {
             url = L"http://search.kuwo.cn/r.s?client=kt&all=" + kw +
@@ -667,14 +857,13 @@ void searchAsync(const std::string &platform, const std::wstring &keyword,
                   std::to_wstring(std::max(0, page - 1) * 30) + L"&limit=30";
             referer = L"https://music.163.com/";
         } else if (platform == "tx") {
-            url = L"https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
-                  L"?ct=24&qqmusic_ver=1298&new_json=1"
-                  L"&remoteplace=txt.yqq.song&t=0&aggr=1&cr=1&catZhida=1"
-                  L"&lossless=0&flag_qc=0&p=" +
-                  std::to_wstring(std::max(1, page)) + L"&n=30&w=" + kw +
-                  L"&g_tk=5381&loginUin=0&hostUin=0&format=json"
-                  L"&inCharset=utf8&outCharset=utf-8&notice=0"
-                  L"&platform=yqq.json&needNewCode=0";
+            // 旧 client_search_cp 已返回 500，无签名 musicu 返回空列表；
+            // 改走带 zzc 签名的 musics.fcg 桌面搜索（实测可返回完整结果）
+            postBody = qqSearchPayload(keyword, page, 30);
+            url = L"https://u.y.qq.com/cgi-bin/musics.fcg?sign=" +
+                  text::utf8ToWide(qqZzcSign(postBody));
+            method = L"POST";
+            contentType = L"application/json;charset=utf-8";
             referer = L"https://y.qq.com/";
         } else {
             result.error = L"未知平台";
@@ -682,8 +871,8 @@ void searchAsync(const std::string &platform, const std::wstring &keyword,
                 callback(std::move(result));
             return;
         }
-        const HttpResponse resp =
-            httpRequest(url, L"GET", std::string(), referer, 8u << 20, nullptr);
+        const HttpResponse resp = httpRequest(url, method, postBody, referer,
+                                              8u << 20, nullptr, contentType);
         if (!resp.ok) {
             result.error = platformLabel(platform) + L"搜索失败：" +
                            (resp.error.empty() ? L"网络错误" : resp.error);
@@ -691,6 +880,24 @@ void searchAsync(const std::string &platform, const std::wstring &keyword,
             result = parseSearch(
                 platform,
                 std::string(resp.body.begin(), resp.body.end()), page);
+        }
+        if (platform == "tx" && page <= 1 && result.tracks.empty()) {
+            // 签名搜索被过滤/无结果时 smartbox 联想兜底，至少能搜到歌
+            const HttpResponse box = httpRequest(
+                L"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=" +
+                    kw + L"&format=json",
+                L"GET", std::string(), L"https://y.qq.com/", 8u << 20,
+                nullptr);
+            if (box.ok) {
+                SearchResult fallback = parseQqSmartbox(
+                    std::string(box.body.begin(), box.body.end()), page);
+                if (!fallback.tracks.empty())
+                    result = std::move(fallback);
+            }
+            if (result.tracks.empty() && result.error.empty()) {
+                result.ok = false;
+                result.error = L"QQ音乐没搜到，换个关键词试试";
+            }
         }
         if (callback)
             callback(std::move(result));

@@ -263,6 +263,12 @@ void testOnlineLyrics()
         "{\"data\":{\"song\":{\"list\":[{\"songmid\":\"midA\","
         "\"songname\":\"渡口\",\"singer\":[{\"name\":\"蔡琴\"}]}]}}}";
     CHECK(parseQqSearch(qqSearch, L"渡口", L"蔡琴") == L"midA");
+    // 签名搜索响应形状: search.data.body.song.list
+    const std::string qqSignedSearch =
+        "{\"search\":{\"code\":0,\"data\":{\"body\":{\"song\":{\"list\":["
+        "{\"mid\":\"midB\",\"name\":\"渡口\","
+        "\"singer\":[{\"name\":\"蔡琴\"}]}]}},\"meta\":{\"sum\":1}}}}";
+    CHECK(parseQqSearch(qqSignedSearch, L"渡口", L"蔡琴") == L"midB");
     const std::string qqLyric =
         "callback({\"lyric\":\"[00:01.00]让我与你握别\\n"
         "[00:05.00]再轻轻抽出我的手\"});";
@@ -590,6 +596,36 @@ void testOnlineSearch()
     // 音质降级链：从 flac 起只含可用档
     auto chain = online::qualityFallbackChain(txr.tracks[0], "flac");
     CHECK(chain.size() == 3 && chain[0] == "flac" && chain[2] == "128k");
+    // QQ 签名搜索：请求体形状 + zzc 签名向量（与实测可用的请求逐字节一致）
+    const std::string qqPayload = online::qqSearchPayload(L"晴天", 1, 30);
+    CHECK(qqPayload.find("\"DoSearchForQQMusicDesktop\"") !=
+          std::string::npos);
+    CHECK(online::qqZzcSign(qqPayload) ==
+          "zzc3919dc2wsqcis8uwgfnligyhyyvnnah5fyd0ff2c11");
+    CHECK(online::qqZzcSign("abc") ==
+          "zzc163db6e8l6noj1uu5ylcp8kabaw6rnxos4b998e04e");
+    // 签名搜索响应解析（search.data.body.song.list + meta 总数）
+    const std::string txSigned =
+        "{\"search\":{\"code\":0,\"data\":{\"body\":{\"song\":{\"list\":["
+        "{\"mid\":\"0039MnYb0qxYhV\",\"name\":\"晴天\","
+        "\"singer\":[{\"name\":\"周杰伦\"}],"
+        "\"album\":{\"name\":\"叶惠美\",\"mid\":\"000MkMni19ClKG\"},"
+        "\"interval\":269,\"file\":{\"media_mid\":\"003Qui1q2u1Zho\","
+        "\"size_128mp3\":4317292,\"size_320mp3\":10792943,"
+        "\"size_flac\":55397039,\"size_hires\":0}}]}},"
+        "\"meta\":{\"estimate_sum\":912,\"sum\":30}}}}";
+    auto txsr = online::parseQqSearch(txSigned, 1);
+    CHECK(txsr.ok && txsr.tracks.size() == 1 && txsr.total == 912);
+    CHECK(txsr.tracks[0].strMediaMid == L"003Qui1q2u1Zho");
+    CHECK(txsr.tracks[0].qualities.size() == 3);
+    // smartbox 兜底解析
+    const std::string txBox =
+        "{\"code\":0,\"data\":{\"song\":{\"count\":1,\"itemlist\":["
+        "{\"mid\":\"0039MnYb0qxYhV\",\"name\":\"晴天\","
+        "\"singer\":\"周杰伦\"}]}}}";
+    auto txbr = online::parseQqSmartbox(txBox, 1);
+    CHECK(txbr.ok && txbr.tracks.size() == 1);
+    CHECK(txbr.tracks[0].singer == L"周杰伦");
     CHECK(online::sanitizeFileName(L"a/b:c") == L"a_b_c");
     CHECK(online::guessExtension(L"https://x/y.flac?sig=1", L"") == L"flac");
     CHECK(online::guessExtension(L"https://x/y", L"audio/mpeg") == L"mp3");
