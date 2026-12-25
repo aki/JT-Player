@@ -374,6 +374,26 @@ void AppController::setUiMode(const std::wstring &mode)
     saveState();
 }
 
+void AppController::setLyricsCoverBg(bool enabled)
+{
+    if (m_lyricsCoverBg == enabled)
+        return;
+    m_lyricsCoverBg = enabled;
+    saveState();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
+}
+
+void AppController::setLyricsBgDir(const std::wstring &dir)
+{
+    if (m_lyricsBgDir == dir)
+        return;
+    m_lyricsBgDir = dir;
+    saveState();
+    if (m_events.onSettingsChanged)
+        m_events.onSettingsChanged();
+}
+
 void AppController::setDownloadDir(const std::wstring &dir)
 {
     if (dir.empty() || m_downloadDir == dir)
@@ -630,6 +650,8 @@ void AppController::saveState() const
     root.set(L"lyricsColor", json::Value(m_lyricsColor));
     root.set(L"lyricsOffsetMs", json::Value(m_lyricsOffsetMs));
     root.set(L"onlineLyricsEnabled", json::Value(m_onlineLyricsEnabled));
+    root.set(L"lyricsCoverBg", json::Value(m_lyricsCoverBg));
+    root.set(L"lyricsBgDir", json::Value(m_lyricsBgDir));
     root.set(L"skin", json::Value(m_skinName)); // W4 换肤，Qt 版忽略此字段
     root.set(L"closeToTray", json::Value(m_closeToTray)); // W5，Qt 版忽略
     root.set(L"autoPlayOnOpen", json::Value(m_autoPlayOnOpen));
@@ -701,6 +723,8 @@ void AppController::restoreState()
     m_lyricsOffsetMs =
         std::clamp(intField(root, L"lyricsOffsetMs", 0), -5000, 5000);
     m_onlineLyricsEnabled = boolField(root, L"onlineLyricsEnabled", true);
+    m_lyricsCoverBg = boolField(root, L"lyricsCoverBg", true);
+    m_lyricsBgDir = stringField(root, L"lyricsBgDir");
     {
         const std::wstring skin = stringField(root, L"skin");
         if (!skin.empty())
