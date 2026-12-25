@@ -7501,6 +7501,40 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             invalidate();
             return 0;
         }
+        // 点击 CD 碟面：定位当前歌（居中滚动 + 选中）
+        if (!catModeActive()) {
+            const float pad = dip(m_theme.metrics.padding);
+            const float discSize =
+                std::clamp(rectHeight(m_layout.rightCover) - dip(68.0),
+                           dip(64.0), dip(104.0));
+            const float discCx =
+                m_layout.rightCover.left + pad + discSize * 0.5f;
+            const float discCy =
+                m_layout.rightCover.top + dip(32.0) + discSize * 0.5f;
+            const float dx = x - discCx;
+            const float dy = y - discCy;
+            if (dx * dx + dy * dy <= discSize * discSize * 0.25f) {
+                auto *playlist = m_controller.playlist();
+                if (playlist->currentIndex() >= 0) {
+                    if (playlist->currentRow() < 0) {
+                        // 当前曲被搜索过滤掉：先清过滤再定位
+                        if (m_searchEdit)
+                            ::SetWindowTextW(m_searchEdit, L"");
+                        playlist->setFilter(L"");
+                    }
+                    const int currentRow = playlist->currentRow();
+                    if (currentRow >= 0) {
+                        selectRow(currentRow, false, false, false);
+                        m_listScrollY =
+                            currentRow * static_cast<double>(rowH) -
+                            (rectHeight(m_layout.list) - rowH) * 0.5;
+                        clampListScroll();
+                    }
+                }
+                invalidate();
+                return 0;
+            }
+        }
         // 点击歌词不 seek：误触会跳进度，定位只走波形/进度条
         if (contains(m_layout.waveform, x, y) &&
             m_controller.player()->duration() > 0.0) {
