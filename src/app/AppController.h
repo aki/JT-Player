@@ -55,6 +55,9 @@ public:
     std::wstring lyricsColor() const { return m_lyricsColor; }
     int lyricsOffsetMs() const { return m_lyricsOffsetMs; }
     bool onlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
+    // 歌词背景：封面开关（默认开）+ 自定义文件夹轮播（空=用封面）
+    bool lyricsCoverBg() const { return m_lyricsCoverBg; }
+    std::wstring lyricsBgDir() const { return m_lyricsBgDir; }
     // 当前皮肤名（skins/<name>.json 的文件名主干，W4 换肤持久化；
     // Qt 版 state.json 无此字段，多出的字段互读无影响）
     std::wstring skinName() const { return m_skinName; }
@@ -89,6 +92,8 @@ public:
     void setLyricsColor(const std::wstring &color);    // L"#RRGGBB"
     void setLyricsOffsetMs(int ms);                    // 钳制 -5000..5000
     void setOnlineLyricsEnabled(bool enabled);
+    void setLyricsCoverBg(bool enabled);
+    void setLyricsBgDir(const std::wstring &dir); // 空=清除轮播文件夹
     void setSkinName(const std::wstring &name); // 落盘，界面负责重载 Theme
     void setCloseToTray(bool enabled);
     void setAutoPlayOnOpen(bool enabled);
@@ -147,6 +152,8 @@ private:
     std::wstring m_lyricsColor = L"#3DDBD9"; // theme::signal
     int m_lyricsOffsetMs = 0;
     bool m_onlineLyricsEnabled = true;
+    bool m_lyricsCoverBg = true;
+    std::wstring m_lyricsBgDir;
     std::wstring m_skinName = L"default";
     bool m_closeToTray = false;
     bool m_autoPlayOnOpen = false;
