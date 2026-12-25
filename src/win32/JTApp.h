@@ -306,6 +306,8 @@ private:
     // 在线列表曲目双击：按存的 musicInfo 取链播放（同试听通道）
     void playOnlineListTrack(int sourceIndex);
     void importPlaylist(const std::wstring &targetList);
+    void doImportPlaylist(const std::wstring &targetList,
+                          const std::wstring &link);
     // 在线缓存本地：试听/在线播放的音频缓存到 appDataDir/online-cache，
     // 下次同曲优先播缓存（免取链）；总量超 500MB 删最旧
     std::wstring onlineCachePath(const online::OnlineTrack &track,
@@ -317,6 +319,9 @@ private:
                           const std::string &quality,
                           const std::wstring &url);
     void pruneOnlineCache();
+    // 清除在线缓存：all=true 清全部（在线列表根行右键），
+    // 否则只清选中在线曲目的缓存（曲目右键「清除选中缓存」）
+    void clearOnlineCache(bool all);
     void downloadOnlineTrack(int index);
     void startNextDownload();
     void importSourceFromUrl();
@@ -345,7 +350,13 @@ private:
     void applySkin(const std::wstring &skinStem, bool persist);
 
     // ---- 播放列表右键菜单 / 属性 / 删除确认浮层 ----
-    enum class Overlay { None, ContextMenu, Properties, ConfirmDelete };
+    enum class Overlay {
+        None,
+        ContextMenu,
+        Properties,
+        ConfirmDelete,
+        Prompt // 增加子列表 / 导入歌单：主窗内自绘输入浮层（随皮肤）
+    };
     enum OverlayAction {
         kOverlayLocate = 101,
         kOverlayProperties,
@@ -356,7 +367,16 @@ private:
         kOverlayAddSubList,   // 列表行右键：增加子列表
         kOverlayDeleteList,   // 列表行右键：删除列表
         kOverlayImportPlaylist,     // 列表行右键：导入歌单
+        kOverlayClearCache,         // 在线列表/在线曲目右键：清除缓存
+        kOverlayPromptOk,           // 输入浮层：确定
     };
+    enum class PromptKind { None, AddSubList, ImportPlaylist };
+    void openPrompt(PromptKind kind, const std::wstring &title,
+                    const std::wstring &label,
+                    const std::wstring &placeholder,
+                    const std::wstring &target);
+    void confirmPrompt();
+    D2D1_RECT_F promptEditRect() const; // 输入浮层 EDIT 外框（衬底）
     void openContextMenu(int row, float x, float y);
     void openProperties(int row);
     void requestDeleteSelected(); // 弹确认，确认后才删（按钮/Delete/右键共用）
@@ -612,6 +632,15 @@ private:
     // 右键菜单/属性/删除确认状态
     Overlay m_overlay = Overlay::None;
     bool m_contextIsList = false; // 右键菜单针对列表行（增删子列表/导入歌单）
+    bool m_contextIsOnlineList = false; // 在线列表根行（多一项清除缓存）
+    bool m_contextHasOnlineTrack = false; // 选中含在线曲目（清除选中缓存）
+    unsigned long long m_contextCacheBytes = 0; // 打开菜单时的缓存大小
+    int m_onlineCacheGeneration = 0; // 清缓存后后台下载不再写回
+    PromptKind m_promptKind = PromptKind::None;
+    std::wstring m_promptTitle;
+    std::wstring m_promptLabel;
+    std::wstring m_promptPlaceholder;
+    std::wstring m_promptTarget; // 父列表 / 导入目标列表
     int m_overlayRow = -1; // 菜单/属性针对的可见行
     float m_menuX = 0.0f;
     float m_menuY = 0.0f;

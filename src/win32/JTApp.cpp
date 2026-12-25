@@ -540,6 +540,16 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return ::CallWindowProcW(oldProc, hwnd, msg, wp, lp);
     }
+    if (msg == WM_KEYDOWN && hwnd == m_panelEdit &&
+        m_overlay == Overlay::Prompt) {
+        if (wp == VK_RETURN)
+            confirmPrompt();
+        else if (wp == VK_ESCAPE) {
+            closeOverlay();
+            ::SetFocus(m_hwnd);
+        }
+        return 0;
+    }
     if (msg == WM_KEYDOWN && hwnd == m_panelEdit) {
         if (wp == VK_RETURN) {
             if (m_panel == Panel::OnlineSearch)
@@ -1544,6 +1554,11 @@ void JTApp::layoutSearchEdit()
 
 D2D1_RECT_F JTApp::panelEditRect() const
 {
+    if (m_overlay == Overlay::Prompt) {
+        const D2D1_RECT_F box = promptEditRect();
+        return D2D1::RectF(box.left + dip(10.0), box.top + dip(6.0),
+                           box.right - dip(10.0), box.bottom - dip(6.0));
+    }
     const D2D1_RECT_F panel = panelRect();
     if (m_panel == Panel::OnlineSearch) {
         // 关键词框：平台页签下方，右侧留搜索按钮
@@ -1575,9 +1590,11 @@ void JTApp::layoutPanelEdit()
                    RDW_INVALIDATE | RDW_UPDATENOW);
     ::SendMessageW(m_panelEdit, EM_SETCUEBANNER, TRUE,
                    reinterpret_cast<LPARAM>(
-                       m_panel == Panel::OnlineSearch
-                           ? L"输入歌名 / 歌手，回车搜索"
-                           : L"粘贴音源 .js 文件的 https 链接"));
+                       m_overlay == Overlay::Prompt
+                           ? m_promptPlaceholder.c_str()
+                           : m_panel == Panel::OnlineSearch
+                                 ? L"输入歌名 / 歌手，回车搜索"
+                                 : L"粘贴音源 .js 文件的 https 链接"));
 }
 
 D2D1_RECT_F JTApp::onlineListRect(const D2D1_RECT_F &panel) const
@@ -4245,103 +4262,179 @@ std::wstring formatFileSize(unsigned long long bytes)
 } // namespace
 
 namespace {
-// 简单模态输入框（增加子列表 / 歌单链接共用）：确定返回 true 并填 out
-struct PromptState {
-    std::wstring label;
-    std::wstring value;
+// 在线缓存文件枚举：online-cache 目录下全部普通文件（含 .part）
+struct OnlineCacheFile {
+    std::wstring name;
+    std::wstring path;
+    unsigned long long size = 0;
 };
-INT_PTR CALLBACK promptDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+std::vector<OnlineCacheFile> listOnlineCacheFiles()
 {
-    auto *state = reinterpret_cast<PromptState *>(
-        ::GetWindowLongPtrW(dlg, GWLP_USERDATA));
-    switch (msg) {
-    case WM_INITDIALOG: {
-        state = reinterpret_cast<PromptState *>(lp);
-        ::SetWindowLongPtrW(dlg, GWLP_USERDATA, lp);
-        ::SetDlgItemTextW(dlg, 1001, state->label.c_str());
-        ::SetDlgItemTextW(dlg, 1002, state->value.c_str());
-        ::SendDlgItemMessageW(dlg, 1002, EM_SETSEL, 0, -1);
-        ::SetFocus(::GetDlgItem(dlg, 1002));
-        return FALSE;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDOK && state) {
-            wchar_t buf[2048] = {};
-            ::GetDlgItemTextW(dlg, 1002, buf, 2048);
-            state->value = buf;
-            ::EndDialog(dlg, IDOK);
-            return TRUE;
-        }
-        if (LOWORD(wp) == IDCANCEL) {
-            ::EndDialog(dlg, IDCANCEL);
-            return TRUE;
-        }
-        break;
-    }
-    return FALSE;
+    std::vector<OnlineCacheFile> files;
+    const std::wstring dir =
+        text::joinPath(text::appDataDir(), L"online-cache");
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = ::FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE)
+        return files;
+    do {
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        OnlineCacheFile file;
+        file.name = found.cFileName;
+        file.path = text::joinPath(dir, found.cFileName);
+        file.size = (static_cast<unsigned long long>(found.nFileSizeHigh)
+                     << 32) |
+                    found.nFileSizeLow;
+        files.push_back(std::move(file));
+    } while (::FindNextFileW(find, &found));
+    ::FindClose(find);
+    return files;
 }
-bool promptText(HWND owner, const std::wstring &title,
-                const std::wstring &label, std::wstring &out)
+// 缓存文件名 = 平台_songmid_音质.扩展名（onlineCachePath 同规则）
+std::wstring onlineCachePrefix(const std::string &platform,
+                               const std::wstring &songmid)
 {
-    // 内存对话框模板：标签 + 输入框 + 确定/取消（DLU 单位）
-    std::vector<BYTE> buf(4096, 0);
-    auto *dlg = reinterpret_cast<DLGTEMPLATE *>(buf.data());
-    dlg->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_SETFONT;
-    dlg->dwExtendedStyle = 0;
-    dlg->cdit = 4;
-    dlg->x = 0; dlg->y = 0; dlg->cx = 280; dlg->cy = 92;
-    size_t off = sizeof(DLGTEMPLATE);
-    auto putWord = [&](WORD v) {
-        *reinterpret_cast<WORD *>(buf.data() + off) = v;
-        off += sizeof(WORD);
-    };
-    auto putStr = [&](const std::wstring &str) {
-        for (wchar_t c : str)
-            putWord(WORD(c));
-        putWord(0);
-    };
-    putWord(0); // 无菜单
-    putWord(0); // 默认类
-    putStr(title);
-    putWord(9); // 字号
-    putStr(L"Microsoft YaHei UI");
-    auto putItem = [&](DWORD style, short x, short y, short cx, short cy,
-                       WORD id, WORD clsAtom, const std::wstring &text) {
-        off = (off + 3) & ~size_t(3);
-        auto *item = reinterpret_cast<DLGITEMTEMPLATE *>(buf.data() + off);
-        item->style = style;
-        item->dwExtendedStyle = 0;
-        item->x = x; item->y = y; item->cx = cx; item->cy = cy;
-        item->id = id;
-        off += sizeof(DLGITEMTEMPLATE);
-        putWord(0xFFFF);
-        putWord(clsAtom);
-        putStr(text);
-        putWord(0); // 无创建数据
-    };
-    putItem(WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 8, 260, 14, 1001, 0x0082,
-            label);
-    putItem(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-            10, 26, 260, 16, 1002, 0x0081, out);
-    putItem(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 160, 58,
-            52, 18, IDOK, 0x0080, L"确定");
-    putItem(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 218, 58, 52,
-            18, IDCANCEL, 0x0080, L"取消");
-    PromptState state{label, out};
-    const INT_PTR rc = ::DialogBoxIndirectParamW(
-        ::GetModuleHandleW(nullptr),
-        reinterpret_cast<DLGTEMPLATE *>(buf.data()), owner, promptDlgProc,
-        reinterpret_cast<LPARAM>(&state));
-    if (rc != IDOK)
-        return false;
-    out = state.value;
-    return true;
+    return online::sanitizeFileName(
+        std::wstring(platform.begin(), platform.end()) + L"_" + songmid +
+        L"_");
+}
+bool cacheFileMatches(const OnlineCacheFile &file,
+                      const std::vector<std::wstring> &prefixes)
+{
+    if (prefixes.empty())
+        return true; // 空前缀 = 全部
+    for (const std::wstring &prefix : prefixes) {
+        if (file.name.rfind(prefix, 0) == 0)
+            return true;
+    }
+    return false;
+}
+unsigned long long onlineCacheBytes(
+    const std::vector<std::wstring> &prefixes)
+{
+    unsigned long long total = 0;
+    for (const OnlineCacheFile &file : listOnlineCacheFiles()) {
+        if (cacheFileMatches(file, prefixes))
+            total += file.size;
+    }
+    return total;
+}
+// 菜单右侧提示宽度有限：123MB / 1.2GB 这种紧凑写法
+std::wstring compactFileSize(unsigned long long bytes)
+{
+    wchar_t buf[32] = {};
+    if (bytes >= 1024ull * 1024 * 1024)
+        swprintf_s(buf, L"%.1fGB", bytes / 1073741824.0);
+    else if (bytes >= 1024ull * 1024)
+        swprintf_s(buf, L"%lluMB",
+                   (bytes + 512ull * 1024) / (1024ull * 1024));
+    else if (bytes >= 1024ull)
+        swprintf_s(buf, L"%lluKB", (bytes + 512) / 1024);
+    else
+        swprintf_s(buf, L"%lluB", bytes);
+    return buf;
 }
 } // namespace
 
+// 增加子列表 / 导入歌单输入：主窗内自绘浮层（与属性/删除确认
+// 同一套 Theme 绘制，皮肤/深浅色自动跟随），不再弹原生灰色
+// 对话框。输入本体复用面板 EDIT（已在 DComp 宿主上层、底色
+// 随 Theme），浮层只画标题/标签/输入框衬底/按钮。
+D2D1_RECT_F JTApp::promptEditRect() const
+{
+    const D2D1_RECT_F box = overlayRect();
+    return D2D1::RectF(box.left + dip(24.0), box.top + dip(92.0),
+                       box.right - dip(24.0), box.top + dip(132.0));
+}
+
+void JTApp::openPrompt(PromptKind kind, const std::wstring &title,
+                       const std::wstring &label,
+                       const std::wstring &placeholder,
+                       const std::wstring &target)
+{
+    m_promptKind = kind;
+    m_promptTitle = title;
+    m_promptLabel = label;
+    m_promptPlaceholder = placeholder;
+    m_promptTarget = target;
+    m_overlay = Overlay::Prompt;
+    m_overlayRow = -1;
+    m_overlayHover = 0;
+    if (m_searchEdit)
+        ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
+    if (m_panelEdit)
+        ::SetWindowTextW(m_panelEdit, L"");
+    applyWindowRegion(); // 猫形时临时矩形，浮层四角不被裁
+    layoutPanelEdit();   // EDIT 移到浮层输入框内并显示
+    if (m_panelEdit) {
+        ::SetFocus(m_panelEdit); // 打开即输入
+        ::SendMessageW(m_panelEdit, EM_SETSEL, 0, -1);
+    }
+    invalidate();
+}
+
+void JTApp::confirmPrompt()
+{
+    if (m_overlay != Overlay::Prompt)
+        return;
+    const PromptKind kind = m_promptKind;
+    const std::wstring target = m_promptTarget;
+    const std::wstring value = text::trim(panelEditText());
+    closeOverlay(); // 先关浮层隐藏 EDIT，再执行动作
+    ::SetFocus(m_hwnd);
+    if (kind == PromptKind::AddSubList) {
+        if (value.empty()) {
+            showNotice(L"子列表名为空");
+        } else if (m_controller.playlist()->addSubList(target, value)) {
+            showNotice(L"已增加子列表：" + value);
+        } else {
+            showNotice(L"子列表已存在：" + value);
+        }
+    } else if (kind == PromptKind::ImportPlaylist) {
+        if (value.empty())
+            showNotice(L"链接为空");
+        else
+            doImportPlaylist(target, value);
+    }
+    invalidate();
+}
+
+
 void JTApp::openContextMenu(int row, float x, float y)
 {
-    m_contextIsList = m_controller.playlist()->isCategoryRow(row);
+    PlaylistModel *playlist = m_controller.playlist();
+    m_contextIsList = playlist->isCategoryRow(row);
+    m_contextIsOnlineList = false;
+    m_contextHasOnlineTrack = false;
+    m_contextCacheBytes = 0;
+    if (m_contextIsList) {
+        const PlaylistModel::Row *r = playlist->rowAt(row);
+        m_contextIsOnlineList =
+            r && r->category == PlaylistModel::onlineListName();
+        if (m_contextIsOnlineList)
+            m_contextCacheBytes = onlineCacheBytes({});
+    } else {
+        for (int selected : m_selectedRows) {
+            const int source = playlist->sourceIndexAtRow(selected);
+            if (source >= 0 && playlist->trackAt(source).isOnline()) {
+                m_contextHasOnlineTrack = true;
+                break;
+            }
+        }
+        if (m_contextHasOnlineTrack) {
+            std::vector<std::wstring> prefixes;
+            for (int selected : m_selectedRows) {
+                const int source = playlist->sourceIndexAtRow(selected);
+                if (source >= 0 && playlist->trackAt(source).isOnline()) {
+                    const Track &track = playlist->trackAt(source);
+                    prefixes.push_back(onlineCachePrefix(
+                        track.onlinePlatform, track.songmid));
+                }
+            }
+            m_contextCacheBytes = onlineCacheBytes(prefixes);
+        }
+    }
     m_overlay = Overlay::ContextMenu;
     m_overlayRow = row;
     m_menuX = x;
@@ -4355,6 +4448,11 @@ void JTApp::openContextMenu(int row, float x, float y)
 
 void JTApp::closeOverlay()
 {
+    if (m_overlay == Overlay::Prompt) {
+        m_promptKind = PromptKind::None;
+        if (m_panelEdit)
+            ::ShowWindow(m_panelEdit, SW_HIDE);
+    }
     m_overlay = Overlay::None;
     m_overlayRow = -1;
     m_overlayHover = 0;
@@ -4369,7 +4467,12 @@ D2D1_RECT_F JTApp::overlayRect() const
     const D2D1_RECT_F client = m_layout.client;
     if (m_overlay == Overlay::ContextMenu) {
         const float width = dip(232.0);
-        const float height = dip(6.0) * 2 + dip(38.0) * 3 + dip(9.0);
+        const int items = (m_contextIsOnlineList ||
+                           m_contextHasOnlineTrack)
+                              ? 4
+                              : 3;
+        const float height =
+            dip(6.0) * 2 + dip(38.0) * items + dip(9.0);
         float left = m_menuX;
         float top = m_menuY;
         left = std::min(left, client.right - width - dip(8.0));
@@ -4380,6 +4483,10 @@ D2D1_RECT_F JTApp::overlayRect() const
     }
     float wantW = dip(460.0);
     float wantH = dip(216.0);
+    if (m_overlay == Overlay::Prompt) {
+        wantW = dip(560.0); // 歌单链接较长，输入框给宽一点
+        wantH = dip(216.0);
+    }
     if (m_overlay == Overlay::Properties) {
         wantW = dip(660.0);
         wantH = dip(56.0) + dip(30.0) *
@@ -4417,14 +4524,19 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
             y += itemH;
         };
         if (m_contextIsList) {
-            // 列表行右键：增加子列表 / 导入歌单 / 删除列表
+            // 列表行右键：增加子列表 / 导入歌单 /（在线列表：清除
+            // 缓存）/ 删除列表
             item(kOverlayAddSubList);
             item(kOverlayImportPlaylist);
+            if (m_contextIsOnlineList)
+                item(kOverlayClearCache);
             y += dip(9.0); // 分隔线
             item(kOverlayDeleteList);
         } else {
             item(kOverlayProperties);
             item(kOverlayLocate);
+            if (m_contextHasOnlineTrack)
+                item(kOverlayClearCache); // 清选中在线曲目的缓存
             y += dip(9.0); // 分隔线
             item(kOverlayDelete);
         }
@@ -4439,14 +4551,15 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
                         box.bottom - dip(48.0), box.right - dip(24.0),
                         box.bottom - dip(14.0)),
             kOverlayClose);
-    } else { // ConfirmDelete：取消 / 删除
+    } else { // ConfirmDelete：取消 / 删除；Prompt：取消 / 确定
         const float rowY = box.bottom - dip(52.0);
         add(D2D1::RectF(box.right - dip(24.0) - dip(216.0), rowY,
                         box.right - dip(24.0) - dip(112.0), rowY + dip(36.0)),
             kOverlayCancel);
         add(D2D1::RectF(box.right - dip(24.0) - dip(100.0), rowY,
                         box.right - dip(24.0), rowY + dip(36.0)),
-            kOverlayConfirmDelete);
+            m_overlay == Overlay::Prompt ? kOverlayPromptOk
+                                         : kOverlayConfirmDelete);
     }
     return hits;
 }
@@ -4625,18 +4738,23 @@ bool JTApp::overlayMouseDown(float x, float y)
             const PlaylistModel::Row *r =
                 m_controller.playlist()->rowAt(row);
             const std::wstring parent = r ? r->category : std::wstring();
-            closeOverlay();
-            std::wstring name;
-            if (!parent.empty()
-                && promptText(m_hwnd, L"增加子列表",
-                              L"在「" + parent + L"」下增加子列表：", name)) {
-                if (m_controller.playlist()->addSubList(parent, name))
-                    showNotice(L"已增加子列表：" + name);
-                else
-                    showNotice(L"子列表名为空或已存在");
-            }
+            if (!parent.empty())
+                openPrompt(PromptKind::AddSubList, L"增加子列表",
+                           L"在「" + parent + L"」下增加子列表：",
+                           L"输入子列表名称，回车确定", parent);
+            else
+                closeOverlay();
             break;
         }
+        case kOverlayClearCache: {
+            const bool all = m_contextIsOnlineList;
+            closeOverlay();
+            clearOnlineCache(all); // 根行清全部，曲目清选中
+            break;
+        }
+        case kOverlayPromptOk:
+            confirmPrompt();
+            break;
         case kOverlayDeleteList: {
             const PlaylistModel::Row *r =
                 m_controller.playlist()->rowAt(row);
@@ -4669,8 +4787,7 @@ bool JTApp::overlayMouseDown(float x, float y)
             // 在本地列表上点导入也进在线列表；自建/子列表进该列表
             if (target == PlaylistModel::localListName())
                 target = PlaylistModel::onlineListName();
-            closeOverlay();
-            importPlaylist(target);
+            importPlaylist(target); // 打开自绘输入浮层
             break;
         }
         case kOverlayConfirmDelete:
@@ -4679,6 +4796,7 @@ bool JTApp::overlayMouseDown(float x, float y)
         case kOverlayClose:
         case kOverlayCancel:
             closeOverlay();
+            ::SetFocus(m_hwnd);
             break;
         default:
             break;
@@ -4686,8 +4804,12 @@ bool JTApp::overlayMouseDown(float x, float y)
         invalidate();
         return true;
     }
-    if (!contains(box, x, y))
-        closeOverlay(); // 点浮层外关闭（确认框点外 = 取消）
+    if (!contains(box, x, y)) {
+        closeOverlay(); // 点浮层外关闭（确认框/输入框点外 = 取消）
+        ::SetFocus(m_hwnd);
+    } else if (m_overlay == Overlay::Prompt && m_panelEdit) {
+        ::SetFocus(m_panelEdit); // 点浮层空白处回到输入框
+    }
     invalidate();
     return true; // 浮层打开时吞掉所有点击
 }
@@ -4735,7 +4857,11 @@ void JTApp::drawOverlay()
                 hint = L"ADD";
             } else if (hit.action == kOverlayImportPlaylist) {
                 label = L"导入歌单";
-                hint = L"QQ";
+                hint = L"LINK";
+            } else if (hit.action == kOverlayClearCache) {
+                label = m_contextIsOnlineList ? L"清除缓存"
+                                              : L"清除选中缓存";
+                hint = compactFileSize(m_contextCacheBytes);
             } else if (hit.action == kOverlayDeleteList) {
                 label = L"删除列表";
                 hint = L"DELETE";
@@ -4772,8 +4898,10 @@ void JTApp::drawOverlay()
         return;
     }
 
-    // 属性 / 删除确认：标题 + 关闭 ×
-    drawText(m_overlay == Overlay::Properties ? L"属性" : L"删除歌曲",
+    // 属性 / 删除确认 / 输入浮层：标题 + 关闭 ×（同一套面板风格）
+    drawText(m_overlay == Overlay::Properties ? L"属性"
+             : m_overlay == Overlay::Prompt   ? m_promptTitle
+                                              : L"删除歌曲",
              D2D1::RectF(box.left + dip(24.0), box.top + dip(6.0),
                          box.right - dip(60.0), box.top + dip(42.0)),
              m_formats.titleLeft.Get(),
@@ -4819,6 +4947,39 @@ void JTApp::drawOverlay()
                 hit.rect.top > box.top + dip(48.0)) {
                 drawPanelButton(hit.rect, L"关闭", false,
                                 m_overlayHover == kOverlayClose);
+            }
+        }
+        return;
+    }
+
+    if (m_overlay == Overlay::Prompt) {
+        drawText(m_promptLabel,
+                 D2D1::RectF(box.left + dip(24.0), box.top + dip(56.0),
+                             box.right - dip(24.0), box.top + dip(86.0)),
+                 m_formats.baseLeft.Get(), m_theme.colors.muted);
+        // 输入框衬底与搜索/关键词框同款：panelAlt 底 + signal 边
+        const D2D1_RECT_F editBox = promptEditRect();
+        fillRoundRect(editBox, m_theme.colors.panelAlt);
+        strokeRoundRect(editBox, m_theme.colors.signal,
+                        std::max(1.0f, dip(m_theme.metrics.borderWidth)));
+        drawText(L"回车确定 · Esc 取消",
+                 D2D1::RectF(box.left + dip(24.0), box.top + dip(138.0),
+                             box.right - dip(24.0), box.top + dip(162.0)),
+                 m_formats.smallLeft.Get(), m_theme.colors.muted);
+        for (const PanelHit &hit : m_overlayHits) {
+            if (hit.action == kOverlayCancel) {
+                drawPanelButton(hit.rect, L"取消", false,
+                                m_overlayHover == kOverlayCancel);
+            } else if (hit.action == kOverlayPromptOk) {
+                // 确定键信号色主按钮（与通知条/当前歌词同色系）
+                fillRoundRect(hit.rect, m_theme.colors.signal);
+                strokeRoundRect(hit.rect,
+                                m_overlayHover == kOverlayPromptOk
+                                    ? m_theme.colors.buttonHover
+                                    : m_theme.colors.signal,
+                                dip(m_theme.metrics.borderWidth));
+                drawText(L"确定", hit.rect, m_formats.smallCenter.Get(),
+                         m_theme.colors.bg);
             }
         }
         return;
@@ -6589,14 +6750,17 @@ void JTApp::playOnlineListTrack(int sourceIndex)
 
 void JTApp::importPlaylist(const std::wstring &targetList)
 {
-    std::wstring link;
-    if (!promptText(m_hwnd, L"导入歌单",
-                    L"粘贴QQ音乐/网易云/酷我歌单分享链接：", link))
-        return;
-    if (link.empty()) {
-        showNotice(L"链接为空");
-        return;
-    }
+    // 自绘输入浮层（随皮肤），确定后 confirmPrompt 调 doImportPlaylist
+    openPrompt(PromptKind::ImportPlaylist, L"导入歌单",
+               L"粘贴QQ音乐/网易云/酷我歌单分享链接：",
+               L"粘贴歌单分享链接，回车导入",
+               targetList.empty() ? PlaylistModel::onlineListName()
+                                  : targetList);
+}
+
+void JTApp::doImportPlaylist(const std::wstring &targetList,
+                             const std::wstring &link)
+{
     m_importTargetList = targetList.empty()
         ? PlaylistModel::onlineListName()
         : targetList;
@@ -6688,6 +6852,51 @@ void JTApp::pruneOnlineCache()
     }
 }
 
+void JTApp::clearOnlineCache(bool all)
+{
+    std::vector<std::wstring> prefixes;
+    if (!all) {
+        // 只清选中在线曲目的缓存（各音质/扩展名都算）
+        PlaylistModel *playlist = m_controller.playlist();
+        for (int selected : m_selectedRows) {
+            const int source = playlist->sourceIndexAtRow(selected);
+            if (source >= 0 && playlist->trackAt(source).isOnline()) {
+                const Track &track = playlist->trackAt(source);
+                prefixes.push_back(
+                    onlineCachePrefix(track.onlinePlatform, track.songmid));
+            }
+        }
+        if (prefixes.empty()) {
+            showNotice(L"选中无在线歌曲");
+            invalidate();
+            return;
+        }
+    }
+    ++m_onlineCacheGeneration; // 后台正在下载的缓存不再写回
+    unsigned long long freed = 0;
+    int removed = 0;
+    int failed = 0;
+    for (const OnlineCacheFile &file : listOnlineCacheFiles()) {
+        if (!cacheFileMatches(file, prefixes))
+            continue;
+        if (::DeleteFileW(file.path.c_str())) {
+            freed += file.size;
+            ++removed;
+        } else {
+            ++failed; // 正在播放的缓存文件删不掉，停播后再清
+        }
+    }
+    if (removed == 0 && failed == 0)
+        showNotice(all ? L"在线缓存为空" : L"选中歌曲没有缓存");
+    else if (failed > 0)
+        showNotice(L"已清缓存 " + compactFileSize(freed) + L"， " +
+                   std::to_wstring(failed) + L" 个使用中");
+    else
+        showNotice((all ? L"已清除在线缓存 " : L"已清选中缓存 ") +
+                   compactFileSize(freed));
+    invalidate();
+}
+
 void JTApp::cacheOnlineTrack(const online::OnlineTrack &track,
                              const std::string &quality,
                              const std::wstring &url)
@@ -6702,12 +6911,14 @@ void JTApp::cacheOnlineTrack(const online::OnlineTrack &track,
         ext = quality.rfind("flac", 0) == 0 ? L"flac" : L"mp3";
     const std::wstring path = onlineCachePath(track, quality, ext);
     // 后台下载整首存本地（播放走直链不等待）；失败静默，下次再试
+    const int generation = m_onlineCacheGeneration;
     online::fetchBytesAsync(
         url, 96u << 20,
-        [this, path](bool ok, std::vector<std::uint8_t> bytes,
-                     std::wstring) {
-            if (!ok || bytes.size() < 65536)
-                return;
+        [this, path, generation](bool ok, std::vector<std::uint8_t> bytes,
+                                 std::wstring) {
+            if (!ok || bytes.size() < 65536 ||
+                generation != m_onlineCacheGeneration)
+                return; // 已清缓存：这次下载不写回
             text::ensureDir(text::dirName(path));
             const std::wstring part = path + L".part";
             if (!text::writeFileBytes(part, bytes))
@@ -8650,7 +8861,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_panel != Panel::None)
             return 0;
         if (m_overlay == Overlay::Properties ||
-            m_overlay == Overlay::ConfirmDelete)
+            m_overlay == Overlay::ConfirmDelete ||
+            m_overlay == Overlay::Prompt)
             return 0; // 模态浮层打开时右键不响应
         const float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
         const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -8720,6 +8932,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (wp == VK_RETURN &&
                      m_overlay == Overlay::ConfirmDelete)
                 confirmDelete();
+            else if (wp == VK_RETURN && m_overlay == Overlay::Prompt)
+                confirmPrompt();
             return 0;
         }
         if (m_panel != Panel::None) {
