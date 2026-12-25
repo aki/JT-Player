@@ -1389,6 +1389,8 @@ bool JTApp::createDeviceResources()
     if (createModernResources(width, height)) {
         m_coverKey.clear();
         m_coverBitmap.Reset();
+        m_bgKey.clear();
+        m_bgBitmap.Reset();
         return ensureTextFormats();
     }
     discardDeviceResources(); // 清掉现代路径的半成品
@@ -1414,6 +1416,9 @@ void JTApp::discardDeviceResources()
     // （现代优先，仍失败回退旧路径，不黑屏）。
     m_coverBitmap.Reset();
     m_coverKey.clear();
+    m_bgBitmap.Reset();
+    m_bgKey.clear();
+    ++m_bgGeneration;
     m_videoBitmap.Reset();
     m_videoW = m_videoH = 0;
     m_videoFramePts = -1.0;
@@ -1672,6 +1677,7 @@ void trimWorkingSet()
 namespace {
 // P1-2 封面后台解码结果：工作线程 new，PostMessage 回 UI 后 delete
 struct CoverResult {
+    bool isBg = false; // 歌词背景轮播图（与封面共用解码回投）
     int generation = 0;
     std::wstring key;
     UINT width = 0;
@@ -1684,10 +1690,17 @@ void JTApp::handleCoverReady(void *resultPtr)
 {
     std::unique_ptr<CoverResult> result(
         static_cast<CoverResult *>(resultPtr));
-    if (!result || result->generation != m_coverGeneration ||
-        result->key != m_coverKey || !m_renderTarget ||
-        result->width == 0 || result->pixels.empty())
+    if (!result || !m_renderTarget || result->width == 0 ||
+        result->pixels.empty())
+        return;
+    if (result->isBg) {
+        if (result->generation != m_bgGeneration ||
+            result->key != m_bgKey)
+            return; // 已切到下一张/清除了文件夹
+    } else if (result->generation != m_coverGeneration ||
+               result->key != m_coverKey) {
         return; // 切歌/换肤后旧结果丢弃
+    }
     Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
     const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1695,7 +1708,10 @@ void JTApp::handleCoverReady(void *resultPtr)
     if (SUCCEEDED(m_renderTarget->CreateBitmap(
             D2D1::SizeU(result->width, result->height),
             result->pixels.data(), result->width * 4, props, &bitmap))) {
-        m_coverBitmap = bitmap;
+        if (result->isBg)
+            m_bgBitmap = bitmap;
+        else
+            m_coverBitmap = bitmap;
         invalidate();
     }
 }
@@ -3214,8 +3230,14 @@ void JTApp::drawLyricsStage(const Layout &layout)
     m_renderTarget->PushAxisAlignedClip(stageInner,
                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     const bool hasVideo = drawVideoFrame(stageInner);
-    if (!hasVideo)
-        drawCover(stageInner, true);
+    if (!hasVideo && m_controller.lyricsCoverBg()) {
+        // 自定义文件夹轮播优先，无文件夹/无图片时用封面
+        refreshLyricsBgImages();
+        if (!m_bgImages.empty())
+            drawLyricsBackground(stageInner);
+        else
+            drawCover(stageInner, true);
+    }
 
     LyricsModel *lyrics = m_controller.lyrics();
     std::wstring source = lyrics->sourceLabel();
@@ -4725,7 +4747,7 @@ D2D1_RECT_F JTApp::panelRect() const
                                                              : 700.0);
     const float wantH = dip(m_panel == Panel::Eq ? 440.0
                             : m_panel == Panel::OnlineSearch ? 660.0
-                                                             : 700.0);
+                                                             : 740.0);
     const float width = std::min(wantW, std::max(dip(320.0),
                                                  rectWidth(client) - dip(32.0)));
     const float height = std::min(wantH, std::max(dip(320.0),
@@ -4750,13 +4772,14 @@ JTApp::SettingsRows JTApp::settingsRows() const
     r.color = 310.0f;
     r.offset = 344.0f;
     r.online = 378.0f;
-    r.uiHeader = 414.0f;
-    r.skin = 438.0f;
-    r.uiMode = 472.0f;
-    r.tray = 506.0f;
-    r.aboutHeader = 542.0f;
-    r.aboutLine1 = 564.0f;
-    r.repo = 590.0f;
+    r.bg = 412.0f;
+    r.uiHeader = 448.0f;
+    r.skin = 472.0f;
+    r.uiMode = 506.0f;
+    r.tray = 540.0f;
+    r.aboutHeader = 576.0f;
+    r.aboutLine1 = 598.0f;
+    r.repo = 624.0f;
     return r;
 }
 
@@ -4965,6 +4988,14 @@ std::vector<JTApp::PanelHit> JTApp::buildPanelHits() const
         kPanelColorCustom);
     sliderHit(rows.offset, kPanelOffsetSlider);
     buttonHit(rows.online, 118.0, kPanelOnlineToggle);
+    // 背景封面开关 + 自定义文件夹轮播（选择/清除）
+    buttonHit(rows.bg, 118.0, kPanelLyricsBgToggle);
+    add(D2D1::RectF(ctrlX + dip(130.0), rowTop(rows.bg),
+                    ctrlX + dip(290.0), rowTop(rows.bg) + ctrlH),
+        kPanelLyricsBgDir);
+    add(D2D1::RectF(ctrlX + dip(302.0), rowTop(rows.bg),
+                    ctrlX + dip(386.0), rowTop(rows.bg) + ctrlH),
+        kPanelLyricsBgClear);
     // 界面：皮肤（一行最多 4 个）/ 界面模式 / 关闭到托盘
     const int skinCount =
         std::min<int>(static_cast<int>(m_skinStems.size()), 4);
@@ -5220,6 +5251,7 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
         {L"循环模式", rows.repeat},   {L"均衡器", rows.eq},
         {L"歌词字号", rows.font},     {L"当前行颜色", rows.color},
         {L"歌词偏移", rows.offset},   {L"在线歌词", rows.online},
+        {L"背景封面", rows.bg},
         {L"皮肤", rows.skin},         {L"界面模式", rows.uiMode},
         {L"关闭到托盘", rows.tray},
     };
@@ -5352,6 +5384,29 @@ void JTApp::drawSettingsPanel(const D2D1_RECT_F &panel)
                          D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
                                      panel.right - dip(24.0), hit.rect.bottom),
                          m_formats.smallLeft.Get(), m_theme.colors.muted);
+            break;
+        }
+        case kPanelLyricsBgToggle:
+            drawPanelButton(
+                hit.rect, m_controller.lyricsCoverBg() ? L"开" : L"关",
+                m_controller.lyricsCoverBg(),
+                hovered(hit.action, hit.arg));
+            break;
+        case kPanelLyricsBgDir:
+            drawPanelButton(hit.rect, L"选择文件夹", false,
+                            hovered(hit.action, hit.arg));
+            break;
+        case kPanelLyricsBgClear: {
+            drawPanelButton(hit.rect, L"清除", false,
+                            hovered(hit.action, hit.arg));
+            const std::wstring dir = m_controller.lyricsBgDir();
+            drawText(dir.empty() ? L"未选文件夹，用封面"
+                                 : L"轮播 " +
+                                       std::to_wstring(m_bgImages.size()) +
+                                       L" 张",
+                     D2D1::RectF(hit.rect.right + dip(14.0), hit.rect.top,
+                                 panel.right - dip(24.0), hit.rect.bottom),
+                     m_formats.smallLeft.Get(), m_theme.colors.muted);
             break;
         }
         case kPanelOpenEq:
@@ -5887,6 +5942,176 @@ void JTApp::chooseDownloadDir()
     if (ok)
         m_controller.setDownloadDir(path);
     invalidate();
+}
+
+void JTApp::chooseLyricsBgDir()
+{
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = m_hwnd;
+    bi.lpszTitle = L"选择歌词背景轮播文件夹";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl)
+        return;
+    wchar_t path[MAX_PATH] = {};
+    const bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (ok) {
+        m_controller.setLyricsBgDir(path);
+        m_controller.setLyricsCoverBg(true); // 选了文件夹即开启背景
+        m_bgScannedDir.clear();              // 强制重扫
+        m_bgIndex = 0;
+        m_bgNextMs = 0;
+        refreshLyricsBgImages();
+        if (m_bgImages.empty())
+            showNotice(L"该文件夹没有图片，歌词背景仍用封面");
+        else
+            showNotice(L"歌词背景轮播 " +
+                       std::to_wstring(m_bgImages.size()) + L" 张");
+    }
+    invalidate();
+}
+
+void JTApp::refreshLyricsBgImages()
+{
+    const std::wstring dir = m_controller.lyricsBgDir();
+    if (dir == m_bgScannedDir)
+        return;
+    m_bgScannedDir = dir;
+    m_bgImages.clear();
+    m_bgIndex = 0;
+    m_bgBitmap.Reset();
+    m_bgKey.clear();
+    ++m_bgGeneration;
+    if (dir.empty())
+        return;
+    WIN32_FIND_DATAW fd = {};
+    const std::wstring pattern = dir + L"\\*.*";
+    HANDLE find = ::FindFirstFileW(pattern.c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    auto isImage = [](const std::wstring &name) {
+        const size_t dot = name.rfind(L'.');
+        if (dot == std::wstring::npos)
+            return false;
+        std::wstring ext = name.substr(dot + 1);
+        for (wchar_t &c : ext)
+            c = static_cast<wchar_t>(::towlower(c));
+        return ext == L"jpg" || ext == L"jpeg" || ext == L"png" ||
+               ext == L"bmp" || ext == L"webp" || ext == L"gif";
+    };
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        const std::wstring name = fd.cFileName;
+        if (isImage(name))
+            m_bgImages.push_back(dir + L"\\" + name);
+    } while (::FindNextFileW(find, &fd) && m_bgImages.size() < 500);
+    ::FindClose(find);
+    std::sort(m_bgImages.begin(), m_bgImages.end());
+}
+
+void JTApp::ensureLyricsBgBitmap()
+{
+    if (!m_renderTarget || !m_wicFactory || m_bgImages.empty())
+        return;
+    if (m_bgIndex >= m_bgImages.size())
+        m_bgIndex = 0;
+    const std::wstring path = m_bgImages[m_bgIndex];
+    if (path == m_bgKey)
+        return;
+    m_bgKey = path;
+    // 不清旧图：新图解码完再替换，轮播不闪底色
+    const int generation = ++m_bgGeneration;
+    HWND hwnd = m_hwnd;
+    std::thread([hwnd, generation, path] {
+        auto *result = new CoverResult();
+        result->isBg = true;
+        result->generation = generation;
+        result->key = path;
+        const HRESULT comHr =
+            ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                         CLSCTX_INPROC_SERVER,
+                                         IID_PPV_ARGS(&wic)))) {
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+            wic->CreateDecoderFromFilename(
+                path.c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand, &decoder);
+            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+            if (decoder && SUCCEEDED(decoder->GetFrame(0, &frame))) {
+                UINT width = 0, height = 0;
+                if (SUCCEEDED(frame->GetSize(&width, &height)) &&
+                    width > 0 && height > 0) {
+                    const UINT maxSide = 1280;
+                    if (width > maxSide || height > maxSide) {
+                        const double ratio =
+                            static_cast<double>(maxSide) /
+                            static_cast<double>(std::max(width, height));
+                        width = std::max(1u, static_cast<UINT>(std::llround(
+                                                 width * ratio)));
+                        height = std::max(1u, static_cast<UINT>(std::llround(
+                                                  height * ratio)));
+                    }
+                    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+                    if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+                        SUCCEEDED(scaler->Initialize(
+                            frame.Get(), width, height,
+                            WICBitmapInterpolationModeFant)) &&
+                        SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
+                        SUCCEEDED(converter->Initialize(
+                            scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone, nullptr, 0.0,
+                            WICBitmapPaletteTypeCustom))) {
+                        result->width = width;
+                        result->height = height;
+                        result->pixels.resize(
+                            static_cast<size_t>(width) * height * 4);
+                        if (FAILED(converter->CopyPixels(
+                                nullptr, width * 4,
+                                static_cast<UINT>(result->pixels.size()),
+                                result->pixels.data()))) {
+                            result->width = 0;
+                            result->pixels.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if (SUCCEEDED(comHr))
+            ::CoUninitialize();
+        if (!::PostMessageW(hwnd, kCoverReadyMsg, 0,
+                            reinterpret_cast<LPARAM>(result)))
+            delete result;
+    }).detach();
+}
+
+void JTApp::drawLyricsBackground(const D2D1_RECT_F &rect)
+{
+    ensureLyricsBgBitmap();
+    fillRect(rect, m_theme.colors.panelAlt);
+    if (m_bgBitmap) {
+        const D2D1_SIZE_F bmp = m_bgBitmap->GetSize();
+        const float targetRatio =
+            rectWidth(rect) / std::max(1.0f, rectHeight(rect));
+        const float sourceRatio = bmp.width / std::max(1.0f, bmp.height);
+        D2D1_RECT_F source = D2D1::RectF(0.0f, 0.0f, bmp.width, bmp.height);
+        if (sourceRatio > targetRatio) {
+            const float w = bmp.height * targetRatio;
+            source.left = (bmp.width - w) * 0.5f;
+            source.right = source.left + w;
+        } else if (sourceRatio < targetRatio) {
+            const float h = bmp.width / std::max(0.01f, targetRatio);
+            source.top = (bmp.height - h) * 0.5f;
+            source.bottom = source.top + h;
+        }
+        m_renderTarget->DrawBitmap(m_bgBitmap.Get(), rect, 1.0f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                   source);
+    }
+    fillRect(rect, m_theme.colors.bg, 0.72f); // 同封面背景压暗保歌词可读
 }
 
 
@@ -6460,6 +6685,20 @@ void JTApp::activatePanelHit(const PanelHit &hit)
     case kPanelOnlineToggle:
         m_controller.setOnlineLyricsEnabled(
             !m_controller.onlineLyricsEnabled());
+        break;
+    case kPanelLyricsBgToggle:
+        m_controller.setLyricsCoverBg(!m_controller.lyricsCoverBg());
+        break;
+    case kPanelLyricsBgDir:
+        chooseLyricsBgDir();
+        break;
+    case kPanelLyricsBgClear:
+        m_controller.setLyricsBgDir(L"");
+        m_bgImages.clear();
+        m_bgScannedDir.clear();
+        m_bgBitmap.Reset();
+        m_bgKey.clear();
+        ++m_bgGeneration;
         break;
     case kPanelRepeatMode:
         m_controller.setRepeatMode(
@@ -7039,6 +7278,19 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 nowMs - m_lastResizeApplyMs >= 33)
                 applyPendingResize();
             m_controller.tick();
+            // 歌词背景轮播：10 秒换一张（仅开关开且选了文件夹）
+            if (m_controller.lyricsCoverBg() &&
+                !m_controller.lyricsBgDir().empty()) {
+                refreshLyricsBgImages();
+                if (m_bgImages.size() > 1 && nowMs >= m_bgNextMs) {
+                    m_bgIndex = (m_bgIndex + 1) % m_bgImages.size();
+                    m_bgNextMs = nowMs + 10000;
+                    m_layout = computeLayout();
+                    invalidateRect(m_layout.lyricsStage);
+                } else if (m_bgNextMs == 0) {
+                    m_bgNextMs = nowMs + 10000;
+                }
+            }
             syncVideo();
             ensureWaveformScan();
             updateTrayTip();   // 曲名变化才真正发 NIM_MODIFY
