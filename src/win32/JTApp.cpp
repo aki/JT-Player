@@ -1606,6 +1606,12 @@ void JTApp::layoutSearchEdit()
          cur.bottom - cur.top != h)) {
         // 不带 TRUE 重绘：父窗随后全窗 invalidate，子窗单独 Redraw
         ::MoveWindow(m_searchEdit, x, y, w, h, FALSE);
+        // 格式化矩形铺满客户区：默认内缩 1px 边框区由 EDIT
+        // 刷成深色线（上下各一条，CI 像素检查实测），铺满后消失
+        RECT editRc = {};
+        ::GetClientRect(m_searchEdit, &editRc);
+        ::SendMessageW(m_searchEdit, EM_SETRECTNP, 0,
+                       reinterpret_cast<LPARAM>(&editRc));
         ::RedrawWindow(m_searchEdit, nullptr, nullptr,
                        RDW_INVALIDATE | RDW_UPDATENOW);
     }
@@ -1682,6 +1688,10 @@ void JTApp::layoutPanelEdit()
                  static_cast<int>(std::lround(r.right)) - x,
                  static_cast<int>(std::lround(r.bottom)) - y, FALSE);
     ::ShowWindow(m_panelEdit, SW_SHOW);
+    RECT editRc = {};
+    ::GetClientRect(m_panelEdit, &editRc);
+    ::SendMessageW(m_panelEdit, EM_SETRECTNP, 0,
+                   reinterpret_cast<LPARAM>(&editRc));
     ::RedrawWindow(m_panelEdit, nullptr, nullptr,
                    RDW_INVALIDATE | RDW_UPDATENOW);
     ::SendMessageW(m_panelEdit, EM_SETCUEBANNER, TRUE,
