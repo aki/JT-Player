@@ -322,7 +322,14 @@ private:
     // 清除在线缓存：all=true 清全部（在线列表根行右键），
     // 否则只清选中在线曲目的缓存（曲目右键「清除选中缓存」）
     void clearOnlineCache(bool all);
+    // 定位缓存：all=true 打开缓存目录（在线列表右键），否则在
+    // 资源管理器里定位选中在线曲目的缓存文件（无缓存时提示）
+    void locateOnlineCache(bool all);
+    bool openCacheForTrack(const Track &track); // 定位单首缓存文件
     void downloadOnlineTrack(int index);
+    // 在线列表右键「下载」：整表/选中在线曲目入下载队列（顺序下载，
+    // 已在队列的跳过；完成不重复入列表，在线曲目仍在原列表）
+    void queuePlaylistDownloads(const std::vector<int> &sourceIndices);
     void startNextDownload();
     void importSourceFromUrl();
     void updateAllSources(); // 一键更新：按 @updateUrl/导入链接逐个更新
@@ -366,7 +373,10 @@ private:
         kOverlayCancel,
         kOverlayAddSubList,   // 列表行右键：增加子列表
         kOverlayDeleteList,   // 列表行右键：删除列表
-        kOverlayImportPlaylist,     // 列表行右键：导入歌单
+        kOverlayImportPlaylist,     // 在线/自建列表行右键：导入歌单
+        kOverlayImportFolder,       // 本地列表行右键：导入文件夹
+        kOverlayDownload,           // 在线列表/在线曲目右键：下载
+        kOverlayLocateCache,        // 在线列表/在线曲目右键：定位缓存
         kOverlayClearCache,         // 在线列表/在线曲目右键：清除缓存
         kOverlayPromptOk,           // 输入浮层：确定
     };
@@ -399,7 +409,9 @@ private:
     void clampListScroll();
     void deleteSelectedRows();
     void addFilesDialog();
-    void addFolderDialog();
+    // category 空=本地列表；playFirst=false 为右键导入（不自动播放）
+    void addFolderDialog(const std::wstring &category = L"",
+                         bool playFirst = true);
     void handleDroppedFiles(HDROP drop);
     void setVolumeFromX(float x);
     void showNotice(const std::wstring &text);
@@ -599,6 +611,7 @@ private:
     struct DownloadTask {
         online::OnlineTrack track;
         int resultIndex = -1;
+        bool fromPlaylist = false; // 在线列表下载：完成不重复入列表
         int qualityPos = 0;
         std::vector<std::string> chain;
     };
@@ -631,9 +644,12 @@ private:
 
     // 右键菜单/属性/删除确认状态
     Overlay m_overlay = Overlay::None;
-    bool m_contextIsList = false; // 右键菜单针对列表行（增删子列表/导入歌单）
+    bool m_contextIsList = false; // 右键菜单针对列表行
+    bool m_contextIsLocalSide = false;  // 本地列表/其子列表（导入文件夹）
+    bool m_contextIsOnlineSide = false; // 在线列表/其子列表（导入歌单/下载）
     bool m_contextIsOnlineList = false; // 在线列表根行（多一项清除缓存）
-    bool m_contextHasOnlineTrack = false; // 选中含在线曲目（清除选中缓存）
+    bool m_contextHasOnlineTrack = false; // 选中含在线曲目（下载/清缓存）
+    int m_contextDownloadCount = 0; // 可下载在线曲目数（整表或选中）
     unsigned long long m_contextCacheBytes = 0; // 打开菜单时的缓存大小
     int m_onlineCacheGeneration = 0; // 清缓存后后台下载不再写回
     PromptKind m_promptKind = PromptKind::None;

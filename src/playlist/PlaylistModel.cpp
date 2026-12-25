@@ -606,7 +606,8 @@ int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
     return added;
 }
 
-int PlaylistModel::addFolderPath(const std::wstring &dirPath)
+int PlaylistModel::addFolderPath(const std::wstring &dirPath,
+                                 const std::wstring &category)
 {
     std::vector<std::wstring> found;
     std::error_code ec;
@@ -633,8 +634,8 @@ int PlaylistModel::addFolderPath(const std::wstring &dirPath)
               [](const std::wstring &a, const std::wstring &b) {
                   return text::toLower(a) < text::toLower(b);
               });
-    // 导入文件夹进本地列表，不再按文件夹名细分
-    return addPaths(found);
+    // 导入文件夹进目标列表（默认本地列表），不再按文件夹名细分
+    return addPaths(found, category);
 }
 
 void PlaylistModel::removeSourceIndices(const std::vector<int> &indices)

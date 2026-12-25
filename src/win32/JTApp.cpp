@@ -4405,23 +4405,41 @@ void JTApp::openContextMenu(int row, float x, float y)
 {
     PlaylistModel *playlist = m_controller.playlist();
     m_contextIsList = playlist->isCategoryRow(row);
+    m_contextIsLocalSide = false;
+    m_contextIsOnlineSide = false;
     m_contextIsOnlineList = false;
     m_contextHasOnlineTrack = false;
+    m_contextDownloadCount = 0;
     m_contextCacheBytes = 0;
+    auto underList = [](const std::wstring &path,
+                        const std::wstring &root) {
+        return path == root
+            || (path.size() > root.size()
+                && path.compare(0, root.size(), root) == 0
+                && path[root.size()] == L'/');
+    };
     if (m_contextIsList) {
         const PlaylistModel::Row *r = playlist->rowAt(row);
+        const std::wstring category = r ? r->category : std::wstring();
+        m_contextIsLocalSide =
+            underList(category, PlaylistModel::localListName());
+        m_contextIsOnlineSide =
+            underList(category, PlaylistModel::onlineListName());
         m_contextIsOnlineList =
-            r && r->category == PlaylistModel::onlineListName();
+            category == PlaylistModel::onlineListName();
         if (m_contextIsOnlineList)
             m_contextCacheBytes = onlineCacheBytes({});
+        // 整表下载数：该列表（含子列表）里的在线曲目
+        for (const Track &track : playlist->tracks())
+            if (track.isOnline() && underList(track.category, category))
+                ++m_contextDownloadCount;
     } else {
         for (int selected : m_selectedRows) {
             const int source = playlist->sourceIndexAtRow(selected);
-            if (source >= 0 && playlist->trackAt(source).isOnline()) {
-                m_contextHasOnlineTrack = true;
-                break;
-            }
+            if (source >= 0 && playlist->trackAt(source).isOnline())
+                ++m_contextDownloadCount;
         }
+        m_contextHasOnlineTrack = m_contextDownloadCount > 0;
         if (m_contextHasOnlineTrack) {
             std::vector<std::wstring> prefixes;
             for (int selected : m_selectedRows) {
@@ -4467,10 +4485,16 @@ D2D1_RECT_F JTApp::overlayRect() const
     const D2D1_RECT_F client = m_layout.client;
     if (m_overlay == Overlay::ContextMenu) {
         const float width = dip(232.0);
-        const int items = (m_contextIsOnlineList ||
-                           m_contextHasOnlineTrack)
-                              ? 4
-                              : 3;
+        // 与 buildOverlayHits 项数一致：列表行基础 3 项（增子列表/
+        // 导入/删列表），在线侧或含在线曲目多「下载」，在线根行
+        // 再多「清除缓存」；曲目行基础 3 项，含在线曲目多下载+清缓存
+        const int items =
+            m_contextIsList
+                ? 3 + ((m_contextIsOnlineSide || m_contextDownloadCount > 0)
+                           ? 2 // 下载 + 定位缓存
+                           : 0)
+                      + (m_contextIsOnlineList ? 1 : 0)
+                : 3 + (m_contextHasOnlineTrack ? 3 : 0);
         const float height =
             dip(6.0) * 2 + dip(38.0) * items + dip(9.0);
         float left = m_menuX;
@@ -4524,10 +4548,16 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
             y += itemH;
         };
         if (m_contextIsList) {
-            // 列表行右键：增加子列表 / 导入歌单 /（在线列表：清除
-            // 缓存）/ 删除列表
+            // 本地列表：增加子列表 / 导入文件夹 / 删除列表
+            // 在线列表：增加子列表 / 导入歌单 / 下载 /
+            //          （根行：清除缓存）/ 删除列表
             item(kOverlayAddSubList);
-            item(kOverlayImportPlaylist);
+            item(m_contextIsLocalSide ? kOverlayImportFolder
+                                      : kOverlayImportPlaylist);
+            if (m_contextIsOnlineSide || m_contextDownloadCount > 0) {
+                item(kOverlayDownload);    // 下载整表在线曲目
+                item(kOverlayLocateCache); // 打开缓存目录
+            }
             if (m_contextIsOnlineList)
                 item(kOverlayClearCache);
             y += dip(9.0); // 分隔线
@@ -4535,8 +4565,11 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
         } else {
             item(kOverlayProperties);
             item(kOverlayLocate);
-            if (m_contextHasOnlineTrack)
-                item(kOverlayClearCache); // 清选中在线曲目的缓存
+            if (m_contextHasOnlineTrack) {
+                item(kOverlayDownload);    // 下载选中在线曲目
+                item(kOverlayLocateCache); // 定位选中曲目的缓存文件
+                item(kOverlayClearCache);  // 清选中在线曲目的缓存
+            }
             y += dip(9.0); // 分隔线
             item(kOverlayDelete);
         }
@@ -4571,7 +4604,9 @@ void JTApp::locateTrackFile(int row)
     if (source < 0)
         return;
     if (playlist->trackAt(source).isOnline()) {
-        showNotice(L"在线歌曲没有本地文件");
+        // 在线歌曲无本地文件：定位它的缓存文件（没缓存则提示）
+        if (!openCacheForTrack(playlist->trackAt(source)))
+            showNotice(L"这首还没有缓存，播放或下载后才有");
         invalidate();
         return;
     }
@@ -4752,6 +4787,12 @@ bool JTApp::overlayMouseDown(float x, float y)
             clearOnlineCache(all); // 根行清全部，曲目清选中
             break;
         }
+        case kOverlayLocateCache: {
+            const bool all = m_contextIsList;
+            closeOverlay();
+            locateOnlineCache(all); // 列表开缓存目录，曲目定位缓存文件
+            break;
+        }
         case kOverlayPromptOk:
             confirmPrompt();
             break;
@@ -4780,14 +4821,57 @@ bool JTApp::overlayMouseDown(float x, float y)
             }
             break;
         }
+        case kOverlayImportFolder: {
+            const PlaylistModel::Row *r =
+                m_controller.playlist()->rowAt(row);
+            const std::wstring target = r ? r->category : std::wstring();
+            closeOverlay();
+            // 本地根列表传空（已有曲目不搬动）；子列表进该子列表。
+            // 右键导入不自动播放，只报新增数
+            addFolderDialog(
+                target == PlaylistModel::localListName()
+                    ? std::wstring()
+                    : target,
+                false);
+            break;
+        }
+        case kOverlayDownload: {
+            std::vector<int> indices;
+            PlaylistModel *playlist = m_controller.playlist();
+            if (m_contextIsList) {
+                const PlaylistModel::Row *r = playlist->rowAt(row);
+                const std::wstring category =
+                    r ? r->category : std::wstring();
+                for (int i = 0; i < playlist->totalCount(); ++i) {
+                    const Track &track = playlist->tracks()[size_t(i)];
+                    if (track.isOnline()
+                        && (track.category == category
+                            || (track.category.size() > category.size()
+                                && track.category.compare(
+                                       0, category.size(), category)
+                                       == 0
+                                && track.category[category.size()]
+                                       == L'/')))
+                        indices.push_back(i); // 整表（含子列表）
+                }
+            } else {
+                for (int selected : m_selectedRows) {
+                    const int source =
+                        playlist->sourceIndexAtRow(selected);
+                    if (source >= 0
+                        && playlist->trackAt(source).isOnline())
+                        indices.push_back(source); // 选中多少下多少
+                }
+            }
+            closeOverlay();
+            queuePlaylistDownloads(indices);
+            break;
+        }
         case kOverlayImportPlaylist: {
             const PlaylistModel::Row *r =
                 m_controller.playlist()->rowAt(row);
-            std::wstring target = r ? r->category : std::wstring();
-            // 在本地列表上点导入也进在线列表；自建/子列表进该列表
-            if (target == PlaylistModel::localListName())
-                target = PlaylistModel::onlineListName();
-            importPlaylist(target); // 打开自绘输入浮层
+            const std::wstring target = r ? r->category : std::wstring();
+            importPlaylist(target); // 打开自绘输入浮层，进该列表
             break;
         }
         case kOverlayConfirmDelete:
@@ -4858,6 +4942,21 @@ void JTApp::drawOverlay()
             } else if (hit.action == kOverlayImportPlaylist) {
                 label = L"导入歌单";
                 hint = L"LINK";
+            } else if (hit.action == kOverlayImportFolder) {
+                label = L"导入文件夹";
+                hint = L"DIR";
+            } else if (hit.action == kOverlayDownload) {
+                label = (!m_contextIsList && m_contextDownloadCount > 1)
+                    ? L"下载选中（"
+                          + std::to_wstring(m_contextDownloadCount)
+                          + L" 首）"
+                    : L"下载";
+                hint = m_contextDownloadCount > 0
+                    ? std::to_wstring(m_contextDownloadCount) + L"首"
+                    : L"DL";
+            } else if (hit.action == kOverlayLocateCache) {
+                label = L"定位缓存";
+                hint = L"CACHE";
             } else if (hit.action == kOverlayClearCache) {
                 label = m_contextIsOnlineList ? L"清除缓存"
                                               : L"清除选中缓存";
@@ -5141,7 +5240,7 @@ void JTApp::addFilesDialog()
         m_controller.addPathsAndPlay(paths);
 }
 
-void JTApp::addFolderDialog()
+void JTApp::addFolderDialog(const std::wstring &category, bool playFirst)
 {
     BROWSEINFOW bi = {};
     bi.hwndOwner = m_hwnd;
@@ -5156,9 +5255,15 @@ void JTApp::addFolderDialog()
     if (!ok)
         return;
     const int before = m_controller.playlist()->totalCount();
-    m_controller.playlist()->addFolderPath(path);
-    if (m_controller.playlist()->totalCount() > before)
+    const int added =
+        m_controller.playlist()->addFolderPath(path, category);
+    if (playFirst && m_controller.playlist()->totalCount() > before)
         m_controller.playAtIndex(before);
+    else if (!playFirst)
+        showNotice(added > 0
+                       ? L"已导入文件夹：新增 "
+                             + std::to_wstring(added) + L" 首"
+                       : L"文件夹里没有新增歌曲");
     invalidate();
 }
 
@@ -6719,16 +6824,10 @@ void JTApp::previewOnlineTrack(int index)
     invalidate();
 }
 
-void JTApp::playOnlineListTrack(int sourceIndex)
+namespace {
+// 播放列表在线曲目 -> 在线曲目（取链播放/下载共用）
+online::OnlineTrack onlineTrackFromPlaylist(const Track &t)
 {
-    const Track t = m_controller.playlist()->trackAt(sourceIndex);
-    if (!t.isOnline())
-        return;
-    if (m_controller.sourceEngine()->enabledCount() == 0) {
-        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
-        invalidate();
-        return;
-    }
     online::OnlineTrack track;
     track.platform = t.onlinePlatform;
     track.name = t.title;
@@ -6740,6 +6839,21 @@ void JTApp::playOnlineListTrack(int sourceIndex)
     track.intervalSec = int(t.duration);
     track.imgUrl = t.imgUrl;
     track.musicInfoJson = t.musicInfoJson;
+    return track;
+}
+} // namespace
+
+void JTApp::playOnlineListTrack(int sourceIndex)
+{
+    const Track t = m_controller.playlist()->trackAt(sourceIndex);
+    if (!t.isOnline())
+        return;
+    if (m_controller.sourceEngine()->enabledCount() == 0) {
+        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
+        invalidate();
+        return;
+    }
+    const online::OnlineTrack track = onlineTrackFromPlaylist(t);
     m_previewIndex = -1;
     m_previewTrack = track;
     m_controller.playlist()->setCurrentIndex(sourceIndex);
@@ -6897,6 +7011,60 @@ void JTApp::clearOnlineCache(bool all)
     invalidate();
 }
 
+bool JTApp::openCacheForTrack(const Track &track)
+{
+    const std::wstring prefix =
+        onlineCachePrefix(track.onlinePlatform, track.songmid);
+    std::wstring best;
+    unsigned long long bestSize = 0;
+    for (const OnlineCacheFile &file : listOnlineCacheFiles()) {
+        if (file.name.rfind(prefix, 0) != 0)
+            continue;
+        if (file.name.size() > 5
+            && file.name.compare(file.name.size() - 5, 5, L".part") == 0)
+            continue; // 下载中的半成品不算缓存
+        if (file.size > bestSize) { // 多音质缓存取最大的那份
+            bestSize = file.size;
+            best = file.path;
+        }
+    }
+    if (best.empty())
+        return false;
+    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(best.c_str());
+    if (!pidl)
+        return false;
+    ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    ::ILFree(pidl);
+    return true;
+}
+
+void JTApp::locateOnlineCache(bool all)
+{
+    if (all) {
+        const std::wstring dir =
+            text::joinPath(text::appDataDir(), L"online-cache");
+        text::ensureDir(dir); // 没缓存也打开空目录，位置一目了然
+        if (reinterpret_cast<INT_PTR>(::ShellExecuteW(
+                m_hwnd, L"open", dir.c_str(), nullptr, nullptr,
+                SW_SHOWNORMAL))
+            <= 32)
+            showNotice(L"缓存目录：" + dir);
+        invalidate();
+        return;
+    }
+    PlaylistModel *playlist = m_controller.playlist();
+    for (int selected : m_selectedRows) {
+        const int source = playlist->sourceIndexAtRow(selected);
+        if (source >= 0 && playlist->trackAt(source).isOnline()
+            && openCacheForTrack(playlist->trackAt(source))) {
+            invalidate();
+            return; // 定位第一首有缓存的选中曲目
+        }
+    }
+    showNotice(L"选中歌曲没有缓存，播放或下载后才有");
+    invalidate();
+}
+
 void JTApp::cacheOnlineTrack(const online::OnlineTrack &track,
                              const std::string &quality,
                              const std::wstring &url)
@@ -7006,6 +7174,65 @@ void JTApp::downloadOnlineTrack(int index)
     m_onlineStatus = L"已加入下载队列：" +
                      m_onlineResults[size_t(index)].name;
     startNextDownload();
+    invalidate();
+}
+
+void JTApp::queuePlaylistDownloads(const std::vector<int> &sourceIndices)
+{
+    if (sourceIndices.empty()) {
+        showNotice(L"没有可下载的在线歌曲");
+        invalidate();
+        return;
+    }
+    if (m_controller.sourceEngine()->enabledCount() == 0) {
+        showNotice(L"尚未导入音源，先到「音源管理」导入第三方音源文件");
+        invalidate();
+        return;
+    }
+    const std::string requested =
+        m_controller.downloadQuality() == L"128k" ? "128k"
+        : m_controller.downloadQuality() == L"320k" ? "320k"
+        : m_controller.downloadQuality() == L"flac24bit" ? "flac24bit"
+                                                          : "flac";
+    int queued = 0;
+    int skipped = 0;
+    for (int source : sourceIndices) {
+        const Track t = m_controller.playlist()->trackAt(source);
+        if (!t.isOnline())
+            continue;
+        // 已在下载队列的同一首不重复排队
+        bool already = false;
+        for (const DownloadTask &queuedTask : m_downloadQueue) {
+            if (queuedTask.track.platform == t.onlinePlatform
+                && queuedTask.track.songmid == t.songmid) {
+                already = true;
+                break;
+            }
+        }
+        if (already) {
+            ++skipped;
+            continue;
+        }
+        DownloadTask task;
+        task.track = onlineTrackFromPlaylist(t);
+        task.resultIndex = -1;
+        task.fromPlaylist = true;
+        task.chain = online::qualityFallbackChain(task.track, requested);
+        m_downloadQueue.push_back(std::move(task));
+        ++queued;
+    }
+    if (queued > 0) {
+        m_onlineStatus = L"已加入下载队列 " + std::to_wstring(queued)
+                         + L" 首";
+        showNotice(m_onlineStatus
+                   + (skipped > 0
+                          ? L"（" + std::to_wstring(skipped)
+                                + L" 首已在队列）"
+                          : std::wstring()));
+        startNextDownload();
+    } else {
+        showNotice(L"已在下载队列中");
+    }
     invalidate();
 }
 
@@ -7384,8 +7611,11 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         }
         // 下载阶段完成
         if (event->ok) {
-            m_controller.playlist()->addPaths(
-                {event->text}, PlaylistModel::onlineListName());
+            // 搜索下载完成入在线列表；在线列表下载的曲目本就在列表里，
+            // 不再重复加一条本地文件（文件已落下载目录并入缓存）
+            if (!task.fromPlaylist)
+                m_controller.playlist()->addPaths(
+                    {event->text}, PlaylistModel::onlineListName());
             // 下载完成顺手入在线缓存，下次试听直接播本地
             {
                 const std::string quality =
@@ -7423,8 +7653,17 @@ void JTApp::handleOnlineEvent(void *eventPtr)
                 showNotice(L"音源返回 " +
                            std::to_wstring(event->bitDepth) +
                            L"bit，非 24bit，换个音源试试");
+            } else if (m_downloadQueue.size() > 1) {
+                // 整表/批量下载：报剩余数，不逐首刷完成提示
+                showNotice(L"下载完成：" + task.track.name + L"，剩余 "
+                           + std::to_wstring(m_downloadQueue.size() - 1)
+                           + L" 首");
+                m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality)
+                                 + L"）：" + event->text;
             } else {
-                showNotice(L"下载完成，已加入在线列表");
+                showNotice(task.fromPlaylist ? L"下载完成："
+                                                  + task.track.name
+                                             : L"下载完成，已加入在线列表");
                 m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality) +
                                  (event->bitDepth > 0
                                       ? L" · " +
@@ -8873,7 +9112,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (m_controller.playlist()->isCategoryRow(row)) {
-            // 列表行右键：增加子列表 / 导入歌单 / 删除列表
+            // 列表行右键：本地导入文件夹，在线导入歌单/下载
             selectRow(row, false, false, false);
             openContextMenu(row, x, y);
             return 0;

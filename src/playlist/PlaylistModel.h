@@ -109,8 +109,10 @@ public:
     // category 空=本地列表，非空归入该列表（不存在则新建），已有曲目改归该列表。
     int addPaths(const std::vector<std::wstring> &paths,
                  const std::wstring &category = L"");
-    // 文件夹递归扫描支持的音频文件并添加进本地列表，返回新增数
-    int addFolderPath(const std::wstring &dirPath);
+    // 文件夹递归扫描支持的音频文件并添加，返回新增数；
+    // category 空=本地列表，非空归入该列表（本地子列表右键导入文件夹）
+    int addFolderPath(const std::wstring &dirPath,
+                      const std::wstring &category = L"");
     // 在线曲目入列表（QQ 歌单导入）：按 online:// 键去重，已有改归目标列表
     int addOnlineTracks(const std::vector<Track> &tracks,
                         const std::wstring &category);

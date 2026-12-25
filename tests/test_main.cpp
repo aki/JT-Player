@@ -191,6 +191,11 @@ void testPlaylist()
     PlaylistModel list4;
     list4.setStoragePath(dir + L"/playlist.json");
     CHECK(list4.addFolderPath(dir) == 4);
+    // 本地子列表右键导入文件夹：进该子列表，不进本地根列表
+    PlaylistModel folderList;
+    CHECK(folderList.addSubList(L"本地列表", L"摇滚"));
+    CHECK(folderList.addFolderPath(dir, L"本地列表/摇滚") == 4);
+    CHECK(folderList.trackAt(0).category == L"本地列表/摇滚");
     list4.setCurrentIndex(1);
     CHECK(list4.save());
     PlaylistModel restored;
