@@ -413,6 +413,7 @@ private:
     void showNotice(const std::wstring &text);
     void invalidate() const;
     void invalidateRect(const D2D1_RECT_F &rect) const;
+    void requestScrollRepaint(const D2D1_RECT_F &rect);
     // 无边框标题栏：DWM 阴影/圆角、命中测试（拖动/缩放/吸附走系统）
     void applyFrameStyle();
     LRESULT hitTestFrame(HWND hwnd, LPARAM lp);
@@ -628,6 +629,8 @@ private:
     std::atomic<bool> m_downloadShutdown{false};
     std::wstring m_downloadLastError; // 失败汇总（首个错误）
     online::DownloadUiCoalescer m_downloadUi; // 下载 UI 刷新节流
+    online::DownloadUiCoalescer m_scrollUi{33}; // 滚动重绘合并 33ms
+    D2D1_RECT_F m_scrollDirtyRect{};
     std::vector<std::wstring> m_pendingDownloadedPaths; // 待批量入列表
     // 试听异步打开失败降档所需的上下文
     int m_previewQualityPos = 0;

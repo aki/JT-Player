@@ -435,7 +435,7 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         // 主题化 EDIT 会在客户区内自画一圈边框线（去 WS_BORDER/
         // CLIENTEDGE 仍在，CI 截图实测上下各一条线）：关掉该
         // 控件的视觉主题，边框只剩自绘圆角框一圈。
-        ::SetWindowTheme(edit, L"", L"");
+        ::SetWindowTheme(edit, L" ", L" "); // 空串会被忽略，单空格才关主题
     };
     m_searchEdit = ::CreateWindowExW(
         0, L"EDIT", L"",
@@ -590,6 +590,14 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     // 非客户区不画系统边框亮线（边框由自绘圆角框负责）
     if (msg == WM_NCPAINT)
         return 0;
+    // 客户区背景整块刷 panelAlt 与自绘衬底同色：默认擦除只刷
+    // 格式化矩形，上下各留 1px 缝露出底色成断续亮线。
+    if (msg == WM_ERASEBKGND && m_searchBrush) {
+        RECT rc = {};
+        ::GetClientRect(hwnd, &rc);
+        ::FillRect(reinterpret_cast<HDC>(wp), &rc, m_searchBrush);
+        return 1;
+    }
     // Ctrl+A 全选（所有 EDIT 一致）；Ctrl+C/V/X/Z 走默认过程，
     // IME 组字时 wp 为 VK_PROCESSKEY 不会误触发。
     if (msg == WM_KEYDOWN && wp == 'A' &&
@@ -675,6 +683,20 @@ void JTApp::invalidateRect(const D2D1_RECT_F &rect) const
                static_cast<LONG>(std::ceil(rect.right)) + 2,
                static_cast<LONG>(std::ceil(rect.bottom)) + 2};
     ::InvalidateRect(m_hwnd, &rc, FALSE);
+}
+
+void JTApp::requestScrollRepaint(const D2D1_RECT_F &rect)
+{
+    // 滚动重绘合并：一帧全场景绘制成本高，触摸板/高频滚轮每条
+    // 消息都失效会让 Present 队列饱和、交替帧闪烁。33ms 内只
+    // 记脏区，tick 到点补刷；delta 已累积进 scrollY 不丢。
+    m_scrollDirtyRect = rect;
+    m_scrollUi.markDirty();
+    const ULONGLONG now = ::GetTickCount64();
+    if (m_scrollUi.shouldFlush(now)) {
+        m_scrollUi.flushed(now);
+        invalidateRect(m_scrollDirtyRect);
+    }
 }
 
 void JTApp::applyFrameStyle()
@@ -1998,8 +2020,8 @@ void JTApp::drawText(const std::wstring &text, const D2D1_RECT_F &rect,
             if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
                     text.c_str(), static_cast<UINT32>(text.size()), format,
                     w, h, &layout)) && layout) {
-                if (m_textLayoutCache.size() >= 256) {
-                    // 淘汰最旧四分之一，避免逐条删的抖动（上限 256，
+                if (m_textLayoutCache.size() >= 1024) {
+                    // 淘汰最旧四分之一，避免逐条删的抖动（上限 1024，
                     // 列表滚动时布局对象不无限堆积占内存）
                     uint64_t threshold = m_textLayoutClock;
                     // 找第 128 旧的 lastUse 作为阈值（近似即可）
@@ -8227,6 +8249,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 applyPendingResize();
             m_controller.tick();
             flushDownloadUi(); // 下载状态/完成入列表批量刷新（150ms）
+            if (m_scrollUi.shouldFlush(nowMs)) {
+                m_scrollUi.flushed(nowMs);
+                invalidateRect(m_scrollDirtyRect);
+            }
             // 歌词背景轮播：10 秒换一张（仅开关开且选了文件夹）
             if (m_controller.lyricsCoverBg() &&
                 !m_controller.lyricsBgDir().empty()) {
@@ -8650,7 +8676,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                     / trackRange),
                 0.0, 1.0);
             m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
-            invalidateRect(m_layout.list); // 拖滚动条只刷列表
+            requestScrollRepaint(m_layout.list); // 拖滚动条合并刷列表
             return 0;
         }
         const Button *button = buttonAt(x, y);
@@ -8896,7 +8922,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             m_onlineScrollY = std::clamp(
                 m_onlineScrollY - delta / 120.0 * dip(44.0) * 3.0, 0.0,
                 maxScroll);
-            invalidateRect(panelRect());
+            requestScrollRepaint(panelRect());
             return 0;
         }
         if (m_panel != Panel::None || m_overlay != Overlay::None)
@@ -8915,7 +8941,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                      static_cast<float>(pt.y))) {
             m_listScrollY -= delta / 120.0 * dip(m_theme.metrics.rowHeight) * 3.0;
             clampListScroll();
-            invalidateRect(m_layout.list); // 滚轮只刷列表
+            requestScrollRepaint(m_layout.list); // 滚轮合并刷列表
             return 0;
         }
         if (contains(m_layout.bottomBar, static_cast<float>(pt.x),
@@ -8962,6 +8988,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const int count = m_controller.playlist()->count();
+        const bool listOnlyKey =
+            wp == VK_UP || wp == VK_DOWN || wp == VK_HOME ||
+            wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT ||
+            (wp == 'A' && ctrl);
         switch (wp) {
         case VK_SPACE:
             m_controller.togglePlayPause();
@@ -9039,7 +9069,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         default:
             return ::DefWindowProcW(hwnd, msg, wp, lp);
         }
-        invalidate();
+        if (listOnlyKey)
+            requestScrollRepaint(m_layout.list); // 选行/翻页只刷列表
+        else
+            invalidate();
         return 0;
     }
     case WM_DESTROY:
