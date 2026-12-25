@@ -605,6 +605,8 @@ private:
     int m_onlinePage = 1;
     int m_onlineTotal = 0;
     bool m_onlineSearching = false;
+    bool m_onlineListMode = false; // 结果是歌单/Top50 整表（不分页）
+    std::wstring m_onlineListTitle; // 歌单名 / 热歌榜 Top50
     std::wstring m_onlineStatus;
     double m_onlineScrollY = 0.0;
     int m_onlineGeneration = 0; // 搜索/试听代次，旧结果丢弃

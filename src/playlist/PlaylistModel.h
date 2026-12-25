@@ -13,9 +13,10 @@
 
 // 播放列表模型：增删、文件夹递归扫描、搜索过滤、拖拽排序、JSON 持久化。
 // 列表为树状：一级列表行（+/- 展开/收起）+ 列表下曲目行。
-// 默认只有「本地列表」「在线列表」两个根列表，不再按文件夹细分；
-// 列表可多级嵌套（路径以 / 分隔，如 本地列表/摇滚），右键列表行
-// 可增加子列表/删除列表，QQ 歌单导入进在线列表。
+// 只有「本地列表」一个根列表（在线列表已取消，在线改到在线搜索：
+// 空=平台热歌Top50，粘贴歌单链接显示歌单歌曲）；列表可多级嵌套
+// （路径以 / 分隔，如 本地列表/摇滚），右键列表行可增加子列表/
+// 导入文件夹/删除列表。
 // 内部保存全部曲目（source 索引），row 是树状可见行索引（含分类行）；
 // currentIndex 始终指 source 索引，currentRow 是它在当前过滤下的可见行
 // （-1 不可见）。逻辑与 Qt 版 PlaylistModel 一一对应，去掉
@@ -82,7 +83,7 @@ public:
         return r && r->isCategory;
     }
     int firstTrackRow() const; // 第一条曲目行，-1 无
-    // 列表（分类）：默认本地/在线两个，右键可增删自建列表
+    // 列表（分类）：默认只有本地列表，右键可增删自建列表
     static const std::wstring &localListName();
     static const std::wstring &onlineListName();
     const std::vector<std::wstring> &lists() const { return m_lists; }
@@ -90,7 +91,7 @@ public:
     bool addList(const std::wstring &name);    // 顶层新列表，重名/空名返回 false
     // 在 parent 列表下加子列表（多级）；parent 不存在/重名返回 false
     bool addSubList(const std::wstring &parent, const std::wstring &name);
-    // 删列表及其子列表与其中曲目（不动文件）；本地/在线根列表不可删
+    // 删列表及其子列表与其中曲目（不动文件）；本地根列表不可删
     bool removeList(const std::wstring &name);
     // 点分类行 +/-：展开/收起该分类（搜索过滤时强制展开，不切换）
     bool toggleCategoryAtRow(int row);
@@ -113,7 +114,7 @@ public:
     // category 空=本地列表，非空归入该列表（本地子列表右键导入文件夹）
     int addFolderPath(const std::wstring &dirPath,
                       const std::wstring &category = L"");
-    // 在线曲目入列表（QQ 歌单导入）：按 online:// 键去重，已有改归目标列表
+    // 在线曲目入列表：在线列表已取消，恒返回 0（保留接口兼容）
     int addOnlineTracks(const std::vector<Track> &tracks,
                         const std::wstring &category);
 
@@ -161,7 +162,7 @@ private:
     std::vector<Track> m_tracks;
     std::vector<int> m_visible; // 可见曲目行 -> source 索引
     std::vector<Row> m_rows;    // 树状可见行（分类行 + 展开的曲目行）
-    std::vector<std::wstring> m_lists;  // 列表顺序（持久化），默认本地+在线
+    std::vector<std::wstring> m_lists;  // 列表顺序（持久化），默认只有本地
     std::set<std::wstring> m_collapsed; // 收起的列表名（持久化）
     int m_current = -1;
     std::wstring m_filter;

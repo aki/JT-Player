@@ -26,9 +26,9 @@ namespace fs = std::filesystem;
 
 PlaylistModel::PlaylistModel()
     : m_storagePath(text::appDataDir() + L"/playlist.json"),
-      m_lists{localListName(), onlineListName()}
+      m_lists{localListName()}
 {
-    rebuildVisible(); // 空列表也显示本地/在线两行
+    rebuildVisible(); // 空列表也显示本地列表一行
 }
 
 const std::wstring &PlaylistModel::localListName()
@@ -45,7 +45,7 @@ const std::wstring &PlaylistModel::onlineListName()
 
 bool PlaylistModel::isDefaultList(const std::wstring &name) const
 {
-    return name == localListName() || name == onlineListName();
+    return name == localListName();
 }
 
 namespace {
@@ -141,7 +141,8 @@ bool PlaylistModel::removeList(const std::wstring &name)
 std::wstring PlaylistModel::normalizeCategory(const std::wstring &category)
 {
     std::wstring cat = text::trim(category);
-    if (cat.empty())
+    // 在线列表已取消：旧调用/旧数据里的在线分类一律归本地列表
+    if (cat.empty() || isUnderList(cat, onlineListName()))
         cat = localListName();
     // 逐级确保存在：本地列表/摇滚/经典 缺哪级补哪级
     size_t pos = 0;
@@ -379,11 +380,10 @@ void PlaylistModel::rebuildVisible()
                 totals[a] += int(groups[g].size());
     }
     for (size_t g = 0; g < m_lists.size(); ++g) {
-        // 双根常显：本地/在线根列表搜索时也保留行（吸顶显示用）
-        const bool pinnedRoot = m_lists[g] == localListName()
-                                || m_lists[g] == onlineListName();
+        // 本地根列表搜索时也保留行（吸顶显示用）
+        const bool pinnedRoot = m_lists[g] == localListName();
         if (!needle.empty() && totals[g] == 0 && !pinnedRoot)
-            continue; // 搜索时空列表不占行（双根除外）
+            continue; // 搜索时空列表不占行（本地根除外）
         // 祖先收起则本级整棵隐藏
         bool hidden = false;
         if (needle.empty()) {
@@ -496,52 +496,12 @@ int PlaylistModel::addPaths(const std::vector<std::wstring> &paths,
         paths, category.empty() ? category : normalizeCategory(category), 0);
 }
 
-int PlaylistModel::addOnlineTracks(const std::vector<Track> &tracks,
-                                   const std::wstring &category)
+int PlaylistModel::addOnlineTracks(const std::vector<Track> &,
+                                   const std::wstring &)
 {
-    const std::wstring cat = normalizeCategory(
-        category.empty() ? onlineListName() : category);
-    int added = 0;
-    bool changed = false;
-    for (Track t : tracks) {
-        if (t.path.empty())
-            continue;
-        t.category = cat;
-        bool exists = false;
-        for (Track &old : m_tracks) {
-            if (text::toLower(old.path) == text::toLower(t.path)) {
-                exists = true;
-                if (old.category != cat) {
-                    old.category = cat;
-                    changed = true;
-                }
-                // 刷新在线信息（歌单重新导入时补全 musicInfo）
-                old.title = t.title;
-                old.artist = t.artist;
-                old.album = t.album;
-                old.duration = t.duration;
-                old.onlinePlatform = t.onlinePlatform;
-                old.songmid = t.songmid;
-                old.strMediaMid = t.strMediaMid;
-                old.albumId = t.albumId;
-                old.imgUrl = t.imgUrl;
-                old.musicInfoJson = t.musicInfoJson;
-                changed = true;
-                break;
-            }
-        }
-        if (!exists) {
-            m_tracks.push_back(std::move(t));
-            ++added;
-            changed = true;
-        }
-    }
-    if (changed) {
-        rebuildVisible();
-        fireCount();
-        fireTracks();
-    }
-    return added;
+    // 在线列表已取消（太卡）：在线曲目不再入播放列表，
+    // 歌单/Top50 在在线搜索里直接试听/下载。
+    return 0;
 }
 
 int PlaylistModel::addPathsInternal(const std::vector<std::wstring> &paths,
@@ -787,12 +747,13 @@ bool PlaylistModel::load()
     if (!doc || !doc->isObject())
         return false;
 
-    // 列表：默认本地+在线在前，自建/子列表按存盘顺序跟后
-    m_lists = {localListName(), onlineListName()};
+    // 列表：本地列表在前，自建/子列表按存盘顺序跟后；
+    // 在线列表已取消，旧存盘的在线列表及其子列表直接丢弃
+    m_lists = {localListName()};
     if (const json::Value *arr = doc->find(L"lists")) {
         for (const json::Value &v : arr->asArray()) {
             const std::wstring name = text::trim(v.asString());
-            if (!name.empty()
+            if (!name.empty() && !isUnderList(name, onlineListName())
                 && std::find(m_lists.begin(), m_lists.end(), name)
                        == m_lists.end())
                 m_lists.push_back(name);
@@ -837,10 +798,14 @@ bool PlaylistModel::load()
                 t.imgUrl = p->asString();
             if (const json::Value *p = v.find(L"musicInfoJson"))
                 t.musicInfoJson = text::wideToUtf8(p->asString());
-            // 旧版按文件夹分的分类迁移：不在列表表里的归本地（在线曲目归在线）
+            // 在线列表已取消：旧存盘的在线曲目不再载入（在线改到
+            // 在线搜索里看歌单/Top50，下载完成的文件在本地列表）
+            if (t.isOnline())
+                continue;
+            // 旧版按文件夹分的分类迁移：不在列表表里的归本地
             if (std::find(m_lists.begin(), m_lists.end(), t.category)
                 == m_lists.end())
-                t.category = t.isOnline() ? onlineListName() : localListName();
+                t.category = localListName();
             // 加载即去重：同一文件只保留第一条（旧 playlist.json
             // 里已有的重复项重启后自动消失），current 跟随映射
             const std::wstring key =

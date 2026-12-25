@@ -180,12 +180,16 @@ std::string stripCallback(std::string body)
         return std::string();
     const std::size_t end = body.find_last_not_of(" \t\r\n");
     body = body.substr(begin, end - begin + 1);
-    if (body.rfind("callback(", 0) == 0) {
-        body.erase(0, 9);
-        if (!body.empty() && body.back() == ';')
-            body.pop_back();
-        if (!body.empty() && body.back() == ')')
-            body.pop_back();
+    if (!body.empty() && body.front() != '{') {
+        // JSONP 包裹：callback({...}) / MusicJsonCallbacktoplist({...})
+        const std::size_t brace = body.find('{');
+        if (brace != std::string::npos) {
+            body.erase(0, brace);
+            if (!body.empty() && body.back() == ';')
+                body.pop_back();
+            if (!body.empty() && body.back() == ')')
+                body.pop_back();
+        }
     }
     return body;
 }
@@ -1389,6 +1393,113 @@ void fetchQqPlaylistAsync(const std::wstring &link,
                           std::function<void(PlaylistResult)> callback)
 {
     fetchPlaylistAsync(link, std::move(callback));
+}
+
+SearchResult parseQqTopList(const std::string &body)
+{
+    SearchResult result;
+    result.page = 1;
+    const auto doc = json::parse(stripCallback(body));
+    const json::Value *list = doc ? child(&*doc, L"songlist") : nullptr;
+    if (list) {
+        for (const json::Value &item : list->asArray()) {
+            const json::Value *data = child(&item, L"data");
+            if (!data)
+                continue;
+            OnlineTrack t;
+            t.platform = "tx";
+            t.name = strField(*data, L"songname");
+            t.songmid = strField(*data, L"songmid");
+            t.strMediaMid = strField(*data, L"strMediaMid");
+            t.singer = joinNames(child(data, L"singer"));
+            t.albumName = strField(*data, L"albumname");
+            t.albumId = strField(*data, L"albummid");
+            t.intervalSec = int(numField(*data, L"interval"));
+            auto quality = [&](const wchar_t *key, const char *type) {
+                const double size = numField(*data, key);
+                if (size > 0)
+                    addQuality(t, type, sizeText(size));
+            };
+            quality(L"sizeflac", "flac");
+            quality(L"size320", "320k");
+            quality(L"size128", "128k");
+            if (!t.albumId.empty())
+                t.imgUrl = L"https://y.gtimg.cn/music/photo_new/"
+                           L"T002R300x300M000" +
+                           t.albumId + L".jpg";
+            if (t.name.empty() || t.songmid.empty())
+                continue;
+            sortQualities(t);
+            buildMusicInfo(t);
+            result.tracks.push_back(std::move(t));
+            if (result.tracks.size() >= 50)
+                break;
+        }
+    }
+    result.total = int(result.tracks.size());
+    result.ok = !result.tracks.empty();
+    if (!result.ok)
+        result.error = L"QQ音乐热歌榜拉取失败，稍后再试";
+    return result;
+}
+
+void fetchTop50Async(const std::string &platform,
+                     std::function<void(SearchResult)> callback)
+{
+    std::thread([platform, callback = std::move(callback)] {
+        SearchResult result;
+        result.page = 1;
+        if (platform == "wy") {
+            // 网易云热歌榜就是歌单 3778678，复用歌单拉取取前 50
+            PlaylistResult pl =
+                fetchNeteasePlaylistSync(L"", L"3778678");
+            if (pl.ok) {
+                result.tracks = std::move(pl.tracks);
+                if (result.tracks.size() > 50)
+                    result.tracks.resize(50);
+                result.total = int(result.tracks.size());
+                result.ok = !result.tracks.empty();
+            }
+            if (!result.ok)
+                result.error = L"网易云热歌榜拉取失败，稍后再试";
+        } else if (platform == "kw") {
+            // 酷我热歌榜 bang id=16，musiclist 形状同酷我歌单
+            const HttpResponse resp = httpRequest(
+                L"http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json"
+                L"&pn=0&rn=50&type=bang&data=content&id=16",
+                L"GET", std::string(), L"https://www.kuwo.cn/",
+                8u << 20, nullptr);
+            if (resp.ok) {
+                PlaylistResult pl = parseKuwoPlaylist(
+                    std::string(resp.body.begin(), resp.body.end()));
+                if (pl.ok) {
+                    result.tracks = std::move(pl.tracks);
+                    if (result.tracks.size() > 50)
+                        result.tracks.resize(50);
+                    result.total = int(result.tracks.size());
+                    result.ok = !result.tracks.empty();
+                }
+            }
+            if (!result.ok)
+                result.error = L"酷我热歌榜拉取失败，稍后再试";
+        } else if (platform == "tx") {
+            // QQ 巅峰榜·热歌 topid=26
+            const HttpResponse resp = httpRequest(
+                L"https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg"
+                L"?topid=26&platform=yqq.json&format=json",
+                L"GET", std::string(), L"https://y.qq.com/", 8u << 20,
+                nullptr);
+            if (resp.ok)
+                result = parseQqTopList(
+                    std::string(resp.body.begin(), resp.body.end()));
+            else
+                result.error = L"QQ音乐热歌榜拉取失败，稍后再试";
+        } else {
+            result.error = L"未知平台";
+        }
+        if (callback)
+            callback(std::move(result));
+    }).detach();
 }
 
 void fetchBytesAsync(const std::wstring &url, std::size_t maxBytes,

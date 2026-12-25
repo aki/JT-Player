@@ -224,22 +224,21 @@ void testPlaylist()
     CHECK(dup.totalCount() == 2);
     CHECK(dup.currentIndex() == 0);
 
-    // 列表简化：默认本地/在线两根列表，散文件/文件夹/歌单都进本地列表；
+    // 列表：只有本地列表一根（在线列表已取消），散文件/文件夹/歌单都进本地；
     // 右键增删多级子列表，+/- 收起/展开，收起与列表结构持久化
     PlaylistModel tree;
     tree.setStoragePath(dir + L"/tree.json");
-    CHECK(tree.count() == 2); // 空也显示本地+在线
+    CHECK(tree.count() == 1); // 空也显示本地列表
     CHECK(tree.rowAt(0)->category == L"本地列表");
-    CHECK(tree.rowAt(1)->category == L"在线列表");
     tree.addPaths({L"D:/rock/a.mp3", L"D:/rock/b.mp3", L"D:/pop/c.mp3"});
-    CHECK(tree.count() == 5); // 本地+3 首+在线
+    CHECK(tree.count() == 4); // 本地+3 首
     CHECK(tree.trackAt(0).category == L"本地列表");
     CHECK(tree.addSubList(L"本地列表", L"摇滚"));
     CHECK(!tree.addSubList(L"本地列表", L"摇滚")); // 重名
     CHECK(tree.addSubList(L"本地列表/摇滚", L"经典")); // 多级
     CHECK(tree.addPaths({L"D:/rock/d.mp3"}, L"本地列表/摇滚/经典") == 1);
-    // 行：本地(4首) a b c / 摇滚 / 经典 d / 在线
-    CHECK(tree.count() == 8);
+    // 行：本地(4首) a b c / 摇滚 / 经典 d
+    CHECK(tree.count() == 7);
     CHECK(tree.rowAt(0)->trackCount == 4); // 子列表计入父级
     CHECK(tree.rowAt(4)->category == L"本地列表/摇滚");
     CHECK(tree.rowAt(4)->depth == 1);
@@ -247,28 +246,28 @@ void testPlaylist()
     CHECK(tree.rowAt(6)->category == L"本地列表/摇滚/经典");
     tree.setCurrentIndex(3);
     CHECK(tree.toggleCategoryAtRow(4)); // 收起摇滚，经典+d 隐藏
-    CHECK(tree.count() == 6);
+    CHECK(tree.count() == 5);
     CHECK(tree.currentRow() == 4); // 当前曲在收起子树里定位到摇滚行
     CHECK(tree.toggleCategoryAtRow(4)); // 展开
-    CHECK(tree.count() == 8);
+    CHECK(tree.count() == 7);
     CHECK(tree.save());
     PlaylistModel tree2;
     tree2.setStoragePath(dir + L"/tree.json");
     CHECK(tree2.load());
-    CHECK(tree2.count() == 8); // 多级结构持久化
+    CHECK(tree2.count() == 7); // 多级结构持久化
     CHECK(tree2.trackAt(3).category == L"本地列表/摇滚/经典");
     // 搜索强制展开且命中列表名整表显示
     tree2.setFilter(L"经典");
-    CHECK(tree2.count() == 5); // 本地/摇滚/经典三行 + d + 在线根行
+    CHECK(tree2.count() == 4); // 本地/摇滚/经典三行 + d
     CHECK(!tree2.toggleCategoryAtRow(0));
     tree2.setFilter(L"");
     // 删子列表连同曲目，默认根列表不可删
     CHECK(!tree2.removeList(L"本地列表"));
     CHECK(tree2.removeList(L"本地列表/摇滚"));
     CHECK(tree2.totalCount() == 3);
-    CHECK(tree2.count() == 5); // 本地+3+在线
+    CHECK(tree2.count() == 4); // 本地+3
 
-    // 在线曲目（QQ歌单导入）入在线列表，去重，持久化往返
+    // 在线列表已取消：在线曲目不再入列表，旧存盘在线曲目载入时丢弃
     Track onlineTrack;
     onlineTrack.path = L"online://tx/mid123";
     onlineTrack.title = L"晴天";
@@ -278,16 +277,24 @@ void testPlaylist()
     onlineTrack.onlinePlatform = "tx";
     onlineTrack.songmid = L"mid123";
     onlineTrack.musicInfoJson = "{\"songmid\":\"mid123\"}";
-    CHECK(tree2.addOnlineTracks({onlineTrack}, L"在线列表") == 1);
-    CHECK(tree2.addOnlineTracks({onlineTrack}, L"在线列表") == 0); // 去重
-    CHECK(tree2.save());
+    CHECK(tree2.addOnlineTracks({onlineTrack}, L"在线列表") == 0);
+    CHECK(tree2.totalCount() == 3);
+    // 旧版 playlist.json 里的在线列表+在线曲目：载入后只剩本地
+    const std::wstring oldDir = tempDir();
+    writeText(oldDir + L"/playlist.json",
+              "{\"lists\":[\"本地列表\",\"在线列表\"],\"tracks\":["
+              "{\"path\":\"D:/a.mp3\",\"title\":\"a\","
+              "\"category\":\"本地列表\"},"
+              "{\"path\":\"online://tx/mid123\",\"title\":\"晴天\","
+              "\"category\":\"在线列表\",\"onlinePlatform\":\"tx\","
+              "\"songmid\":\"mid123\"}],\"currentIndex\":1,"
+              "\"version\":1}");
     PlaylistModel tree3;
-    tree3.setStoragePath(dir + L"/tree.json");
+    tree3.setStoragePath(oldDir + L"/playlist.json");
     CHECK(tree3.load());
-    CHECK(tree3.totalCount() == 4);
-    CHECK(tree3.trackAt(3).isOnline());
-    CHECK(tree3.trackAt(3).songmid == L"mid123");
-    CHECK(tree3.trackAt(3).category == L"在线列表");
+    CHECK(tree3.totalCount() == 1);
+    CHECK(tree3.count() == 2); // 本地列表 + a
+    CHECK(tree3.currentIndex() == -1); // 当前是在线曲目则清空
 
     // 导入歌单 m3u：进本地列表，相对路径解析，同一文件仍只一条
     const std::wstring plDir = tempDir();
@@ -302,7 +309,7 @@ void testPlaylist()
     CHECK(imported.totalCount() == 2);
     CHECK(imported.trackAt(0).category == L"本地列表");
     CHECK(imported.trackAt(1).category == L"本地列表");
-    CHECK(imported.count() == 4); // 本地+2+在线
+    CHECK(imported.count() == 3); // 本地+2
 }
 
 void testLyrics()
@@ -844,6 +851,19 @@ void testOnlineSearch()
     CHECK(kwPl2.ok && kwPl2.tracks.size() == 1);
     CHECK(kwPl2.tracks[0].songmid == L"67890");
     CHECK(kwPl2.tracks[0].imgUrl == L"https://img.kuwo.cn/x.jpg");
+    // QQ 巅峰榜·热歌解析（JSONP 包裹，songlist[].data 形状）
+    auto txTop = online::parseQqTopList(
+        "MusicJsonCallbacktoplist({\"songlist\":[{\"data\":{"
+        "\"songname\":\"晴天\",\"songmid\":\"mid123\","
+        "\"strMediaMid\":\"media123\",\"albumname\":\"叶惠美\","
+        "\"albummid\":\"alb123\",\"interval\":269,"
+        "\"singer\":[{\"name\":\"周杰伦\"}],"
+        "\"sizeflac\":30000000,\"size128\":4000000}}]})");
+    CHECK(txTop.ok && txTop.tracks.size() == 1);
+    CHECK(txTop.tracks[0].platform == "tx");
+    CHECK(txTop.tracks[0].songmid == L"mid123");
+    CHECK(txTop.tracks[0].singer == L"周杰伦");
+    CHECK(!txTop.tracks[0].musicInfoJson.empty());
     CHECK(txbr.ok && txbr.tracks.size() == 1);
     CHECK(txbr.tracks[0].singer == L"周杰伦");
     CHECK(online::sanitizeFileName(L"a/b:c") == L"a_b_c");

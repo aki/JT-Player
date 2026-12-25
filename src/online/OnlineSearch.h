@@ -35,6 +35,7 @@ struct SearchResult {
     int total = 0;
     int page = 1;
     std::wstring error;
+    std::wstring title; // 歌单名（歌单模式），搜索/Top50 为空
 };
 
 // 平台展示名：kw 酷我 / wy 网易云 / tx QQ音乐
@@ -62,7 +63,7 @@ std::vector<std::string> qualityFallbackChain(const OnlineTrack &track,
                                               const std::string &requested);
 
 // 歌单导入（QQ音乐/网易云/酷我）：链接 -> 歌单名 + 曲目
-// （进在线列表，双击取链播放）。按链接域名识别平台。
+// （在线搜索框粘贴链接时显示歌单歌曲）。按链接域名识别平台。
 struct PlaylistResult {
     bool ok = false;
     std::wstring name;
@@ -91,6 +92,13 @@ void fetchPlaylistAsync(const std::wstring &link,
                         std::function<void(PlaylistResult)> callback);
 void fetchQqPlaylistAsync(const std::wstring &link,
                           std::function<void(PlaylistResult)> callback);
+
+// 平台热歌 Top50（在线搜索框为空时显示）：酷我热歌榜/网易云热歌榜/
+// QQ巅峰榜·热歌。回调在工作线程触发，结果同 SearchResult。
+void fetchTop50Async(const std::string &platform,
+                     std::function<void(SearchResult)> callback);
+// QQ 巅峰榜解析（纯逻辑，供测试）：songlist[].data 形状
+SearchResult parseQqTopList(const std::string &body);
 
 // 搜索（每页 30 条，page 从 1 起）。回调在工作线程触发。
 void searchAsync(const std::string &platform, const std::wstring &keyword,

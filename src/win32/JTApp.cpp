@@ -1593,7 +1593,7 @@ void JTApp::layoutPanelEdit()
                        m_overlay == Overlay::Prompt
                            ? m_promptPlaceholder.c_str()
                            : m_panel == Panel::OnlineSearch
-                                 ? L"输入歌名 / 歌手，回车搜索"
+                                 ? L"歌名 / 歌手 / 歌单链接，空=热歌Top50"
                                  : L"粘贴音源 .js 文件的 https 链接"));
 }
 
@@ -3152,7 +3152,7 @@ void JTApp::drawLeftPanel(const Layout &layout)
                     dip(m_theme.metrics.borderWidth));
     const float rowH = dip(m_theme.metrics.rowHeight);
     const int count = playlist->count();
-    const float headerH = rowH * 2.0f; // 双根常显吸顶占两行
+    const float headerH = rowH; // 本地列表吸顶占一行
     const int displayCount = displayRowCount();
     {
         m_renderTarget->PushAxisAlignedClip(layout.list,
@@ -3311,9 +3311,9 @@ void JTApp::drawLeftPanel(const Layout &layout)
                      rowRect.right - pad, rowRect.bottom - dip(1.0),
                      m_theme.colors.line, dip(m_theme.metrics.borderWidth), 0.45f);
         }
-        // 双根常显：本地/在线吸顶两行，滚动区在其下（根行不重复画）
-        for (int i = 0; i < 2; ++i) {
-            const int root = pinnedRootRow(i == 1);
+        // 本地列表吸顶一行，滚动区在其下（根行不重复画）
+        for (int i = 0; i < 1; ++i) {
+            const int root = pinnedRootRow(false);
             const PlaylistModel::Row *rootRow = playlist->rowAt(root);
             if (rootRow)
                 drawCategoryRow(root, rootRow,
@@ -4126,9 +4126,10 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
 
 int JTApp::pinnedRootRow(bool online)
 {
+    if (online)
+        return -1; // 在线列表已取消
     PlaylistModel *playlist = m_controller.playlist();
-    const std::wstring &name = online ? PlaylistModel::onlineListName()
-                                       : PlaylistModel::localListName();
+    const std::wstring &name = PlaylistModel::localListName();
     for (int r = 0; r < playlist->count(); ++r) {
         const PlaylistModel::Row *row = playlist->rowAt(r);
         if (row && row->isCategory && row->depth == 0
@@ -4173,7 +4174,7 @@ int JTApp::rowAtDisplayIndex(int display)
     PlaylistModel *playlist = m_controller.playlist();
     for (int r = 0; r < playlist->count(); ++r) {
         if (isPinnedRootRow(r))
-            continue; // 双根只在吸顶区显示，滚动区不重复
+            continue; // 根列表只在吸顶区显示，滚动区不重复
         if (seen == display)
             return r;
         ++seen;
@@ -4186,11 +4187,11 @@ int JTApp::listRowAt(float x, float y)
     if (!contains(m_layout.list, x, y))
         return -1;
     const float rowH = dip(m_theme.metrics.rowHeight);
-    // 双根吸顶区优先命中（展开/收起、跳转、右键都作用于该根列表）
-    if (y < m_layout.list.top + rowH * 2.0f)
-        return pinnedRootRow(y >= m_layout.list.top + rowH);
+    // 吸顶区优先命中（展开/收起、跳转、右键都作用于本地列表）
+    if (y < m_layout.list.top + rowH)
+        return pinnedRootRow(false);
     const int display = static_cast<int>(
-        (y - m_layout.list.top - rowH * 2.0f + m_listScrollY) / rowH);
+        (y - m_layout.list.top - rowH + m_listScrollY) / rowH);
     return rowAtDisplayIndex(display);
 }
 
@@ -4200,7 +4201,7 @@ void JTApp::clampListScroll()
         return; // 猫形不显示列表，滚动位置保持不变
     const float rowH = dip(m_theme.metrics.rowHeight);
     const double contentH = displayRowCount() * static_cast<double>(rowH);
-    const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
+    const double viewportH = rectHeight(m_layout.list) - rowH;
     m_listScrollY = std::clamp(m_listScrollY, 0.0,
                                std::max(0.0, contentH - viewportH));
 }
@@ -4208,7 +4209,7 @@ void JTApp::clampListScroll()
 void JTApp::ensureRowVisible(int row)
 {
     if (row < 0 || catModeActive() || isPinnedRootRow(row))
-        return; // 双根常显，永远可见
+        return; // 根列表常显，永远可见
     if (rectHeight(m_layout.list) <= 0.0f)
         m_layout = computeLayout();
     const float rowH = dip(m_theme.metrics.rowHeight);
@@ -4217,7 +4218,7 @@ void JTApp::ensureRowVisible(int row)
         return;
     const double top = display * static_cast<double>(rowH);
     const double bottom = top + rowH;
-    const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
+    const double viewportH = rectHeight(m_layout.list) - rowH;
     if (top < m_listScrollY)
         m_listScrollY = top;
     else if (bottom > m_listScrollY + viewportH)
@@ -4455,12 +4456,10 @@ void JTApp::openContextMenu(int row, float x, float y)
     if (m_contextIsList) {
         const PlaylistModel::Row *r = playlist->rowAt(row);
         const std::wstring category = r ? r->category : std::wstring();
-        m_contextIsLocalSide =
-            underList(category, PlaylistModel::localListName());
-        m_contextIsOnlineSide =
-            underList(category, PlaylistModel::onlineListName());
-        m_contextIsOnlineList =
-            category == PlaylistModel::onlineListName();
+        (void)underList;
+        m_contextIsLocalSide = true; // 在线列表已取消，列表全是本地
+        m_contextIsOnlineSide = false;
+        m_contextIsOnlineList = false;
         if (m_contextIsOnlineList)
             m_contextCacheBytes = onlineCacheBytes({});
         // 整表下载数：该列表（含子列表）里的在线曲目
@@ -4836,7 +4835,7 @@ bool JTApp::overlayMouseDown(float x, float y)
             const std::wstring name = r ? r->category : std::wstring();
             closeOverlay();
             if (m_controller.playlist()->isDefaultList(name)) {
-                showNotice(L"本地列表/在线列表不能删除");
+                showNotice(L"本地列表不能删除");
             } else if (!name.empty()
                        && ::MessageBoxW(
                               m_hwnd,
@@ -5435,8 +5434,11 @@ void JTApp::openPanel(Panel panel)
         ::ShowWindow(m_searchEdit, SW_HIDE); // 子窗口会压在浮层上
     applyWindowRegion(); // 面板打开：临时矩形，面板四角不被猫形裁掉
     layoutPanelEdit();
-    if (panel == Panel::OnlineSearch && m_panelEdit)
+    if (panel == Panel::OnlineSearch && m_panelEdit) {
         ::SetFocus(m_panelEdit); // 打开即输入关键词
+        if (text::trim(panelEditText()).empty() && !m_onlineSearching)
+            doOnlineSearch(1); // 搜索框为空：显示该平台热歌 Top50
+    }
     invalidate();
 }
 
@@ -6476,8 +6478,8 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
     strokeRoundRect(listRect, m_theme.colors.line,
                     dip(m_theme.metrics.borderWidth));
     if (m_onlineResults.empty()) {
-        drawText(m_onlineSearching ? L"搜索中…"
-                                   : L"输入关键词搜索，结果显示在这里",
+        drawText(m_onlineSearching ? L"加载中…"
+                                   : L"空=热歌Top50，粘贴歌单链接显示歌单歌曲",
                  listRect, m_formats.baseCenter.Get(), m_theme.colors.muted);
     }
     const float rowH = dip(44.0);
@@ -6567,14 +6569,18 @@ void JTApp::drawOnlineSearchPanel(const D2D1_RECT_F &panel)
             isDownloading, hovered(kPanelOnlineDownload, i));
     }
     m_renderTarget->PopAxisAlignedClip();
-    // 页码
+    // 页码（歌单/Top50 整表不分页，显示标题+首数）
     const int totalPages =
         m_onlineTotal > 0 ? (m_onlineTotal + 29) / 30 : 1;
-    drawText(L"第 " + std::to_wstring(m_onlinePage) + L" / " +
-                 std::to_wstring(std::max(1, totalPages)) + L" 页" +
-                 (m_onlineTotal > 0
-                      ? L" · 共 " + std::to_wstring(m_onlineTotal) + L" 首"
-                      : L""),
+    drawText(m_onlineListMode
+                 ? m_onlineListTitle + L" · 共 " +
+                       std::to_wstring(m_onlineResults.size()) + L" 首"
+                 : L"第 " + std::to_wstring(m_onlinePage) + L" / " +
+                       std::to_wstring(std::max(1, totalPages)) + L" 页" +
+                       (m_onlineTotal > 0
+                            ? L" · 共 " + std::to_wstring(m_onlineTotal) +
+                                  L" 首"
+                            : L""),
              D2D1::RectF(panel.left + dip(240.0), panel.bottom - dip(52.0),
                          panel.right - dip(190.0), panel.bottom - dip(16.0)),
              m_formats.smallLeft.Get(), m_theme.colors.muted);
@@ -6806,37 +6812,85 @@ const char *kOnlinePlatformIds[] = {"kw", "wy", "tx"};
 
 void JTApp::doOnlineSearch(int page)
 {
-    std::wstring keyword = panelEditText();
-    // 去首尾空白
-    const std::size_t b = keyword.find_first_not_of(L" \t\r\n");
-    const std::size_t e = keyword.find_last_not_of(L" \t\r\n");
-    keyword = b == std::wstring::npos ? std::wstring()
-                                       : keyword.substr(b, e - b + 1);
-    if (keyword.empty() && page == 1) {
-        m_onlineStatus = L"先输入歌名或歌手再搜索。";
+    std::wstring keyword = text::trim(panelEditText());
+    const HWND hwnd = m_hwnd;
+    auto postSearch = [hwnd](int generation, online::SearchResult result) {
+        auto *event = new OnlineEvent();
+        event->kind = OnlineEvent::SearchDone;
+        event->generation = generation;
+        event->search = std::move(result);
+        if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
+                            reinterpret_cast<LPARAM>(event)))
+            delete event;
+    };
+    if (page > 1) {
+        // 翻页只走关键词搜索（歌单/Top50 整表不分页）
+        if (m_onlineListMode || m_onlineKeyword.empty())
+            return;
+        m_onlineSearching = true;
+        const int generation = ++m_onlineGeneration;
+        online::searchAsync(kOnlinePlatformIds[m_onlinePlatform],
+                            m_onlineKeyword, page,
+                            [postSearch, generation](
+                                online::SearchResult result) {
+                                postSearch(generation, std::move(result));
+                            });
         invalidate();
         return;
     }
-    if (!keyword.empty())
-        m_onlineKeyword = keyword;
-    if (m_onlineKeyword.empty())
-        return;
     m_onlineSearching = true;
+    const int generation = ++m_onlineGeneration;
+    if (keyword.empty()) {
+        // 搜索框为空：显示该平台热歌 Top50
+        m_onlineListMode = true;
+        m_onlineListTitle = online::platformLabel(
+                                kOnlinePlatformIds[m_onlinePlatform]) +
+                            L"热歌 Top50";
+        m_onlineKeyword.clear();
+        m_onlineStatus = L"正在加载" + m_onlineListTitle + L"…";
+        online::fetchTop50Async(
+            kOnlinePlatformIds[m_onlinePlatform],
+            [postSearch, generation](online::SearchResult result) {
+                postSearch(generation, std::move(result));
+            });
+        invalidate();
+        return;
+    }
+    const online::PlaylistRef ref = online::parsePlaylistLink(keyword);
+    if (!ref.platform.empty()) {
+        // 输入的是歌单链接/ID：显示歌单歌曲（平台按链接识别）
+        for (int i = 0; i < 3; ++i)
+            if (ref.platform == kOnlinePlatformIds[i])
+                m_onlinePlatform = i;
+        m_onlineListMode = true;
+        m_onlineListTitle = L"歌单";
+        m_onlineKeyword.clear();
+        m_onlineStatus = L"正在加载歌单…";
+        online::fetchPlaylistAsync(
+            keyword, [postSearch, generation](
+                         online::PlaylistResult playlist) {
+                online::SearchResult result;
+                result.page = 1;
+                result.ok = playlist.ok;
+                result.error = playlist.error;
+                result.title = playlist.name;
+                result.tracks = std::move(playlist.tracks);
+                result.total = int(result.tracks.size());
+                postSearch(generation, std::move(result));
+            });
+        invalidate();
+        return;
+    }
+    m_onlineListMode = false;
+    m_onlineListTitle.clear();
+    m_onlineKeyword = keyword;
     m_onlineStatus = L"正在" +
                      online::platformLabel(kOnlinePlatformIds[m_onlinePlatform]) +
                      L"搜索「" + m_onlineKeyword + L"」…";
-    const int generation = ++m_onlineGeneration;
-    const HWND hwnd = m_hwnd;
     online::searchAsync(
-        kOnlinePlatformIds[m_onlinePlatform], m_onlineKeyword, page,
-        [hwnd, generation](online::SearchResult result) {
-            auto *event = new OnlineEvent();
-            event->kind = OnlineEvent::SearchDone;
-            event->generation = generation;
-            event->search = std::move(result);
-            if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
-                                reinterpret_cast<LPARAM>(event)))
-                delete event;
+        kOnlinePlatformIds[m_onlinePlatform], m_onlineKeyword, 1,
+        [postSearch, generation](online::SearchResult result) {
+            postSearch(generation, std::move(result));
         });
     invalidate();
 }
@@ -6902,7 +6956,7 @@ void JTApp::importPlaylist(const std::wstring &targetList)
     openPrompt(PromptKind::ImportPlaylist, L"导入歌单",
                L"粘贴QQ音乐/网易云/酷我歌单分享链接：",
                L"粘贴歌单分享链接，回车导入",
-               targetList.empty() ? PlaylistModel::onlineListName()
+               targetList.empty() ? PlaylistModel::localListName()
                                   : targetList);
 }
 
@@ -6910,7 +6964,7 @@ void JTApp::doImportPlaylist(const std::wstring &targetList,
                              const std::wstring &link)
 {
     m_importTargetList = targetList.empty()
-        ? PlaylistModel::onlineListName()
+        ? PlaylistModel::localListName()
         : targetList;
     showNotice(L"正在导入歌单…");
     const HWND hwnd = m_hwnd;
@@ -7542,6 +7596,8 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         if (!event->search.ok) {
             m_onlineStatus = event->search.error;
         } else {
+            if (m_onlineListMode && !event->search.title.empty())
+                m_onlineListTitle = L"歌单「" + event->search.title + L"」";
             m_onlineResults = std::move(event->search.tracks);
             m_onlineTotal = event->search.total;
             m_onlinePage = event->search.page;
@@ -7551,11 +7607,15 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             m_onlineStatus =
                 m_onlineResults.empty()
                     ? L"没有找到相关歌曲，换个关键词试试。"
-                    : online::platformLabel(
-                          kOnlinePlatformIds[m_onlinePlatform]) +
-                          L"找到 " +
-                          std::to_wstring(m_onlineResults.size()) +
-                          L" 首，单击选中，点「试听」播放、「下载」保存。";
+                    : m_onlineListMode
+                          ? m_onlineListTitle + L"共 " +
+                                std::to_wstring(m_onlineResults.size()) +
+                                L" 首，单击选中，点「试听」播放、「下载」保存。"
+                          : online::platformLabel(
+                                kOnlinePlatformIds[m_onlinePlatform]) +
+                                L"找到 " +
+                                std::to_wstring(m_onlineResults.size()) +
+                                L" 首，单击选中，点「试听」播放、「下载」保存。";
         }
         break;
     }
@@ -7645,11 +7705,9 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         }
         // 下载阶段完成
         if (event->ok) {
-            // 搜索下载完成入在线列表；在线列表下载的曲目本就在列表里，
-            // 不再重复加一条本地文件（文件已落下载目录并入缓存）
+            // 下载完成入本地列表（在线列表已取消）
             if (!task.fromPlaylist)
-                m_controller.playlist()->addPaths(
-                    {event->text}, PlaylistModel::onlineListName());
+                m_controller.playlist()->addPaths({event->text});
             // 下载完成顺手入在线缓存，下次试听直接播本地
             {
                 const std::string quality =
@@ -7697,7 +7755,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
             } else {
                 showNotice(task.fromPlaylist ? L"下载完成："
                                                   + task.track.name
-                                             : L"下载完成，已加入在线列表");
+                                             : L"下载完成，已加入本地列表");
                 m_onlineStatus = L"下载完成（" + qualityLabel(gotQuality) +
                                  (event->bitDepth > 0
                                       ? L" · " +
@@ -8035,8 +8093,7 @@ void JTApp::activatePanelHit(const PanelHit &hit)
     case kPanelOnlinePlatform:
         if (m_onlinePlatform != hit.arg) {
             m_onlinePlatform = hit.arg;
-            if (!m_onlineKeyword.empty())
-                doOnlineSearch(1);
+            doOnlineSearch(1); // 空=该平台Top50，链接=歌单，否则搜索
         }
         break;
     case kPanelOnlineSearchGo:
@@ -8054,11 +8111,12 @@ void JTApp::activatePanelHit(const PanelHit &hit)
         downloadOnlineTrack(hit.arg);
         break;
     case kPanelOnlinePrevPage:
-        if (m_onlinePage > 1)
+        if (!m_onlineListMode && m_onlinePage > 1)
             doOnlineSearch(m_onlinePage - 1);
         break;
     case kPanelOnlineNextPage:
-        if (m_onlineTotal == 0 || m_onlinePage * 30 < m_onlineTotal)
+        if (!m_onlineListMode &&
+            (m_onlineTotal == 0 || m_onlinePage * 30 < m_onlineTotal))
             doOnlineSearch(m_onlinePage + 1);
         break;
     case kPanelOnlineStopPreview:
@@ -8906,14 +8964,14 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const float rowH = dip(m_theme.metrics.rowHeight);
             const double contentH = displayRowCount() *
                                     static_cast<double>(rowH);
-            const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
+            const double viewportH = rectHeight(m_layout.list) - rowH;
             const float thumbH = std::max(
                 dip(28.0), static_cast<float>(viewportH * viewportH /
                                               std::max(1.0, contentH)));
             const double trackRange = std::max(1.0, viewportH - thumbH);
             const double ratio = std::clamp(
                 static_cast<double>((y - m_scrollbarGrabOffset -
-                                     m_layout.list.top - rowH * 2.0f)
+                                     m_layout.list.top - rowH)
                                     / trackRange),
                 0.0, 1.0);
             m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
@@ -8987,9 +9045,9 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const float rowH = dip(m_theme.metrics.rowHeight);
         const double contentH = displayRowCount() *
                                 static_cast<double>(rowH);
-        const double listViewportH = rectHeight(m_layout.list) - rowH * 2.0;
+        const double listViewportH = rectHeight(m_layout.list) - rowH;
         if (contains(m_layout.list, x, y) &&
-            y >= m_layout.list.top + rowH * 2.0f &&
+            y >= m_layout.list.top + rowH &&
             x >= m_layout.list.right - dip(10.0) &&
             contentH > listViewportH) {
             const float thumbH = std::max(
@@ -8997,7 +9055,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 static_cast<float>(listViewportH * listViewportH / contentH));
             const float maxScroll = static_cast<float>(
                 contentH - listViewportH);
-            const float thumbTop = m_layout.list.top + rowH * 2.0f +
+            const float thumbTop = m_layout.list.top + rowH +
                 (static_cast<float>(listViewportH) - thumbH) *
                     static_cast<float>(m_listScrollY / std::max(1.0f, maxScroll));
             m_scrollbarGrabOffset = y >= thumbTop && y <= thumbTop + thumbH
@@ -9013,7 +9071,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 selectRow(row, false, false, false);
                 if (isPinnedRootRow(row)
                     && x >= m_layout.list.left + dip(30.0)) {
-                    // 点吸顶双根名称：展开并滚到该列表开头（+/- 框才收起）
+                    // 点吸顶根名称：展开并滚到该列表开头（+/- 框才收起）
                     const PlaylistModel::Row *rootRow =
                         m_controller.playlist()->rowAt(row);
                     if (rootRow && !rootRow->expanded)
@@ -9071,10 +9129,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         if (display >= 0) {
                             m_listScrollY =
                                 display * static_cast<double>(rowH) -
-                                (rectHeight(m_layout.list) - rowH * 3.0)
+                                (rectHeight(m_layout.list) - rowH * 2.0)
                                     * 0.5;
                             clampListScroll();
-                        } // 当前曲在收起的根列表里：双根常显已可见
+                        } // 当前曲在收起的根列表里：吸顶已可见
                     }
                 }
                 invalidate();
@@ -9346,7 +9404,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 const int page = std::max(
                     1, static_cast<int>(rectHeight(m_layout.list) /
                                         dip(m_theme.metrics.rowHeight))
-                           - 2); // 扣双根吸顶两行
+                           - 1); // 扣吸顶一行
                 selectRow((m_focusRow < 0 ? 0 : m_focusRow) +
                               (wp == VK_NEXT ? page : -page),
                           ctrl, shift);
