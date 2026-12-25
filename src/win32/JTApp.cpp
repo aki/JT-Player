@@ -108,7 +108,7 @@ struct OnlineEvent {
         DownloadProgress,
         DownloadDone,
         SourceImportDone,
-        QqPlaylistDone,
+        PlaylistImportDone,
     } kind = SearchDone;
     int generation = 0;
     int index = -1;      // 结果序号
@@ -116,7 +116,7 @@ struct OnlineEvent {
     int percent = -1;    // 下载进度
     int bitDepth = 0;    // 下载完成 FLAC 实际位深
     online::SearchResult search;
-    online::PlaylistResult playlist; // QQ歌单导入结果
+    online::PlaylistResult playlist; // 歌单导入结果
     bool ok = false;
     std::wstring url;    // 试听直链
     std::wstring text;   // 错误/提示/下载完成路径
@@ -2727,62 +2727,55 @@ void JTApp::drawButton(const Button &button)
     }
     if (button.id == ButtonId::Repeat) {
         // 循环模式图标（类似常见播放器底栏的线形图标，不再用文字）：
-        // 列表循环 = 双弧追逐箭头；单曲循环 = 同图标 + 中间「1」；
-        // 随机播放 = 双交叉箭头。点击仍依次切换三档。
+        // 列表循环 = 上箭头向右、下箭头向左的双向回环；
+        // 单曲循环 = 同图标 + 中间「1」；随机播放 = 双交叉箭头。
+        // 点击仍依次切换三档。旧版双弧箭头压在另一段弧上（错位），
+        // 改直角回环，箭头与横线同轴对齐。
         const float cx = (button.rect.left + button.rect.right) * 0.5f;
         const float cy = (button.rect.top + button.rect.bottom) * 0.5f;
-        const float stroke = std::max(1.0f, dip(2.0));
+        const float stroke = std::max(1.0f, dip(1.9));
         const auto mode = m_controller.repeatMode();
         if (mode == AppController::RepeatMode::Shuffle) {
             const float w = dip(11.0), h = dip(6.0);
-            // 上行/下行两条折线在中间交叉，右端各一个箭头
+            // 上行/下行两条折线在中间交叉，右端各一个箭头；
+            // 横线伸进箭头内，避免箭头与线脱节
             const float pts[2][4][2] = {
                 {{cx - w, cy + h}, {cx - w * 0.35f, cy + h},
-                 {cx + w * 0.35f, cy - h}, {cx + w - dip(2.0), cy - h}},
+                 {cx + w * 0.35f, cy - h}, {cx + w - dip(1.0), cy - h}},
                 {{cx - w, cy - h}, {cx - w * 0.35f, cy - h},
-                 {cx + w * 0.35f, cy + h}, {cx + w - dip(2.0), cy + h}}};
+                 {cx + w * 0.35f, cy + h}, {cx + w - dip(1.0), cy + h}}};
             for (const auto &path : pts) {
                 for (int i = 0; i < 3; ++i)
                     drawLine(path[i][0], path[i][1], path[i + 1][0],
                              path[i + 1][1], textColor, stroke);
-                const float tipX = cx + w + dip(1.5);
+                const float tipX = cx + w + dip(2.5);
                 const float tipY = path[3][1];
-                drawLine(tipX, tipY, tipX - dip(4.5), tipY - dip(3.2),
+                drawLine(tipX, tipY, tipX - dip(5.0), tipY - dip(3.6),
                          textColor, stroke);
-                drawLine(tipX, tipY, tipX - dip(4.5), tipY + dip(3.2),
+                drawLine(tipX, tipY, tipX - dip(5.0), tipY + dip(3.6),
                          textColor, stroke);
             }
             return;
         }
-        const float rx = dip(10.0), ry = dip(7.0);
-        constexpr float kPi = 3.14159265358979323846f;
-        // 两段 220° 弧：一段过顶部箭头朝下（右侧），一段过底部箭头朝上（左侧）
-        const float arcs[2][2] = {{160.0f, 380.0f}, {340.0f, 560.0f}};
-        for (const auto &arc : arcs) {
-            constexpr int kSeg = 28;
-            float prevX = 0.0f, prevY = 0.0f;
-            for (int i = 0; i <= kSeg; ++i) {
-                const float deg = arc[0] + (arc[1] - arc[0]) *
-                    static_cast<float>(i) / static_cast<float>(kSeg);
-                const float rad = deg * kPi / 180.0f;
-                const float x = cx + rx * std::cos(rad);
-                const float y = cy + ry * std::sin(rad);
-                if (i > 0)
-                    drawLine(prevX, prevY, x, y, textColor, stroke);
-                prevX = x;
-                prevY = y;
-            }
-            const float rad = arc[1] * kPi / 180.0f;
-            const float tipX = prevX - std::sin(rad) * dip(3.0);
-            const float tipY = prevY + std::cos(rad) * dip(3.0);
-            for (const float side : {-1.0f, 1.0f}) {
-                const float wingX = prevX + std::sin(rad) * dip(1.0) +
-                    std::cos(rad) * side * dip(3.4);
-                const float wingY = prevY - std::cos(rad) * dip(1.0) +
-                    std::sin(rad) * side * dip(3.4);
-                drawLine(tipX, tipY, wingX, wingY, textColor, stroke);
-            }
-        }
+        const float half = stroke * 0.5f;
+        // 上：左侧竖线 + 顶部横线向右，箭头尖与横线同轴
+        drawLine(cx - dip(10.0), cy + dip(2.0), cx - dip(10.0),
+                 cy - dip(6.0) - half, textColor, stroke);
+        drawLine(cx - dip(10.0) - half, cy - dip(6.0), cx + dip(7.0),
+                 cy - dip(6.0), textColor, stroke);
+        drawLine(cx + dip(11.0), cy - dip(6.0), cx + dip(7.0),
+                 cy - dip(9.5), textColor, stroke);
+        drawLine(cx + dip(11.0), cy - dip(6.0), cx + dip(7.0),
+                 cy - dip(2.5), textColor, stroke);
+        // 下：右侧竖线 + 底部横线向左，箭头尖与横线同轴
+        drawLine(cx + dip(10.0), cy - dip(2.0), cx + dip(10.0),
+                 cy + dip(6.0) + half, textColor, stroke);
+        drawLine(cx + dip(10.0) + half, cy + dip(6.0), cx - dip(7.0),
+                 cy + dip(6.0), textColor, stroke);
+        drawLine(cx - dip(11.0), cy + dip(6.0), cx - dip(7.0),
+                 cy + dip(2.5), textColor, stroke);
+        drawLine(cx - dip(11.0), cy + dip(6.0), cx - dip(7.0),
+                 cy + dip(9.5), textColor, stroke);
         if (mode == AppController::RepeatMode::RepeatOne)
             drawText(L"1",
                      D2D1::RectF(cx - dip(8.0), cy - dip(9.0),
@@ -4178,7 +4171,7 @@ std::wstring formatFileSize(unsigned long long bytes)
 } // namespace
 
 namespace {
-// 简单模态输入框（增加子列表 / QQ歌单链接共用）：确定返回 true 并填 out
+// 简单模态输入框（增加子列表 / 歌单链接共用）：确定返回 true 并填 out
 struct PromptState {
     std::wstring label;
     std::wstring value;
@@ -4350,9 +4343,9 @@ std::vector<JTApp::PanelHit> JTApp::buildOverlayHits() const
             y += itemH;
         };
         if (m_contextIsList) {
-            // 列表行右键：增加子列表 / 导入QQ歌单 / 删除列表
+            // 列表行右键：增加子列表 / 导入歌单 / 删除列表
             item(kOverlayAddSubList);
-            item(kOverlayImportQq);
+            item(kOverlayImportPlaylist);
             y += dip(9.0); // 分隔线
             item(kOverlayDeleteList);
         } else {
@@ -4595,7 +4588,7 @@ bool JTApp::overlayMouseDown(float x, float y)
             }
             break;
         }
-        case kOverlayImportQq: {
+        case kOverlayImportPlaylist: {
             const PlaylistModel::Row *r =
                 m_controller.playlist()->rowAt(row);
             std::wstring target = r ? r->category : std::wstring();
@@ -4603,7 +4596,7 @@ bool JTApp::overlayMouseDown(float x, float y)
             if (target == PlaylistModel::localListName())
                 target = PlaylistModel::onlineListName();
             closeOverlay();
-            importQqPlaylist(target);
+            importPlaylist(target);
             break;
         }
         case kOverlayConfirmDelete:
@@ -4666,8 +4659,8 @@ void JTApp::drawOverlay()
             } else if (hit.action == kOverlayAddSubList) {
                 label = L"增加子列表";
                 hint = L"ADD";
-            } else if (hit.action == kOverlayImportQq) {
-                label = L"导入QQ歌单";
+            } else if (hit.action == kOverlayImportPlaylist) {
+                label = L"导入歌单";
                 hint = L"QQ";
             } else if (hit.action == kOverlayDeleteList) {
                 label = L"删除列表";
@@ -6540,11 +6533,11 @@ void JTApp::playOnlineListTrack(int sourceIndex)
     invalidate();
 }
 
-void JTApp::importQqPlaylist(const std::wstring &targetList)
+void JTApp::importPlaylist(const std::wstring &targetList)
 {
     std::wstring link;
-    if (!promptText(m_hwnd, L"导入QQ歌单",
-                    L"粘贴QQ音乐歌单分享链接或歌单ID：", link))
+    if (!promptText(m_hwnd, L"导入歌单",
+                    L"粘贴QQ音乐/网易云/酷我歌单分享链接：", link))
         return;
     if (link.empty()) {
         showNotice(L"链接为空");
@@ -6553,12 +6546,12 @@ void JTApp::importQqPlaylist(const std::wstring &targetList)
     m_importTargetList = targetList.empty()
         ? PlaylistModel::onlineListName()
         : targetList;
-    showNotice(L"正在导入QQ歌单…");
+    showNotice(L"正在导入歌单…");
     const HWND hwnd = m_hwnd;
-    online::fetchQqPlaylistAsync(
+    online::fetchPlaylistAsync(
         link, [hwnd](online::PlaylistResult result) {
             auto *event = new OnlineEvent();
-            event->kind = OnlineEvent::QqPlaylistDone;
+            event->kind = OnlineEvent::PlaylistImportDone;
             event->playlist = std::move(result);
             if (!::PostMessageW(hwnd, kOnlineEventMsg, 0,
                                 reinterpret_cast<LPARAM>(event)))
@@ -6745,17 +6738,19 @@ void JTApp::handleOnlineEvent(void *eventPtr)
     std::unique_ptr<OnlineEvent> event(
         static_cast<OnlineEvent *>(eventPtr));
     switch (event->kind) {
-    case OnlineEvent::QqPlaylistDone: {
+    case OnlineEvent::PlaylistImportDone: {
         if (!event->playlist.ok) {
             showNotice(event->playlist.error.empty()
-                           ? L"QQ歌单导入失败"
+                           ? L"歌单导入失败"
                            : event->playlist.error);
             break;
         }
         std::vector<Track> tracks;
         for (const online::OnlineTrack &ot : event->playlist.tracks) {
             Track t;
-            t.path = L"online://tx/" + ot.songmid;
+            t.path = L"online://" +
+                     std::wstring(ot.platform.begin(), ot.platform.end()) +
+                     L"/" + ot.songmid;
             t.title = ot.name;
             t.artist = ot.singer;
             t.album = ot.albumName;
@@ -6770,7 +6765,7 @@ void JTApp::handleOnlineEvent(void *eventPtr)
         }
         const int added = m_controller.playlist()->addOnlineTracks(
             tracks, m_importTargetList);
-        showNotice(L"QQ歌单「" + event->playlist.name + L"」导入 " +
+        showNotice(L"歌单「" + event->playlist.name + L"」导入 " +
                    std::to_wstring(event->playlist.tracks.size()) +
                    L" 首（新增 " + std::to_wstring(added) + L"）到" +
                    m_importTargetList);
@@ -8344,7 +8339,7 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (m_controller.playlist()->isCategoryRow(row)) {
-            // 列表行右键：增加子列表 / 导入QQ歌单 / 删除列表
+            // 列表行右键：增加子列表 / 导入歌单 / 删除列表
             selectRow(row, false, false, false);
             openContextMenu(row, x, y);
             return 0;

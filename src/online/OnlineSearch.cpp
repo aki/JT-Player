@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
+#include <iterator>
 #include <thread>
 #include <utility>
 
@@ -395,6 +397,85 @@ std::wstring defaultDownloadDir()
     return text::joinPath(text::appDataDir(), L"downloads");
 }
 
+// 酷我 N_MINFO/MINFO: level:ff,bitrate:2000,format:flac,size:34.55Mb;...
+void addKuwoMinfoQualities(OnlineTrack &t, const std::wstring &minfo)
+{
+    std::size_t begin = 0;
+    while (begin < minfo.size()) {
+        const std::size_t end = minfo.find(L';', begin);
+        const std::wstring entry = minfo.substr(
+            begin, end == std::wstring::npos ? std::wstring::npos
+                                             : end - begin);
+        auto field = [&](const wchar_t *key) {
+            const std::wstring needle = std::wstring(key) + L":";
+            const std::size_t at = entry.find(needle);
+            if (at == std::wstring::npos)
+                return std::wstring();
+            const std::size_t from = at + needle.size();
+            const std::size_t to = entry.find(L',', from);
+            return entry.substr(from, to == std::wstring::npos
+                                          ? std::wstring::npos
+                                          : to - from);
+        };
+        const std::wstring format = field(L"format");
+        const std::wstring bitrate = field(L"bitrate");
+        std::wstring size = field(L"size");
+        if (size == L"zpMb")
+            size.clear();
+        if (format == L"mflac" || format == L"mgg")
+            addQuality(t, "flac24bit", size);
+        else if (format == L"flac")
+            addQuality(t, "flac", size);
+        else if (bitrate == L"320")
+            addQuality(t, "320k", size);
+        else if (bitrate == L"128")
+            addQuality(t, "128k", size);
+        if (end == std::wstring::npos)
+            break;
+        begin = end + 1;
+    }
+}
+
+// 网易云一首歌（搜索/歌单/歌曲详情共用，兼容新旧字段名）
+OnlineTrack neteaseTrack(const json::Value &item)
+{
+    OnlineTrack t;
+    t.platform = "wy";
+    t.name = strField(item, L"name");
+    t.songmid = strField(item, L"id");
+    t.singer = joinNames(child(&item, L"ar"));
+    if (t.singer.empty())
+        t.singer = joinNames(child(&item, L"artists"));
+    const json::Value *album = child(&item, L"al");
+    if (!album)
+        album = child(&item, L"album");
+    if (album) {
+        t.albumName = strField(*album, L"name");
+        t.albumId = strField(*album, L"id");
+        t.imgUrl = strField(*album, L"picUrl");
+    }
+    const double dt = numField(item, L"dt");
+    t.intervalSec = int((dt > 0 ? dt : numField(item, L"duration")) / 1000.0);
+    auto quality = [&](const wchar_t *key, const char *type) {
+        const json::Value *q = child(&item, key);
+        if (q && (numField(*q, L"br") > 0 || numField(*q, L"bitrate") > 0))
+            addQuality(t, type, sizeText(numField(*q, L"size")));
+    };
+    quality(L"hr", "flac24bit");
+    quality(L"sq", "flac");
+    quality(L"h", "320k");
+    quality(L"l", "128k");
+    // 旧歌曲详情字段
+    quality(L"hMusic", "320k");
+    quality(L"mMusic", "128k");
+    quality(L"lMusic", "128k");
+    if (t.qualities.empty() && child(&item, L"m"))
+        addQuality(t, "128k", sizeText(numField(*child(&item, L"m"), L"size")));
+    sortQualities(t);
+    buildMusicInfo(t);
+    return t;
+}
+
 } // namespace
 
 std::wstring platformLabel(const std::string &platform)
@@ -438,44 +519,10 @@ SearchResult parseKuwoSearch(const std::string &body, int page)
                 t.imgUrl = L"https://img1.kuwo.cn/star/albumcover/" + pic;
             else
                 t.imgUrl = strField(item, L"hts_MVPIC");
-            // N_MINFO/MINFO: level:ff,bitrate:2000,format:flac,size:34.55Mb;...
-            const std::wstring minfo = strField(item, L"N_MINFO").empty()
-                                           ? strField(item, L"MINFO")
-                                           : strField(item, L"N_MINFO");
-            std::size_t begin = 0;
-            while (begin < minfo.size()) {
-                const std::size_t end = minfo.find(L';', begin);
-                const std::wstring entry = minfo.substr(
-                    begin, end == std::wstring::npos ? std::wstring::npos
-                                                     : end - begin);
-                auto field = [&](const wchar_t *key) {
-                    const std::wstring needle = std::wstring(key) + L":";
-                    const std::size_t at = entry.find(needle);
-                    if (at == std::wstring::npos)
-                        return std::wstring();
-                    const std::size_t from = at + needle.size();
-                    const std::size_t to = entry.find(L',', from);
-                    return entry.substr(from, to == std::wstring::npos
-                                                  ? std::wstring::npos
-                                                  : to - from);
-                };
-                const std::wstring format = field(L"format");
-                const std::wstring bitrate = field(L"bitrate");
-                std::wstring size = field(L"size");
-                if (size == L"zpMb")
-                    size.clear();
-                if (format == L"mflac" || format == L"mgg")
-                    addQuality(t, "flac24bit", size);
-                else if (format == L"flac")
-                    addQuality(t, "flac", size);
-                else if (bitrate == L"320")
-                    addQuality(t, "320k", size);
-                else if (bitrate == L"128")
-                    addQuality(t, "128k", size);
-                if (end == std::wstring::npos)
-                    break;
-                begin = end + 1;
-            }
+            addKuwoMinfoQualities(
+                t, strField(item, L"N_MINFO").empty()
+                       ? strField(item, L"MINFO")
+                       : strField(item, L"N_MINFO"));
             if (t.name.empty() || t.songmid.empty())
                 continue;
             sortQualities(t);
@@ -501,40 +548,9 @@ SearchResult parseNeteaseSearch(const std::string &body, int page)
     const json::Value *songs = child(res, L"songs");
     if (songs) {
         for (const json::Value &item : songs->asArray()) {
-            OnlineTrack t;
-            t.platform = "wy";
-            t.name = strField(item, L"name");
-            t.songmid = strField(item, L"id");
-            t.singer = joinNames(child(&item, L"ar"));
-            if (t.singer.empty())
-                t.singer = joinNames(child(&item, L"artists"));
-            const json::Value *album = child(&item, L"al");
-            if (!album)
-                album = child(&item, L"album");
-            if (album) {
-                t.albumName = strField(*album, L"name");
-                t.albumId = strField(*album, L"id");
-                t.imgUrl = strField(*album, L"picUrl");
-            }
-            const double dt = numField(item, L"dt");
-            t.intervalSec = int((dt > 0 ? dt : numField(item, L"duration")) /
-                                1000.0);
-            auto quality = [&](const wchar_t *key, const char *type) {
-                const json::Value *q = child(&item, key);
-                if (q && numField(*q, L"br") > 0)
-                    addQuality(t, type, sizeText(numField(*q, L"size")));
-            };
-            quality(L"hr", "flac24bit");
-            quality(L"sq", "flac");
-            quality(L"h", "320k");
-            quality(L"l", "128k");
-            if (t.qualities.empty() && child(&item, L"m"))
-                addQuality(t, "128k", sizeText(numField(*child(&item, L"m"),
-                                                        L"size")));
+            OnlineTrack t = neteaseTrack(item);
             if (t.name.empty() || t.songmid.empty())
                 continue;
-            sortQualities(t);
-            buildMusicInfo(t);
             result.tracks.push_back(std::move(t));
         }
     }
@@ -1012,45 +1028,367 @@ PlaylistResult parseQqPlaylist(const std::string &body)
     return result;
 }
 
-void fetchQqPlaylistAsync(const std::wstring &link,
-                          std::function<void(PlaylistResult)> callback)
+PlaylistRef parsePlaylistLink(const std::wstring &link)
+{
+    PlaylistRef ref;
+    const std::wstring s = text::trim(link);
+    const std::wstring lower = text::toLowerAscii(s);
+    auto digitsAfter = [&](const std::wstring &key) -> std::wstring {
+        const size_t pos = lower.find(key);
+        if (pos == std::wstring::npos)
+            return std::wstring();
+        size_t i = pos + key.size();
+        std::wstring id;
+        while (i < s.size() && s[i] >= L'0' && s[i] <= L'9')
+            id.push_back(s[i++]);
+        return id.size() >= 4 ? id : std::wstring();
+    };
+    auto firstId = [&](std::initializer_list<const wchar_t *> keys) {
+        for (const wchar_t *key : keys) {
+            const std::wstring id = digitsAfter(key);
+            if (!id.empty())
+                return id;
+        }
+        return std::wstring();
+    };
+    if (lower.find(L"163.com") != std::wstring::npos ||
+        lower.find(L"163cn.tv") != std::wstring::npos) {
+        ref.platform = "wy";
+        ref.id = firstId({L"playlist?id=", L"playlist/", L"id="});
+        return ref;
+    }
+    if (lower.find(L"kuwo.cn") != std::wstring::npos) {
+        ref.platform = "kw";
+        ref.id = firstId(
+            {L"playlist_detail/", L"playlist/", L"pid=", L"id="});
+        return ref;
+    }
+    if (lower.find(L"qq.com") != std::wstring::npos) {
+        ref.platform = "tx";
+        ref.id = extractQqPlaylistId(s);
+        return ref;
+    }
+    if (allDigits(s) && s.size() >= 5) {
+        // 纯数字 ID 没法分平台，按旧行为当 QQ
+        ref.platform = "tx";
+        ref.id = s;
+    }
+    return ref;
+}
+
+PlaylistResult parseNeteasePlaylist(const std::string &body)
+{
+    PlaylistResult result;
+    const auto doc = json::parse(body);
+    const json::Value *pl = doc ? child(&*doc, L"playlist") : nullptr;
+    if (!pl && doc)
+        pl = child(&*doc, L"result"); // 旧 api/playlist/detail 形状
+    if (!pl) {
+        result.error = L"网易云歌单解析失败，检查链接是否公开歌单";
+        return result;
+    }
+    result.name = strField(*pl, L"name");
+    const json::Value *trackIds = child(pl, L"trackIds");
+    if (trackIds) {
+        for (const json::Value &item : trackIds->asArray()) {
+            const std::wstring id = strField(item, L"id");
+            if (!id.empty())
+                result.allTrackIds.push_back(id);
+        }
+    }
+    result.total = int(numField(*pl, L"trackCount"));
+    if (result.total == 0)
+        result.total = int(result.allTrackIds.size());
+    const json::Value *tracks = child(pl, L"tracks");
+    if (tracks) {
+        for (const json::Value &item : tracks->asArray()) {
+            OnlineTrack t = neteaseTrack(item);
+            if (t.name.empty() || t.songmid.empty())
+                continue;
+            result.tracks.push_back(std::move(t));
+        }
+    }
+    if (result.tracks.empty() && result.allTrackIds.empty()) {
+        result.error = L"网易云歌单里没有可导入的歌曲";
+        return result;
+    }
+    result.ok = true;
+    return result;
+}
+
+std::vector<OnlineTrack> parseNeteaseSongDetail(const std::string &body)
+{
+    std::vector<OnlineTrack> tracks;
+    const auto doc = json::parse(body);
+    const json::Value *songs = doc ? child(&*doc, L"songs") : nullptr;
+    if (songs) {
+        for (const json::Value &item : songs->asArray()) {
+            OnlineTrack t = neteaseTrack(item);
+            if (t.name.empty() || t.songmid.empty())
+                continue;
+            tracks.push_back(std::move(t));
+        }
+    }
+    return tracks;
+}
+
+PlaylistResult parseKuwoPlaylist(const std::string &body)
+{
+    PlaylistResult result;
+    const auto doc = json::parse(body);
+    if (!doc) {
+        result.error = L"酷我歌单解析失败，检查链接是否公开歌单";
+        return result;
+    }
+    // 两种形状：nplserver {title,total,musiclist:[...]} /
+    // playListInfo {data:{name,total,musicList:[...]}}
+    const json::Value *data = child(&*doc, L"data");
+    const json::Value &root = data ? *data : *doc;
+    result.name = strField(root, L"name");
+    if (result.name.empty())
+        result.name = strField(root, L"title");
+    result.total = int(numField(root, L"total"));
+    const json::Value *list = child(&root, L"musicList");
+    if (!list)
+        list = child(&root, L"musiclist");
+    if (list) {
+        for (const json::Value &item : list->asArray()) {
+            OnlineTrack t;
+            t.platform = "kw";
+            t.name = strField(item, L"name");
+            t.songmid = strField(item, L"rid");
+            if (t.songmid.empty())
+                t.songmid = strField(item, L"id");
+            const std::size_t pos = t.songmid.rfind(L'_');
+            if (pos != std::wstring::npos)
+                t.songmid = t.songmid.substr(pos + 1);
+            t.singer = strField(item, L"artist");
+            t.albumName = strField(item, L"album");
+            t.albumId = strField(item, L"albumid");
+            if (t.albumId.empty())
+                t.albumId = strField(item, L"albumId");
+            const double dur = numField(item, L"duration");
+            t.intervalSec = int(dur > 10000 ? dur / 1000.0 : dur);
+            t.imgUrl = strField(item, L"pic");
+            if (t.imgUrl.empty())
+                t.imgUrl = strField(item, L"albumpic");
+            if (t.imgUrl.rfind(L"http://", 0) == 0)
+                t.imgUrl = L"https://" + t.imgUrl.substr(7);
+            addKuwoMinfoQualities(
+                t, strField(item, L"N_MINFO").empty()
+                       ? strField(item, L"MINFO")
+                       : strField(item, L"N_MINFO"));
+            if (t.qualities.empty()) {
+                // formats 形如 MP3H|MP3|FLAC（大小写不一）
+                const std::wstring formats =
+                    text::toLowerAscii(strField(item, L"formats"));
+                if (formats.find(L"flac") != std::wstring::npos)
+                    addQuality(t, "flac", std::wstring());
+                if (formats.find(L"mp3h") != std::wstring::npos ||
+                    formats.find(L"320") != std::wstring::npos)
+                    addQuality(t, "320k", std::wstring());
+                if (formats.find(L"mp3") != std::wstring::npos)
+                    addQuality(t, "128k", std::wstring());
+            }
+            if (t.name.empty() || t.songmid.empty() || !allDigits(t.songmid))
+                continue;
+            sortQualities(t);
+            buildMusicInfo(t);
+            result.tracks.push_back(std::move(t));
+        }
+    }
+    if (result.tracks.empty()) {
+        result.error = L"酷我歌单里没有可导入的歌曲";
+        return result;
+    }
+    result.ok = true;
+    return result;
+}
+
+namespace {
+
+// 分享短链兜底：抓页面（WinHTTP 跟随重定向）再按平台提取 ID
+std::wstring playlistIdFromPage(const std::wstring &link,
+                                const std::string &platform,
+                                const std::wstring &referer)
+{
+    const HttpResponse page = httpRequest(text::trim(link), L"GET",
+                                          std::string(), referer,
+                                          8u << 20, nullptr);
+    if (!page.ok)
+        return std::wstring();
+    const std::wstring body =
+        text::utf8ToWide(std::string(page.body.begin(), page.body.end()));
+    if (platform == "tx")
+        return extractQqPlaylistId(body);
+    // 页面里找 playlist?id= / pid= 等，复用链接识别（拼上域名标记）
+    const std::wstring marked =
+        (platform == "wy" ? std::wstring(L"163.com ") : std::wstring(L"kuwo.cn ")) +
+        body;
+    return parsePlaylistLink(marked).id;
+}
+
+PlaylistResult fetchQqPlaylistSync(const std::wstring &link,
+                                   std::wstring id)
+{
+    PlaylistResult result;
+    if (id.empty())
+        id = playlistIdFromPage(link, "tx", L"https://y.qq.com/");
+    if (id.empty()) {
+        result.error = L"没认出QQ歌单链接，粘贴歌单分享链接";
+        return result;
+    }
+    const HttpResponse resp = httpRequest(
+        L"https://c.y.qq.com/qzone/fcg-bin/"
+        L"fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0"
+        L"&disstid=" +
+            id + L"&format=json",
+        L"GET", std::string(), L"https://y.qq.com/", 16u << 20, nullptr);
+    if (!resp.ok) {
+        result.error = L"QQ歌单拉取失败：" +
+                       (resp.error.empty() ? L"网络错误" : resp.error);
+    } else {
+        result = parseQqPlaylist(
+            std::string(resp.body.begin(), resp.body.end()));
+    }
+    return result;
+}
+
+PlaylistResult fetchNeteasePlaylistSync(const std::wstring &link,
+                                        std::wstring id)
+{
+    PlaylistResult result;
+    if (id.empty())
+        id = playlistIdFromPage(link, "wy", L"https://music.163.com/");
+    if (id.empty()) {
+        result.error = L"没认出网易云歌单链接，粘贴歌单分享链接";
+        return result;
+    }
+    const HttpResponse resp = httpRequest(
+        L"https://music.163.com/api/v6/playlist/detail?id=" + id, L"GET",
+        std::string(), L"https://music.163.com/", 16u << 20, nullptr);
+    if (!resp.ok) {
+        result.error = L"网易云歌单拉取失败：" +
+                       (resp.error.empty() ? L"网络错误" : resp.error);
+        return result;
+    }
+    result = parseNeteasePlaylist(
+        std::string(resp.body.begin(), resp.body.end()));
+    if (!result.ok ||
+        result.allTrackIds.size() <= result.tracks.size())
+        return result;
+    // tracks 被接口截断：按 trackIds 分批拉歌曲详情补全（上限 5000 首）
+    std::vector<OnlineTrack> full;
+    const std::size_t totalIds =
+        std::min<std::size_t>(result.allTrackIds.size(), 5000);
+    for (std::size_t begin = 0; begin < totalIds; begin += 200) {
+        std::wstring ids = L"[";
+        const std::size_t end = std::min(begin + 200, totalIds);
+        for (std::size_t i = begin; i < end; ++i) {
+            if (i > begin)
+                ids += L",";
+            ids += result.allTrackIds[i];
+        }
+        ids += L"]";
+        const HttpResponse detail = httpRequest(
+            L"https://music.163.com/api/song/detail/?ids=" + urlEncode(ids),
+            L"GET", std::string(), L"https://music.163.com/", 16u << 20,
+            nullptr);
+        if (!detail.ok)
+            break;
+        std::vector<OnlineTrack> batch = parseNeteaseSongDetail(
+            std::string(detail.body.begin(), detail.body.end()));
+        if (batch.empty())
+            break;
+        full.insert(full.end(), std::make_move_iterator(batch.begin()),
+                    std::make_move_iterator(batch.end()));
+    }
+    if (full.size() > result.tracks.size())
+        result.tracks = std::move(full);
+    return result;
+}
+
+PlaylistResult fetchKuwoPlaylistSync(const std::wstring &link,
+                                     std::wstring id)
+{
+    PlaylistResult result;
+    if (id.empty())
+        id = playlistIdFromPage(link, "kw", L"https://www.kuwo.cn/");
+    if (id.empty()) {
+        result.error = L"没认出酷我歌单链接，粘贴歌单分享链接";
+        return result;
+    }
+    // nplserver 分页拉（每页 1000，上限 10 页）
+    for (int pn = 0; pn < 10; ++pn) {
+        const HttpResponse resp = httpRequest(
+            L"http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=" + id +
+                L"&pn=" + std::to_wstring(pn) +
+                L"&rn=1000&encode=utf8&keyset=pl2012&identity=kuwo"
+                L"&pcmp4=1&vipver=MUSIC_9.1.1.2_BCS2&newver=1",
+            L"GET", std::string(), L"https://www.kuwo.cn/", 16u << 20,
+            nullptr);
+        if (!resp.ok)
+            break;
+        PlaylistResult page = parseKuwoPlaylist(
+            std::string(resp.body.begin(), resp.body.end()));
+        if (!page.ok)
+            break;
+        if (result.name.empty())
+            result.name = page.name;
+        result.total = page.total;
+        const std::size_t got = page.tracks.size();
+        result.tracks.insert(
+            result.tracks.end(),
+            std::make_move_iterator(page.tracks.begin()),
+            std::make_move_iterator(page.tracks.end()));
+        if (got == 0 ||
+            (result.total > 0 &&
+             int(result.tracks.size()) >= result.total))
+            break;
+    }
+    if (!result.tracks.empty()) {
+        result.ok = true;
+        return result;
+    }
+    // 兜底：网页版 playListInfo
+    const HttpResponse resp = httpRequest(
+        L"https://www.kuwo.cn/api/www/playlist/playListInfo?pid=" + id +
+            L"&pn=1&rn=1000&httpsStatus=1",
+        L"GET", std::string(), L"https://www.kuwo.cn/", 16u << 20, nullptr);
+    if (resp.ok)
+        result = parseKuwoPlaylist(
+            std::string(resp.body.begin(), resp.body.end()));
+    if (!result.ok && result.error.empty())
+        result.error = L"酷我歌单拉取失败，检查链接是否公开歌单";
+    return result;
+}
+
+} // namespace
+
+void fetchPlaylistAsync(const std::wstring &link,
+                        std::function<void(PlaylistResult)> callback)
 {
     std::thread([link, callback = std::move(callback)] {
         PlaylistResult result;
-        std::wstring id = extractQqPlaylistId(link);
-        if (id.empty() && (link.find(L"qq.com") != std::wstring::npos)) {
-            // 分享短链：抓页面找 disstid
-            const HttpResponse page = httpRequest(
-                text::trim(link), L"GET", std::string(),
-                L"https://y.qq.com/", 8u << 20, nullptr);
-            if (page.ok) {
-                const std::wstring body = text::utf8ToWide(
-                    std::string(page.body.begin(), page.body.end()));
-                id = extractQqPlaylistId(body);
-            }
-        }
-        if (id.empty()) {
-            result.error = L"没认出QQ歌单链接，粘贴歌单分享链接或ID";
-            if (callback)
-                callback(std::move(result));
-            return;
-        }
-        const HttpResponse resp = httpRequest(
-            L"https://c.y.qq.com/qzone/fcg-bin/"
-            L"fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0"
-            L"&disstid=" +
-                id + L"&format=json",
-            L"GET", std::string(), L"https://y.qq.com/", 16u << 20, nullptr);
-        if (!resp.ok) {
-            result.error = L"QQ歌单拉取失败：" +
-                           (resp.error.empty() ? L"网络错误" : resp.error);
-        } else {
-            result = parseQqPlaylist(
-                std::string(resp.body.begin(), resp.body.end()));
-        }
+        const PlaylistRef ref = parsePlaylistLink(link);
+        if (ref.platform == "tx")
+            result = fetchQqPlaylistSync(link, ref.id);
+        else if (ref.platform == "wy")
+            result = fetchNeteasePlaylistSync(link, ref.id);
+        else if (ref.platform == "kw")
+            result = fetchKuwoPlaylistSync(link, ref.id);
+        else
+            result.error =
+                L"没认出歌单链接，粘贴QQ音乐/网易云/酷我歌单分享链接";
         if (callback)
             callback(std::move(result));
     }).detach();
+}
+
+void fetchQqPlaylistAsync(const std::wstring &link,
+                          std::function<void(PlaylistResult)> callback)
+{
+    fetchPlaylistAsync(link, std::move(callback));
 }
 
 void fetchBytesAsync(const std::wstring &url, std::size_t maxBytes,

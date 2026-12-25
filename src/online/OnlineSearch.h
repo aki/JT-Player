@@ -61,17 +61,34 @@ SearchResult parseSearch(const std::string &platform, const std::string &body,
 std::vector<std::string> qualityFallbackChain(const OnlineTrack &track,
                                               const std::string &requested);
 
-// QQ 歌单导入：链接/ID -> 歌单名 + 曲目（进在线列表，双击取链播放）
+// 歌单导入（QQ音乐/网易云/酷我）：链接 -> 歌单名 + 曲目
+// （进在线列表，双击取链播放）。按链接域名识别平台。
 struct PlaylistResult {
     bool ok = false;
     std::wstring name;
     std::vector<OnlineTrack> tracks;
     std::wstring error;
+    int total = 0; // 歌单总首数（接口给出时，分页/补全用）
+    // 网易云 trackIds 全量（tracks 可能被接口截断，拉取时按此补全）
+    std::vector<std::wstring> allTrackIds;
 };
+struct PlaylistRef {
+    std::string platform; // tx / wy / kw，空 = 没认出
+    std::wstring id;      // 歌单 ID，短链可能为空（拉取时抓页面兜底）
+};
+// 识别歌单链接（纯逻辑）：qq.com -> tx、163.com -> wy、kuwo.cn -> kw；
+// 纯数字 ID 按 QQ（旧行为）。没认出 platform 为空。
+PlaylistRef parsePlaylistLink(const std::wstring &link);
 // 从 QQ 歌单链接提取 disstid（纯逻辑）：支持 y.qq.com/.../playlist/<id>、
 // disstid=<id>、id=<id>、纯数字 ID；提取不到返回空（短链走页面兜底）。
 std::wstring extractQqPlaylistId(const std::wstring &link);
 PlaylistResult parseQqPlaylist(const std::string &body);
+PlaylistResult parseNeteasePlaylist(const std::string &body);
+std::vector<OnlineTrack> parseNeteaseSongDetail(const std::string &body);
+PlaylistResult parseKuwoPlaylist(const std::string &body);
+// 按链接平台分发拉取（QQ/网易云/酷我），回调在工作线程触发。
+void fetchPlaylistAsync(const std::wstring &link,
+                        std::function<void(PlaylistResult)> callback);
 void fetchQqPlaylistAsync(const std::wstring &link,
                           std::function<void(PlaylistResult)> callback);
 

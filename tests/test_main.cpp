@@ -733,6 +733,65 @@ void testOnlineSearch()
     CHECK(qqPl.tracks[0].strMediaMid == L"media123");
     CHECK(qqPl.tracks[0].singer == L"周杰伦");
     CHECK(!qqPl.tracks[0].musicInfoJson.empty());
+    // 歌单导入多平台：链接识别（QQ/网易云/酷我）
+    auto refTx = online::parsePlaylistLink(
+        L"https://i2.y.qq.com/n3/other/pages/details/playlist.html?id=9827386125");
+    CHECK(refTx.platform == "tx" && refTx.id == L"9827386125");
+    auto refWy = online::parsePlaylistLink(
+        L"https://music.163.com/#/playlist?id=3778678");
+    CHECK(refWy.platform == "wy" && refWy.id == L"3778678");
+    auto refWy2 = online::parsePlaylistLink(
+        L"https://music.163.com/playlist?id=123456789&userid=1");
+    CHECK(refWy2.platform == "wy" && refWy2.id == L"123456789");
+    auto refKw = online::parsePlaylistLink(
+        L"https://www.kuwo.cn/playlist_detail/910553346");
+    CHECK(refKw.platform == "kw" && refKw.id == L"910553346");
+    auto refKw2 = online::parsePlaylistLink(
+        L"https://m.kuwo.cn/yinyue/playlist?pid=12345678");
+    CHECK(refKw2.platform == "kw" && refKw2.id == L"12345678");
+    CHECK(online::parsePlaylistLink(L"https://example.com/x").platform.empty());
+    CHECK(online::parsePlaylistLink(L"7256912605").platform == "tx");
+    // 网易云歌单解析（v6 形状，tracks 截断时 allTrackIds 全量）
+    const std::string wyPlBody =
+        "{\"code\":200,\"playlist\":{\"name\":\"热歌榜\",\"trackCount\":2,"
+        "\"trackIds\":[{\"id\":111},{\"id\":222}],\"tracks\":["
+        "{\"name\":\"晴天\",\"id\":111,\"dt\":269000,"
+        "\"ar\":[{\"name\":\"周杰伦\"}],"
+        "\"al\":{\"name\":\"叶惠美\",\"id\":555,\"picUrl\":\"https://p/x.jpg\"},"
+        "\"sq\":{\"br\":999000,\"size\":30000000},"
+        "\"h\":{\"br\":320000,\"size\":10000000}}]}}";
+    auto wyPl = online::parseNeteasePlaylist(wyPlBody);
+    CHECK(wyPl.ok && wyPl.name == L"热歌榜");
+    CHECK(wyPl.tracks.size() == 1 && wyPl.allTrackIds.size() == 2);
+    CHECK(wyPl.tracks[0].platform == "wy");
+    CHECK(wyPl.tracks[0].songmid == L"111");
+    CHECK(wyPl.tracks[0].singer == L"周杰伦");
+    CHECK(wyPl.tracks[0].intervalSec == 269);
+    CHECK(wyPl.tracks[0].qualities.size() == 2);
+    auto wyDetail = online::parseNeteaseSongDetail(
+        "{\"songs\":[{\"name\":\"稻香\",\"id\":222,\"duration\":223000,"
+        "\"artists\":[{\"name\":\"周杰伦\"}],"
+        "\"album\":{\"name\":\"魔杰座\",\"id\":666}}]}");
+    CHECK(wyDetail.size() == 1 && wyDetail[0].songmid == L"222");
+    CHECK(wyDetail[0].albumName == L"魔杰座");
+    // 酷我歌单解析（nplserver 与 playListInfo 两种形状）
+    auto kwPl = online::parseKuwoPlaylist(
+        "{\"title\":\"酷我歌单\",\"total\":1,\"musiclist\":["
+        "{\"id\":\"MUSIC_12345\",\"name\":\"晴天\",\"artist\":\"周杰伦\","
+        "\"album\":\"叶惠美\",\"albumid\":555,\"duration\":269,"
+        "\"formats\":\"MP3H|MP3|FLAC\"}]}");
+    CHECK(kwPl.ok && kwPl.name == L"酷我歌单" && kwPl.total == 1);
+    CHECK(kwPl.tracks.size() == 1 && kwPl.tracks[0].platform == "kw");
+    CHECK(kwPl.tracks[0].songmid == L"12345");
+    CHECK(kwPl.tracks[0].qualities.size() == 3);
+    auto kwPl2 = online::parseKuwoPlaylist(
+        "{\"code\":200,\"data\":{\"name\":\"网页歌单\",\"total\":1,"
+        "\"musicList\":[{\"rid\":67890,\"name\":\"稻香\","
+        "\"artist\":\"周杰伦\",\"album\":\"魔杰座\",\"albumid\":666,"
+        "\"duration\":223,\"pic\":\"http://img.kuwo.cn/x.jpg\"}]}}");
+    CHECK(kwPl2.ok && kwPl2.tracks.size() == 1);
+    CHECK(kwPl2.tracks[0].songmid == L"67890");
+    CHECK(kwPl2.tracks[0].imgUrl == L"https://img.kuwo.cn/x.jpg");
     CHECK(txbr.ok && txbr.tracks.size() == 1);
     CHECK(txbr.tracks[0].singer == L"周杰伦");
     CHECK(online::sanitizeFileName(L"a/b:c") == L"a_b_c");
