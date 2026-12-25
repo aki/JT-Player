@@ -3860,12 +3860,15 @@ void JTApp::onPaint()
                         D2D1::RectF(0.0f, 0.0f, size.width, size.height),
                         &full)) &&
                     SUCCEEDED(m_d2dFactory->CreateRectangleGeometry(
-                        // 剪裁孔与 EDIT 整数像素矩形严丝合缝：
-                        // 外扩 1px 会在输入框四周留一圈面板底色线
-                        D2D1::RectF(std::floor(edit.left),
-                                    std::floor(edit.top),
-                                    std::ceil(edit.right),
-                                    std::ceil(edit.bottom)),
+                        // 剪裁孔与 EDIT 窗口整数矩形完全一致（四边
+                        // lround 同 MoveWindow）：floor/ceil 会在
+                        // 小数坐标时上下各留 1px 抗锯齿混合线，
+                        // EDIT 窗口盖不住，就是漏光断续亮线。
+                        D2D1::RectF(
+                            static_cast<float>(std::lround(edit.left)),
+                            static_cast<float>(std::lround(edit.top)),
+                            static_cast<float>(std::lround(edit.right)),
+                            static_cast<float>(std::lround(edit.bottom))),
                         &hole)) &&
                     SUCCEEDED(m_d2dFactory->CreatePathGeometry(&combined))) {
                     Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
