@@ -949,7 +949,11 @@ HttpResponse httpPerform(const HttpRequest &req)
 // QuickJS 会话：一个音源脚本的一次运行（导入校验或一次取链）
 // ---------------------------------------------------------------------------
 
-struct JsSession {
+// shared_ptr 所有权：HTTP 工作线程持有会话引用，会话活到线程结束；
+// 取链线程超时/先 settle 时直接返回，不再等 HTTP 线程，也不会
+// 出现线程触碰已销毁 session 的 use-after-free（多音源逐个尝试时
+// 前一个源的慢请求最容易踩中）。
+struct JsSession : std::enable_shared_from_this<JsSession> {
     JSRuntime *rt = nullptr;
     JSContext *ctx = nullptr;
     JSValue handler = JS_UNDEFINED; // lx.on('request') 注册的函数
@@ -970,12 +974,8 @@ struct JsSession {
 
     ~JsSession()
     {
-        // HTTP 工作线程持有裸 session 指针并在完成后 enqueue 回调：
-        // 必须等它们全部结束才能释放 ctx/rt，否则试听取链超时或
-        // Promise 先 settle 时线程会触碰已销毁的 session（崩溃）。
-        // nativeHttp 已把超时钳到会话剩余时间，等待有界。
-        while (pendingHttp.load() > 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // HTTP 工作线程持有 shared_ptr，本析构只在最后一个线程
+        // 结束后运行，ctx/rt 释放时不会再有线程触碰会话。
         if (ctx) {
             for (auto &cb : queue)
                 JS_FreeValue(ctx, cb.fn);
@@ -1214,7 +1214,7 @@ JSValue nativeHttp(JSContext *ctx, JSValueConst, int argc,
     req.timeoutMs = int(timeout);
     JSValue callback = JS_DupValue(ctx, argv[5]);
     session->pendingHttp++;
-    std::thread([session, req, callback]() {
+    std::thread([session = session->shared_from_this(), req, callback]() {
         HttpResponse resp = httpPerform(req);
         std::vector<std::string> args;
         if (!resp.ok) {
@@ -1641,7 +1641,8 @@ bool resolveWithSource(const SourceInfo &info, const std::string &scriptUtf8,
                        const std::string &musicInfoJson, int timeoutMs,
                        std::wstring &url, std::string &error)
 {
-    JsSession session;
+    auto sessionPtr = std::make_shared<JsSession>();
+    JsSession &session = *sessionPtr;
     if (!startSession(session, info, scriptUtf8, timeoutMs, error))
         return false;
     // 平台过滤：inited 声明了平台且不含目标平台则跳过
@@ -1837,7 +1838,8 @@ bool SourceEngine::importSource(const std::wstring &path,
     SourceInfo info = parseScriptHeader(path, script);
     // 沙箱试运行校验：能注册 handler 并 inited 才算有效音源
     {
-        JsSession session;
+        auto sessionPtr = std::make_shared<JsSession>();
+        JsSession &session = *sessionPtr;
         std::string sessionError;
         if (!startSession(session, info, script, 10000, sessionError)) {
             if (error)
@@ -1848,16 +1850,20 @@ bool SourceEngine::importSource(const std::wstring &path,
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        bool replaced = false;
         for (auto &existing : m_sources) {
             if (existing.path == path) {
                 info.enabled = existing.enabled;
                 existing = info;
-                notifyChanged();
-                return true;
+                replaced = true;
+                break;
             }
         }
-        m_sources.push_back(info);
+        if (!replaced)
+            m_sources.push_back(info);
     }
+    // notifyChanged 内部再锁 m_mutex：必须在锁外调用，
+    // 否则重复导入同一音源（多选含重复/再次导入）直接死锁卡窗
     notifyChanged();
     return true;
 }
@@ -1911,6 +1917,8 @@ ResolveResult SourceEngine::resolveMusicUrlSync(
     const std::string &source, const std::string &quality,
     const std::string &musicInfoJson, int timeoutMs)
 {
+    // 串行取链：并发调用（试听+下载/连点）排队，不同时跑多会话
+    std::lock_guard<std::mutex> resolveLock(m_resolveMutex);
     ResolveResult result;
     const std::vector<SourceInfo> snapshot = sources();
     std::vector<SourceInfo> enabled;
