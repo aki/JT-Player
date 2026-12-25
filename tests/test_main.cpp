@@ -473,6 +473,9 @@ void testSourceEngine()
     CHECK(engine.importSource(badPath, &error));
     CHECK(engine.importSource(goodPath, &error));
     CHECK(engine.sources().size() == 2);
+    // 重复导入同路径：替换原条目不新增，也不能死锁卡住
+    CHECK(engine.importSource(goodPath, &error));
+    CHECK(engine.sources().size() == 2);
     CHECK(engine.sources()[1].name == L"测试音源");
     CHECK(engine.sources()[1].version == L"1.2");
     CHECK(engine.sources()[1].platforms.size() == 2);
