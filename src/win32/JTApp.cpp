@@ -4093,7 +4093,7 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
     return nullptr;
 }
 
-int JTApp::stickyRootRow(float *outTop) const
+int JTApp::stickyRootRow(float *outTop)
 {
     if (catModeActive() || m_listScrollY <= 0.0)
         return -1;

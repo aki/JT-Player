@@ -372,7 +372,7 @@ private:
     int listRowAt(float x, float y);
     // 根列表浮空（吸顶）：滚动后当前根列表行浮在列表顶部，
     // 返回其行号（-1 无），outTop 为浮空行顶 Y（下一根列表顶上来时被推）
-    int stickyRootRow(float *outTop = nullptr) const;
+    int stickyRootRow(float *outTop = nullptr);
     void activateButton(ButtonId id);
     void selectRow(int row, bool ctrl, bool shift, bool ensureVisible = true);
     void ensureRowVisible(int row);
