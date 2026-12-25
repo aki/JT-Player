@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -11,7 +12,9 @@
 #include "playlist/Track.h"
 
 // 播放列表模型：增删、文件夹递归扫描、搜索过滤、拖拽排序、JSON 持久化。
-// 内部保存全部曲目（source 索引），搜索时 row 是过滤后的可见索引；
+// 列表为树状：一级分类行（+/- 展开/收起）+ 分类下曲目行；
+// 分类来自导入文件夹名/歌单文件名，散文件按父文件夹名归类。
+// 内部保存全部曲目（source 索引），row 是树状可见行索引（含分类行）；
 // currentIndex 始终指 source 索引，currentRow 是它在当前过滤下的可见行
 // （-1 不可见）。逻辑与 Qt 版 PlaylistModel 一一对应，去掉
 // QAbstractListModel，信号改为 Events 回调。
@@ -47,7 +50,15 @@ public:
         m_events = std::move(events);
     }
 
-    int count() const { return int(m_visible.size()); }      // 过滤后可见数
+    // 树状可见行：分类行 sourceIndex=-1，曲目行指向 source 索引
+    struct Row {
+        bool isCategory = false;
+        int sourceIndex = -1;
+        std::wstring category;
+        int trackCount = 0;   // 分类行：该分类（过滤后）曲目数
+        bool expanded = true; // 分类行：是否展开（搜索时强制展开）
+    };
+    int count() const { return int(m_rows.size()); } // 树状可见行数（含分类行）
     int totalCount() const { return int(m_tracks.size()); }  // 全部曲目数
     int currentIndex() const { return m_current; }
     int currentRow() const;
@@ -56,6 +67,20 @@ public:
     const std::vector<Track> &tracks() const { return m_tracks; }
     // 可见行 -> source 索引表（UI 绘制可直接遍历）
     const std::vector<int> &visibleIndices() const { return m_visible; }
+    const std::vector<Row> &rows() const { return m_rows; }
+    const Row *rowAt(int row) const
+    {
+        return row >= 0 && row < int(m_rows.size()) ? &m_rows[size_t(row)]
+                                                    : nullptr;
+    }
+    bool isCategoryRow(int row) const
+    {
+        const Row *r = rowAt(row);
+        return r && r->isCategory;
+    }
+    int firstTrackRow() const; // 第一条曲目行，-1 无
+    // 点分类行 +/-：展开/收起该分类（搜索过滤时强制展开，不切换）
+    bool toggleCategoryAtRow(int row);
     Track trackAt(int sourceIndex) const;
     int sourceIndexAtRow(int row) const;
 
@@ -66,9 +91,12 @@ public:
     void setCurrentIndex(int sourceIndex);
     void setFilter(const std::wstring &filter);
 
-    // 添加文件（去重：同路径已存在则跳过；不支持的扩展名跳过），返回新增数
-    int addPaths(const std::vector<std::wstring> &paths);
-    // 文件夹递归扫描支持的音频文件并添加，返回新增数
+    // 添加文件（去重：同路径已存在则跳过；不支持的扩展名跳过），返回新增数。
+    // .m3u/.m3u8/.pls 按歌单导入，分类=歌单文件名，相对路径按歌单所在目录解析；
+    // category 非空时新曲目归入该分类，已有曲目改归该分类（导入歌单/文件夹用）。
+    int addPaths(const std::vector<std::wstring> &paths,
+                 const std::wstring &category = L"");
+    // 文件夹递归扫描支持的音频文件并添加，分类=文件夹名，返回新增数
     int addFolderPath(const std::wstring &dirPath);
 
     // 按可见行删除（多选删除）；删除当前曲时 currentIndex 置 -1
@@ -99,9 +127,13 @@ private:
     };
 
     void rebuildVisible();
+    int addPathsInternal(const std::vector<std::wstring> &paths,
+                         const std::wstring &category, int depth);
+    static std::wstring categoryForPath(const std::wstring &path);
+    static Track makeTrack(const std::wstring &path,
+                           const std::wstring &category);
     void queueTagScan(const std::vector<std::wstring> &paths);
     bool matches(const Track &t) const;
-    static Track makeTrack(const std::wstring &path);
 
     void fireCount() const { if (m_events.onCountChanged) m_events.onCountChanged(); }
     void fireCurrent() const { if (m_events.onCurrentChanged) m_events.onCurrentChanged(); }
@@ -109,7 +141,9 @@ private:
     void fireTracks() const { if (m_events.onTracksChanged) m_events.onTracksChanged(); }
 
     std::vector<Track> m_tracks;
-    std::vector<int> m_visible; // 可见行 -> source 索引
+    std::vector<int> m_visible; // 可见曲目行 -> source 索引
+    std::vector<Row> m_rows;    // 树状可见行（分类行 + 展开的曲目行）
+    std::set<std::wstring> m_collapsed; // 收起的分类名（持久化）
     int m_current = -1;
     std::wstring m_filter;
     std::wstring m_storagePath;

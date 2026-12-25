@@ -11,4 +11,5 @@ struct Track {
     std::wstring artist;
     std::wstring album;
     double duration = 0.0; // 秒，0 = 未知
+    std::wstring category; // 树状列表分类（文件夹/导入歌单名），空=按父文件夹推导
 };

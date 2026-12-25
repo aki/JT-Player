@@ -156,18 +156,21 @@ void testPlaylist()
     list2.addPaths({L"D:/m/Alpha.mp3", L"D:/m/Beta.mp3", L"D:/m/Alphabet.mp3"});
     list2.setCurrentIndex(2);
     list2.setFilter(L"alpha");
-    CHECK(list2.count() == 2);
-    CHECK(list2.currentRow() == 1);
-    CHECK(list2.sourceIndexAtRow(0) == 0);
-    list2.setFilter(L"");
-    CHECK(list2.count() == 3);
+    CHECK(list2.count() == 3); // 分类行 m + 2 首
+    CHECK(list2.isCategoryRow(0));
     CHECK(list2.currentRow() == 2);
+    CHECK(list2.sourceIndexAtRow(0) == -1);
+    CHECK(list2.sourceIndexAtRow(1) == 0);
+    CHECK(list2.firstTrackRow() == 1);
+    list2.setFilter(L"");
+    CHECK(list2.count() == 4);
+    CHECK(list2.currentRow() == 3);
 
     // 排序 current 跟随
     PlaylistModel list3;
     list3.addPaths({L"D:/m/a.mp3", L"D:/m/b.mp3", L"D:/m/c.mp3"});
     list3.setCurrentIndex(0);
-    list3.moveRow(0, 2);
+    list3.moveRow(1, 3); // 树状行：0=分类，1..3=曲目
     CHECK(list3.trackAt(0).title == L"b");
     CHECK(list3.trackAt(2).title == L"a");
     CHECK(list3.currentIndex() == 2);
@@ -215,6 +218,49 @@ void testPlaylist()
     CHECK(dup.load());
     CHECK(dup.totalCount() == 2);
     CHECK(dup.currentIndex() == 0);
+
+    // 树状分类：散文件按父文件夹归类，+/- 收起/展开，收起状态持久化
+    PlaylistModel tree;
+    tree.setStoragePath(dir + L"/tree.json");
+    tree.addPaths({L"D:/rock/a.mp3", L"D:/rock/b.mp3", L"D:/pop/c.mp3"});
+    CHECK(tree.count() == 5); // rock 分类+2 首，pop 分类+1 首
+    CHECK(tree.rowAt(0)->category == L"rock");
+    CHECK(tree.rowAt(0)->trackCount == 2);
+    CHECK(tree.rowAt(3)->category == L"pop");
+    tree.setCurrentIndex(0);
+    CHECK(tree.toggleCategoryAtRow(0)); // 收起 rock
+    CHECK(tree.count() == 3);
+    CHECK(tree.currentRow() == 0); // 当前曲收起时定位分类行
+    CHECK(tree.toggleCategoryAtRow(0)); // 展开
+    CHECK(tree.count() == 5);
+    CHECK(tree.toggleCategoryAtRow(3)); // 收起 pop
+    CHECK(tree.save());
+    PlaylistModel tree2;
+    tree2.setStoragePath(dir + L"/tree.json");
+    CHECK(tree2.load());
+    CHECK(tree2.count() == 4); // rock 展开 3 行 + pop 收起 1 行
+    CHECK(tree2.trackAt(2).category == L"pop");
+    // 搜索强制展开且命中分类名整类显示
+    tree2.setFilter(L"pop");
+    CHECK(tree2.count() == 2);
+    CHECK(!tree2.toggleCategoryAtRow(0));
+    tree2.setFilter(L"");
+
+    // 导入歌单 m3u：分类=歌单名，相对路径解析，已有曲目改归歌单分类
+    const std::wstring plDir = tempDir();
+    writeText(plDir + L"/s1.mp3", "x");
+    writeText(plDir + L"/s2.flac", "x");
+    writeText(plDir + L"/我的歌单.m3u",
+              "#EXTM3U\n#EXTINF:10,歌一\ns1.mp3\ns2.flac\n"
+              "https://example.com/x.mp3\n");
+    PlaylistModel imported;
+    imported.addPaths({plDir + L"/s1.mp3"}); // 先以父文件夹分类入列表
+    CHECK(imported.addPaths({plDir + L"/我的歌单.m3u"}) == 1); // 只新增 s2
+    CHECK(imported.totalCount() == 2); // 同一文件仍只一条
+    CHECK(imported.trackAt(0).category == L"我的歌单");
+    CHECK(imported.trackAt(1).category == L"我的歌单");
+    CHECK(imported.count() == 3);
+    CHECK(imported.rowAt(0)->category == L"我的歌单");
 }
 
 void testLyrics()

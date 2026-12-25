@@ -287,7 +287,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
         if (row >= 0) {
             m_focusRow = row;
             m_anchorRow = row;
-            m_selectedRows = {row};
+            m_selectedRows.clear();
+            if (!m_controller.playlist()->isCategoryRow(row))
+                m_selectedRows.insert(row);
             ensureRowVisible(row);
         }
         invalidate();
@@ -425,7 +427,9 @@ int JTApp::run(HINSTANCE instance, int showCmd)
     if (currentRow >= 0) {
         m_focusRow = currentRow;
         m_anchorRow = currentRow;
-        m_selectedRows = {currentRow};
+        m_selectedRows.clear();
+        if (!m_controller.playlist()->isCategoryRow(currentRow))
+            m_selectedRows.insert(currentRow);
         ensureRowVisible(currentRow);
     }
     m_lyricsDisplayIndex = m_controller.lyrics()->currentIndex();
@@ -559,17 +563,21 @@ LRESULT JTApp::handleSearchMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (wp == VK_RETURN) {
-            if (m_controller.playlist()->count() > 0) {
-                selectRow(0, false, false);
-                m_controller.playAtRow(0);
+            {
+                const int first = m_controller.playlist()->firstTrackRow();
+                if (first >= 0) {
+                    selectRow(first, false, false);
+                    m_controller.playAtRow(first);
+                }
             }
             ::SetFocus(m_hwnd);
             return 0;
         }
         if (wp == VK_DOWN) {
             ::SetFocus(m_hwnd);
-            if (m_controller.playlist()->count() > 0)
-                selectRow(0, false, false);
+            if (m_controller.playlist()->firstTrackRow() >= 0)
+                selectRow(m_controller.playlist()->firstTrackRow(),
+                          false, false);
             invalidate();
             return 0;
         }
@@ -3080,13 +3088,72 @@ void JTApp::drawLeftPanel(const Layout &layout)
         const float indexW = dip(38.0);
         const float durationW = dip(48.0);
         const float artistW = dip(82.0);
+        const float indent = dip(20.0); // 曲目行相对分类行缩进
+        int trackOrdinal = 0;           // 可见曲目序号（分类行不编号）
+        for (int r = 0; r < first; ++r) {
+            if (!playlist->isCategoryRow(r))
+                ++trackOrdinal;
+        }
         for (int row = first; row < last; ++row) {
-            const int source = playlist->sourceIndexAtRow(row);
-            const Track track = playlist->trackAt(source);
+            const PlaylistModel::Row *treeRow = playlist->rowAt(row);
+            if (!treeRow)
+                continue;
             const float top = layout.list.top + row * rowH -
                               static_cast<float>(m_listScrollY);
             D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
                                               layout.list.right, top + rowH);
+            if (treeRow->isCategory) {
+                // 分类行：[-] 已展开 / [+] 已收起，点整行切换
+                const bool hasCurrent =
+                    playlist->currentIndex() >= 0
+                    && playlist->trackAt(playlist->currentIndex()).category
+                           == treeRow->category;
+                fillRect(rowRect, m_theme.colors.panelAlt, 0.85f);
+                if (hasCurrent && !treeRow->expanded) {
+                    fillRect(D2D1::RectF(rowRect.left, rowRect.top,
+                                         rowRect.left + dip(3.0),
+                                         rowRect.bottom),
+                             m_theme.colors.accent);
+                }
+                if (row == m_focusRow) {
+                    strokeRect(insetRect(rowRect, dip(1.0), dip(1.0)),
+                               m_theme.colors.signal,
+                               dip(m_theme.metrics.borderWidth), 0.65f);
+                }
+                const float boxSize = dip(15.0);
+                const float boxLeft = rowRect.left + dip(7.0);
+                const float boxTop =
+                    rowRect.top + (rowH - boxSize) * 0.5f;
+                D2D1_RECT_F box = D2D1::RectF(boxLeft, boxTop,
+                                              boxLeft + boxSize,
+                                              boxTop + boxSize);
+                strokeRect(box, m_theme.colors.muted,
+                           dip(m_theme.metrics.borderWidth));
+                drawText(treeRow->expanded ? L"-" : L"+", box,
+                         m_formats.monoCenter.Get(),
+                         hasCurrent ? m_theme.colors.signal
+                                    : m_theme.colors.ink);
+                drawText(treeRow->category,
+                         D2D1::RectF(box.right + dip(8.0), rowRect.top,
+                                     rowRect.right - durationW - spacing,
+                                     rowRect.bottom),
+                         m_formats.baseLeft.Get(),
+                         hasCurrent ? m_theme.colors.signal
+                                    : m_theme.colors.ink);
+                drawText(std::to_wstring(treeRow->trackCount) + L" 首",
+                         D2D1::RectF(rowRect.right - durationW, rowRect.top,
+                                     rowRect.right - dip(6.0),
+                                     rowRect.bottom),
+                         m_formats.monoRight.Get(), m_theme.colors.muted);
+                drawLine(rowRect.left + pad, rowRect.bottom - dip(1.0),
+                         rowRect.right - pad, rowRect.bottom - dip(1.0),
+                         m_theme.colors.line,
+                         dip(m_theme.metrics.borderWidth), 0.45f);
+                continue;
+            }
+            ++trackOrdinal;
+            const int source = treeRow->sourceIndex;
+            const Track track = playlist->trackAt(source);
             const bool current = source == playlist->currentIndex();
             const bool selected = m_selectedRows.count(row) != 0;
             if (current)
@@ -3104,13 +3171,14 @@ void JTApp::drawLeftPanel(const Layout &layout)
                            dip(m_theme.metrics.borderWidth), 0.65f);
             }
             wchar_t indexBuf[16] = {};
-            swprintf_s(indexBuf, L"%02d", row + 1);
+            swprintf_s(indexBuf, L"%02d", trackOrdinal);
             drawText(indexBuf,
-                     D2D1::RectF(rowRect.left + dip(6.0), rowRect.top,
-                                 rowRect.left + indexW, rowRect.bottom),
+                     D2D1::RectF(rowRect.left + indent, rowRect.top,
+                                 rowRect.left + indent + indexW,
+                                 rowRect.bottom),
                      m_formats.monoLeft.Get(),
                      current ? m_theme.colors.signal : m_theme.colors.muted);
-            const float titleLeft = rowRect.left + indexW;
+            const float titleLeft = rowRect.left + indent + indexW;
             const float artistLeft = rowRect.right - durationW - artistW;
             drawText(track.title.empty() ? text::baseName(track.path) : track.title,
                      D2D1::RectF(titleLeft, rowRect.top,
@@ -3978,16 +4046,22 @@ void JTApp::selectRow(int row, bool ctrl, bool shift, bool ensureVisible)
             m_selectedRows.clear();
         const int first = std::min(m_anchorRow, row);
         const int last = std::max(m_anchorRow, row);
-        for (int i = first; i <= last; ++i)
-            m_selectedRows.insert(i);
+        for (int i = first; i <= last; ++i) {
+            if (!m_controller.playlist()->isCategoryRow(i))
+                m_selectedRows.insert(i); // 分类行不入选中集（删除只删曲目）
+        }
     } else if (ctrl) {
-        if (m_selectedRows.count(row))
-            m_selectedRows.erase(row);
-        else
-            m_selectedRows.insert(row);
+        if (!m_controller.playlist()->isCategoryRow(row)) {
+            if (m_selectedRows.count(row))
+                m_selectedRows.erase(row);
+            else
+                m_selectedRows.insert(row);
+        }
         m_anchorRow = row;
     } else {
-        m_selectedRows = {row};
+        m_selectedRows.clear();
+        if (!m_controller.playlist()->isCategoryRow(row))
+            m_selectedRows.insert(row);
         m_anchorRow = row;
     }
     m_focusRow = row;
@@ -4248,9 +4322,13 @@ void JTApp::openProperties(int row)
 
 void JTApp::requestDeleteSelected()
 {
-    if (m_selectedRows.empty())
+    m_pendingDeleteRows.clear();
+    for (int row : m_selectedRows) {
+        if (!m_controller.playlist()->isCategoryRow(row))
+            m_pendingDeleteRows.push_back(row);
+    }
+    if (m_pendingDeleteRows.empty())
         return;
-    m_pendingDeleteRows.assign(m_selectedRows.begin(), m_selectedRows.end());
     m_overlay = Overlay::ConfirmDelete;
     m_overlayHover = 0;
     if (m_searchEdit)
@@ -4558,7 +4636,7 @@ void JTApp::addFilesDialog()
 {
     std::vector<wchar_t> buffer(65536, L'\0');
     static const wchar_t filter[] =
-        L"音频文件\0*.mp3;*.flac;*.ogg;*.wav;*.m4a;*.aac;*.opus;*.webm;*.mp4;*.wma;*.ape;*.dsf;*.dff;*.aiff;*.aif\0"
+        L"音频/歌单文件\0*.mp3;*.flac;*.ogg;*.wav;*.m4a;*.aac;*.opus;*.webm;*.mp4;*.wma;*.ape;*.dsf;*.dff;*.aiff;*.aif;*.m3u;*.m3u8;*.pls\0"
         L"所有文件\0*.*\0";
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
@@ -7794,7 +7872,15 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         const int row = listRowAt(x, y);
         if (row >= 0) {
-            selectRow(row, (wp & MK_CONTROL) != 0, (wp & MK_SHIFT) != 0);
+            if (m_controller.playlist()->isCategoryRow(row)) {
+                // 点分类行（+/-）展开/收起
+                selectRow(row, false, false, false);
+                m_controller.playlist()->toggleCategoryAtRow(row);
+                clampListScroll();
+            } else {
+                selectRow(row, (wp & MK_CONTROL) != 0,
+                          (wp & MK_SHIFT) != 0);
+            }
             invalidate();
             return 0;
         }
@@ -7895,7 +7981,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_panel != Panel::None || m_overlay != Overlay::None)
             return 0;
         const int row = listRowAt(x, y);
-        if (row >= 0) {
+        if (row >= 0
+            && !m_controller.playlist()->isCategoryRow(row)) {
             selectRow(row, false, false);
             m_controller.playAtRow(row);
             invalidate();
@@ -7914,6 +8001,11 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (row < 0) {
             if (m_overlay != Overlay::None)
                 closeOverlay();
+            return 0;
+        }
+        if (m_controller.playlist()->isCategoryRow(row)) {
+            selectRow(row, false, false, false); // 分类行右键只定位，不弹菜单
+            invalidate();
             return 0;
         }
         if (m_selectedRows.count(row) == 0)
@@ -8006,17 +8098,52 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             deleteSelectedRows();
             break;
         case VK_RETURN:
-            if (m_focusRow >= 0)
+            if (m_focusRow >= 0
+                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
+                m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
+                clampListScroll();
+            } else if (m_focusRow >= 0) {
                 m_controller.playAtRow(m_focusRow);
+            }
+            break;
+        case VK_OEM_PLUS:
+        case VK_OEM_MINUS:
+        case VK_ADD:
+        case VK_SUBTRACT:
+            if (m_focusRow >= 0
+                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
+                m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
+                clampListScroll();
+            }
             break;
         case VK_LEFT:
-            m_controller.player()->seek(
-                std::max(0.0, m_controller.player()->positionNow() - 5.0));
+            if (m_focusRow >= 0
+                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
+                const PlaylistModel::Row *r =
+                    m_controller.playlist()->rowAt(m_focusRow);
+                if (r && r->expanded) {
+                    m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
+                    clampListScroll();
+                }
+            } else {
+                m_controller.player()->seek(
+                    std::max(0.0, m_controller.player()->positionNow() - 5.0));
+            }
             break;
         case VK_RIGHT:
-            m_controller.player()->seek(
-                std::min(m_controller.player()->duration(),
-                         m_controller.player()->positionNow() + 5.0));
+            if (m_focusRow >= 0
+                && m_controller.playlist()->isCategoryRow(m_focusRow)) {
+                const PlaylistModel::Row *r =
+                    m_controller.playlist()->rowAt(m_focusRow);
+                if (r && !r->expanded) {
+                    m_controller.playlist()->toggleCategoryAtRow(m_focusRow);
+                    clampListScroll();
+                }
+            } else {
+                m_controller.player()->seek(
+                    std::min(m_controller.player()->duration(),
+                             m_controller.player()->positionNow() + 5.0));
+            }
             break;
         case VK_UP:
             if (count > 0)
@@ -8049,8 +8176,10 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case 'A':
             if (ctrl && count > 0) {
                 m_selectedRows.clear();
-                for (int i = 0; i < count; ++i)
-                    m_selectedRows.insert(i);
+                for (int i = 0; i < count; ++i) {
+                    if (!m_controller.playlist()->isCategoryRow(i))
+                        m_selectedRows.insert(i);
+                }
                 if (m_focusRow < 0)
                     m_focusRow = 0;
                 m_anchorRow = m_focusRow;
