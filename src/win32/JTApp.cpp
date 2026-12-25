@@ -4356,13 +4356,6 @@ void JTApp::locateTrackFile(int row)
     const int source = playlist->sourceIndexAtRow(row);
     if (source < 0)
         return;
-    if (playlist->trackAt(source).isOnline()) {
-        // 在线歌曲无本地文件：定位它的缓存文件（没缓存则提示）
-        if (!openCacheForTrack(playlist->trackAt(source)))
-            showNotice(L"这首还没有缓存，播放或下载后才有");
-        invalidate();
-        return;
-    }
     const std::wstring path = nativePath(playlist->trackAt(source).path);
     if (::GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         showNotice(L"文件不存在，无法定位");
