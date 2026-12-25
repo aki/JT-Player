@@ -156,7 +156,7 @@ void testPlaylist()
     list2.addPaths({L"D:/m/Alpha.mp3", L"D:/m/Beta.mp3", L"D:/m/Alphabet.mp3"});
     list2.setCurrentIndex(2);
     list2.setFilter(L"alpha");
-    CHECK(list2.count() == 3); // 本地列表行 + 2 首（搜索时空在线列表不占行）
+    CHECK(list2.count() == 4); // 本地行 + 2 首 + 在线行（双根常显）
     CHECK(list2.isCategoryRow(0));
     CHECK(list2.currentRow() == 2);
     CHECK(list2.sourceIndexAtRow(0) == -1);
@@ -259,7 +259,7 @@ void testPlaylist()
     CHECK(tree2.trackAt(3).category == L"本地列表/摇滚/经典");
     // 搜索强制展开且命中列表名整表显示
     tree2.setFilter(L"经典");
-    CHECK(tree2.count() == 4); // 本地/摇滚/经典三行 + d
+    CHECK(tree2.count() == 5); // 本地/摇滚/经典三行 + d + 在线根行
     CHECK(!tree2.toggleCategoryAtRow(0));
     tree2.setFilter(L"");
     // 删子列表连同曲目，默认根列表不可删

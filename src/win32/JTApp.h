@@ -400,9 +400,13 @@ private:
 
     const Button *buttonAt(float x, float y) const;
     int listRowAt(float x, float y);
-    // 根列表浮空（吸顶）：滚动后当前根列表行浮在列表顶部，
-    // 返回其行号（-1 无），outTop 为浮空行顶 Y（下一根列表顶上来时被推）
-    int stickyRootRow(float *outTop = nullptr);
+    // 双根常显：本地/在线根列表吸顶占列表顶部两行，内容在其下滚动；
+    // 根行不在滚动区重复出现，display 索引 = 去掉双根后的行序
+    int pinnedRootRow(bool online) const;
+    bool isPinnedRootRow(int row) const;
+    int displayRowCount() const;
+    int displayIndexOfRow(int row) const; // 双根行返回 -1
+    int rowAtDisplayIndex(int display) const;
     void activateButton(ButtonId id);
     void selectRow(int row, bool ctrl, bool shift, bool ensureVisible = true);
     void ensureRowVisible(int row);

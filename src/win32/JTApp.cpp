@@ -3152,34 +3152,47 @@ void JTApp::drawLeftPanel(const Layout &layout)
                     dip(m_theme.metrics.borderWidth));
     const float rowH = dip(m_theme.metrics.rowHeight);
     const int count = playlist->count();
-    if (count == 0) {
-        drawText(L"没有匹配的歌曲",
-                 layout.list, m_formats.baseCenter.Get(),
-                 m_theme.colors.muted);
-    } else {
+    const float headerH = rowH * 2.0f; // 双根常显吸顶占两行
+    const int displayCount = displayRowCount();
+    {
         m_renderTarget->PushAxisAlignedClip(layout.list,
                                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         const int first = std::max(0, static_cast<int>(m_listScrollY / rowH));
-        const int visible = static_cast<int>(rectHeight(layout.list) / rowH) + 2;
-        const int last = std::min(count, first + visible);
+        const int visible =
+            static_cast<int>((rectHeight(layout.list) - headerH) / rowH) + 2;
+        const int last = std::min(displayCount, first + visible);
         const float indexW = dip(38.0);
         const float durationW = dip(48.0);
         const float artistW = dip(82.0);
         const float indent = dip(20.0); // 曲目行相对分类行缩进
         int trackOrdinal = 0;           // 可见曲目序号（分类行不编号）
-        for (int r = 0; r < first; ++r) {
-            if (!playlist->isCategoryRow(r))
+        for (int d = 0; d < first; ++d) {
+            const int r = rowAtDisplayIndex(d);
+            if (r >= 0 && !playlist->isCategoryRow(r))
                 ++trackOrdinal;
         }
+        if (displayCount == 0)
+            drawText(L"没有匹配的歌曲",
+                     D2D1::RectF(layout.list.left, layout.list.top + headerH,
+                                 layout.list.right, layout.list.bottom),
+                     m_formats.baseCenter.Get(), m_theme.colors.muted);
         auto drawCategoryRow = [&](int row,
                                    const PlaylistModel::Row *treeRow,
                                    D2D1_RECT_F rowRect, bool floating) {
             // 列表行：[-] 已展开 / [+] 已收起，点整行切换；多级按层级缩进
             const float levelIndent = dip(18.0) * treeRow->depth;
-            const bool hasCurrent =
+            const std::wstring currentCat =
                 playlist->currentIndex() >= 0
-                && playlist->trackAt(playlist->currentIndex()).category
-                       == treeRow->category;
+                    ? playlist->trackAt(playlist->currentIndex()).category
+                    : std::wstring();
+            const bool hasCurrent =
+                !currentCat.empty()
+                && (currentCat == treeRow->category
+                    || (currentCat.size() > treeRow->category.size()
+                        && currentCat.compare(0, treeRow->category.size(),
+                                              treeRow->category)
+                               == 0
+                        && currentCat[treeRow->category.size()] == L'/'));
             fillRect(rowRect, m_theme.colors.panelAlt, floating ? 1.0f : 0.85f);
             if (hasCurrent && !treeRow->expanded) {
                 fillRect(D2D1::RectF(rowRect.left, rowRect.top,
@@ -3237,11 +3250,12 @@ void JTApp::drawLeftPanel(const Layout &layout)
                          m_theme.colors.bg, 0.35f);
             }
         };
-        for (int row = first; row < last; ++row) {
+        for (int display = first; display < last; ++display) {
+            const int row = rowAtDisplayIndex(display);
             const PlaylistModel::Row *treeRow = playlist->rowAt(row);
             if (!treeRow)
                 continue;
-            const float top = layout.list.top + row * rowH -
+            const float top = layout.list.top + headerH + display * rowH -
                               static_cast<float>(m_listScrollY);
             D2D1_RECT_F rowRect = D2D1::RectF(layout.list.left, top,
                                               layout.list.right, top + rowH);
@@ -3297,26 +3311,26 @@ void JTApp::drawLeftPanel(const Layout &layout)
                      rowRect.right - pad, rowRect.bottom - dip(1.0),
                      m_theme.colors.line, dip(m_theme.metrics.borderWidth), 0.45f);
         }
-        // 根列表浮空：当前根列表滚出顶部后吸顶浮在列表上方
-        float stickyTop = layout.list.top;
-        const int sticky = stickyRootRow(&stickyTop);
-        if (sticky >= 0) {
-            const PlaylistModel::Row *rootRow = playlist->rowAt(sticky);
+        // 双根常显：本地/在线吸顶两行，滚动区在其下（根行不重复画）
+        for (int i = 0; i < 2; ++i) {
+            const int root = pinnedRootRow(i == 1);
+            const PlaylistModel::Row *rootRow = playlist->rowAt(root);
             if (rootRow)
-                drawCategoryRow(sticky, rootRow,
-                                D2D1::RectF(layout.list.left, stickyTop,
+                drawCategoryRow(root, rootRow,
+                                D2D1::RectF(layout.list.left,
+                                            layout.list.top + i * rowH,
                                             layout.list.right,
-                                            stickyTop + rowH),
+                                            layout.list.top + (i + 1) * rowH),
                                 true);
         }
         m_renderTarget->PopAxisAlignedClip();
 
-        const double contentH = count * static_cast<double>(rowH);
-        const double viewportH = rectHeight(layout.list);
+        const double contentH = displayCount * static_cast<double>(rowH);
+        const double viewportH = rectHeight(layout.list) - headerH;
         if (contentH > viewportH) {
             const float trackW = dip(7.0);
             D2D1_RECT_F track = D2D1::RectF(layout.list.right - trackW,
-                                            layout.list.top,
+                                            layout.list.top + headerH,
                                             layout.list.right, layout.list.bottom);
             fillRect(track, m_theme.colors.panelAlt, 0.8f);
             const float thumbH = std::max(
@@ -4110,40 +4124,61 @@ const JTApp::Button *JTApp::buttonAt(float x, float y) const
     return nullptr;
 }
 
-int JTApp::stickyRootRow(float *outTop)
+int JTApp::pinnedRootRow(bool online) const
 {
-    if (catModeActive() || m_listScrollY <= 0.0)
-        return -1;
-    const float rowH = dip(m_theme.metrics.rowHeight);
     PlaylistModel *playlist = m_controller.playlist();
-    const int first = std::max(0, static_cast<int>(m_listScrollY / rowH));
-    int sticky = -1;
-    int nextRoot = -1;
+    const std::wstring &name = online ? PlaylistModel::onlineListName()
+                                       : PlaylistModel::localListName();
     for (int r = 0; r < playlist->count(); ++r) {
         const PlaylistModel::Row *row = playlist->rowAt(r);
-        if (!row || !row->isCategory || row->depth != 0)
-            continue;
-        if (r <= first)
-            sticky = r;
-        else {
-            nextRoot = r;
-            break;
-        }
+        if (row && row->isCategory && row->depth == 0
+            && row->category == name)
+            return r;
     }
-    // 根列表行本身还在顶部可见时不浮空（避免与原行重叠）
-    if (sticky < 0 || (sticky + 1) * rowH > m_listScrollY + 0.5)
+    return -1;
+}
+
+bool JTApp::isPinnedRootRow(int row) const
+{
+    return row >= 0 && (row == pinnedRootRow(false)
+                        || row == pinnedRootRow(true));
+}
+
+int JTApp::displayRowCount() const
+{
+    int pinned = 0;
+    if (pinnedRootRow(false) >= 0)
+        ++pinned;
+    if (pinnedRootRow(true) >= 0)
+        ++pinned;
+    return std::max(0, m_controller.playlist()->count() - pinned);
+}
+
+int JTApp::displayIndexOfRow(int row) const
+{
+    if (row < 0 || isPinnedRootRow(row))
         return -1;
-    float top = m_layout.list.top;
-    if (nextRoot >= 0) {
-        // 下一个根列表顶上来时把浮空行推上去
-        const float nextTop = m_layout.list.top + nextRoot * rowH -
-                              static_cast<float>(m_listScrollY);
-        if (nextTop < top + rowH)
-            top = nextTop - rowH;
+    int display = row;
+    for (int r = 0; r < row; ++r)
+        if (isPinnedRootRow(r))
+            --display;
+    return display;
+}
+
+int JTApp::rowAtDisplayIndex(int display) const
+{
+    if (display < 0)
+        return -1;
+    int seen = 0;
+    PlaylistModel *playlist = m_controller.playlist();
+    for (int r = 0; r < playlist->count(); ++r) {
+        if (isPinnedRootRow(r))
+            continue; // 双根只在吸顶区显示，滚动区不重复
+        if (seen == display)
+            return r;
+        ++seen;
     }
-    if (outTop)
-        *outTop = top;
-    return sticky;
+    return -1;
 }
 
 int JTApp::listRowAt(float x, float y)
@@ -4151,13 +4186,12 @@ int JTApp::listRowAt(float x, float y)
     if (!contains(m_layout.list, x, y))
         return -1;
     const float rowH = dip(m_theme.metrics.rowHeight);
-    // 浮空根列表优先命中（点击展开/收起、右键菜单都作用于该根列表）
-    float stickyTop = m_layout.list.top;
-    const int sticky = stickyRootRow(&stickyTop);
-    if (sticky >= 0 && y >= stickyTop && y < stickyTop + rowH)
-        return sticky;
-    const int row = static_cast<int>((y - m_layout.list.top + m_listScrollY) / rowH);
-    return row >= 0 && row < m_controller.playlist()->count() ? row : -1;
+    // 双根吸顶区优先命中（展开/收起、跳转、右键都作用于该根列表）
+    if (y < m_layout.list.top + rowH * 2.0f)
+        return pinnedRootRow(y >= m_layout.list.top + rowH);
+    const int display = static_cast<int>(
+        (y - m_layout.list.top - rowH * 2.0f + m_listScrollY) / rowH);
+    return rowAtDisplayIndex(display);
 }
 
 void JTApp::clampListScroll()
@@ -4165,29 +4199,29 @@ void JTApp::clampListScroll()
     if (catModeActive())
         return; // 猫形不显示列表，滚动位置保持不变
     const float rowH = dip(m_theme.metrics.rowHeight);
-    const double contentH = m_controller.playlist()->count() *
-                            static_cast<double>(rowH);
-    const double viewportH = rectHeight(m_layout.list);
+    const double contentH = displayRowCount() * static_cast<double>(rowH);
+    const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
     m_listScrollY = std::clamp(m_listScrollY, 0.0,
                                std::max(0.0, contentH - viewportH));
 }
 
 void JTApp::ensureRowVisible(int row)
 {
-    if (row < 0 || catModeActive())
-        return;
+    if (row < 0 || catModeActive() || isPinnedRootRow(row))
+        return; // 双根常显，永远可见
     if (rectHeight(m_layout.list) <= 0.0f)
         m_layout = computeLayout();
     const float rowH = dip(m_theme.metrics.rowHeight);
-    const double top = row * static_cast<double>(rowH);
+    const int display = displayIndexOfRow(row);
+    if (display < 0)
+        return;
+    const double top = display * static_cast<double>(rowH);
     const double bottom = top + rowH;
-    // 浮空根列表占顶部一行：目标行在它下面才算可见
-    const PlaylistModel::Row *target = m_controller.playlist()->rowAt(row);
-    const bool underRoot = target && !(target->isCategory && target->depth == 0);
-    if (top < m_listScrollY + (underRoot ? rowH : 0.0f))
-        m_listScrollY = std::max(0.0, top - (underRoot ? rowH : 0.0f));
-    else if (bottom > m_listScrollY + rectHeight(m_layout.list))
-        m_listScrollY = bottom - rectHeight(m_layout.list);
+    const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
+    if (top < m_listScrollY)
+        m_listScrollY = top;
+    else if (bottom > m_listScrollY + viewportH)
+        m_listScrollY = bottom - viewportH;
     clampListScroll();
 }
 
@@ -8870,16 +8904,17 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (m_draggingScrollbar) {
             const float rowH = dip(m_theme.metrics.rowHeight);
-            const double contentH = m_controller.playlist()->count() *
+            const double contentH = displayRowCount() *
                                     static_cast<double>(rowH);
-            const double viewportH = rectHeight(m_layout.list);
+            const double viewportH = rectHeight(m_layout.list) - rowH * 2.0;
             const float thumbH = std::max(
                 dip(28.0), static_cast<float>(viewportH * viewportH /
                                               std::max(1.0, contentH)));
             const double trackRange = std::max(1.0, viewportH - thumbH);
             const double ratio = std::clamp(
                 static_cast<double>((y - m_scrollbarGrabOffset -
-                                     m_layout.list.top) / trackRange),
+                                     m_layout.list.top - rowH * 2.0f)
+                                    / trackRange),
                 0.0, 1.0);
             m_listScrollY = ratio * std::max(0.0, contentH - viewportH);
             invalidateRect(m_layout.list); // 拖滚动条只刷列表
@@ -8950,19 +8985,20 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         const float rowH = dip(m_theme.metrics.rowHeight);
-        const double contentH = m_controller.playlist()->count() *
+        const double contentH = displayRowCount() *
                                 static_cast<double>(rowH);
+        const double listViewportH = rectHeight(m_layout.list) - rowH * 2.0;
         if (contains(m_layout.list, x, y) &&
+            y >= m_layout.list.top + rowH * 2.0f &&
             x >= m_layout.list.right - dip(10.0) &&
-            contentH > rectHeight(m_layout.list)) {
+            contentH > listViewportH) {
             const float thumbH = std::max(
                 dip(28.0),
-                static_cast<float>(rectHeight(m_layout.list) *
-                                   rectHeight(m_layout.list) / contentH));
+                static_cast<float>(listViewportH * listViewportH / contentH));
             const float maxScroll = static_cast<float>(
-                contentH - rectHeight(m_layout.list));
-            const float thumbTop = m_layout.list.top +
-                (rectHeight(m_layout.list) - thumbH) *
+                contentH - listViewportH);
+            const float thumbTop = m_layout.list.top + rowH * 2.0f +
+                (static_cast<float>(listViewportH) - thumbH) *
                     static_cast<float>(m_listScrollY / std::max(1.0f, maxScroll));
             m_scrollbarGrabOffset = y >= thumbTop && y <= thumbTop + thumbH
                 ? y - thumbTop : thumbH * 0.5f;
@@ -8974,10 +9010,32 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const int row = listRowAt(x, y);
         if (row >= 0) {
             if (m_controller.playlist()->isCategoryRow(row)) {
-                // 点分类行（+/-）展开/收起
                 selectRow(row, false, false, false);
-                m_controller.playlist()->toggleCategoryAtRow(row);
-                clampListScroll();
+                if (isPinnedRootRow(row)
+                    && x >= m_layout.list.left + dip(30.0)) {
+                    // 点吸顶双根名称：展开并滚到该列表开头（+/- 框才收起）
+                    const PlaylistModel::Row *rootRow =
+                        m_controller.playlist()->rowAt(row);
+                    if (rootRow && !rootRow->expanded)
+                        m_controller.playlist()->toggleCategoryAtRow(row);
+                    int next = -1;
+                    for (int r = row + 1;
+                         r < m_controller.playlist()->count(); ++r) {
+                        if (!isPinnedRootRow(r)) {
+                            next = r;
+                            break;
+                        }
+                    }
+                    const int display = displayIndexOfRow(next);
+                    m_listScrollY = display >= 0
+                        ? display * static_cast<double>(rowH)
+                        : 1e9; // 空列表滚到底，clamp 收尾
+                    clampListScroll();
+                } else {
+                    // 点分类行（+/-）展开/收起
+                    m_controller.playlist()->toggleCategoryAtRow(row);
+                    clampListScroll();
+                }
             } else {
                 selectRow(row, (wp & MK_CONTROL) != 0,
                           (wp & MK_SHIFT) != 0);
@@ -9009,10 +9067,14 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     const int currentRow = playlist->currentRow();
                     if (currentRow >= 0) {
                         selectRow(currentRow, false, false, false);
-                        m_listScrollY =
-                            currentRow * static_cast<double>(rowH) -
-                            (rectHeight(m_layout.list) - rowH) * 0.5;
-                        clampListScroll();
+                        const int display = displayIndexOfRow(currentRow);
+                        if (display >= 0) {
+                            m_listScrollY =
+                                display * static_cast<double>(rowH) -
+                                (rectHeight(m_layout.list) - rowH * 3.0)
+                                    * 0.5;
+                            clampListScroll();
+                        } // 当前曲在收起的根列表里：双根常显已可见
                     }
                 }
                 invalidate();
@@ -9283,7 +9345,8 @@ LRESULT JTApp::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (count > 0) {
                 const int page = std::max(
                     1, static_cast<int>(rectHeight(m_layout.list) /
-                                        dip(m_theme.metrics.rowHeight)));
+                                        dip(m_theme.metrics.rowHeight))
+                           - 2); // 扣双根吸顶两行
                 selectRow((m_focusRow < 0 ? 0 : m_focusRow) +
                               (wp == VK_NEXT ? page : -page),
                           ctrl, shift);

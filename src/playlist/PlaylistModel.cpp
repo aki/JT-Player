@@ -379,8 +379,11 @@ void PlaylistModel::rebuildVisible()
                 totals[a] += int(groups[g].size());
     }
     for (size_t g = 0; g < m_lists.size(); ++g) {
-        if (!needle.empty() && totals[g] == 0)
-            continue; // 搜索时空列表不占行
+        // 双根常显：本地/在线根列表搜索时也保留行（吸顶显示用）
+        const bool pinnedRoot = m_lists[g] == localListName()
+                                || m_lists[g] == onlineListName();
+        if (!needle.empty() && totals[g] == 0 && !pinnedRoot)
+            continue; // 搜索时空列表不占行（双根除外）
         // 祖先收起则本级整棵隐藏
         bool hidden = false;
         if (needle.empty()) {
