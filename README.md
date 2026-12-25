@@ -4,8 +4,7 @@
 自绘机架风格界面，无 Qt/Electron 依赖，占用对标 AIMP（约 20MB 内存、1% CPU）。
 解压即跑，不写注册表（设置存 `%APPDATA%\JT Player\JT Player\`）。
 
-> 本分支（`win32-d2d`）是 Win32 原生版。Electron 版在 `main` 分支，
-> Qt Widgets 版在 `qt-rewrite` 分支。
+> `main` 分支即 Win32 原生版（旧 Electron/Qt 分支已删除）。
 
 ## 功能
 
