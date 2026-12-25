@@ -6119,17 +6119,9 @@ void JTApp::drawLyricsBackground(const D2D1_RECT_F &rect)
     ensureLyricsBgBitmap();
     fillRect(rect, m_theme.colors.panelAlt);
     if (m_bgBitmap) {
-        // 自定义图不裁剪：等比完整放入（contain），空余处留面板底色
-        const D2D1_SIZE_F bmp = m_bgBitmap->GetSize();
-        const float scale =
-            std::min(rectWidth(rect) / std::max(1.0f, bmp.width),
-                     rectHeight(rect) / std::max(1.0f, bmp.height));
-        const float w = bmp.width * scale, h = bmp.height * scale;
-        const float x = rect.left + (rectWidth(rect) - w) * 0.5f;
-        const float y = rect.top + (rectHeight(rect) - h) * 0.5f;
-        m_renderTarget->DrawBitmap(
-            m_bgBitmap.Get(), D2D1::RectF(x, y, x + w, y + h), 1.0f,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        // 自定义图拉伸铺满整个歌词区：不裁剪、不留边（宽高各自拉到区域尺寸）
+        m_renderTarget->DrawBitmap(m_bgBitmap.Get(), rect, 1.0f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     fillRect(rect, m_theme.colors.bg, 0.72f); // 同封面背景压暗保歌词可读
 }
