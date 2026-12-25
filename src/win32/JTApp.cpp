@@ -1059,7 +1059,7 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
             L"⚙", m_panel == Panel::Settings);
         const float mouthY = fy(0.815f);
         const float prevW = dip(52.0), playW = dip(66.0), nextW = dip(52.0);
-        const float repeatW = dip(72.0);
+        const float repeatW = dip(46.0);
         const float total = prevW + playW + nextW + repeatW + spacing * 3.0f;
         float x = fx(0.5f) - total * 0.5f;
         auto mouth = [&](ButtonId id, float w, std::wstring label,
@@ -1145,7 +1145,7 @@ std::vector<JTApp::Button> JTApp::buildButtons(const Layout &layout)
                  m_controller.player()->eqEnabled() ||
                      m_panel == Panel::Eq);
 
-    const float transportWidths[] = {dip(46.0), dip(58.0), dip(46.0), dip(72.0)};
+    const float transportWidths[] = {dip(46.0), dip(58.0), dip(46.0), dip(46.0)};
     const float transportTotal = transportWidths[0] + transportWidths[1] +
         transportWidths[2] + transportWidths[3] + spacing * 3.0f;
     x = (rectWidth(layout.client) - transportTotal) * 0.5f;
@@ -2723,6 +2723,71 @@ void JTApp::drawButton(const Button &button)
         } else {
             drawTriangle(false, cx, cy, s, 1.0f);
         }
+        return;
+    }
+    if (button.id == ButtonId::Repeat) {
+        // 循环模式图标（类似常见播放器底栏的线形图标，不再用文字）：
+        // 列表循环 = 双弧追逐箭头；单曲循环 = 同图标 + 中间「1」；
+        // 随机播放 = 双交叉箭头。点击仍依次切换三档。
+        const float cx = (button.rect.left + button.rect.right) * 0.5f;
+        const float cy = (button.rect.top + button.rect.bottom) * 0.5f;
+        const float stroke = std::max(1.0f, dip(2.0));
+        const auto mode = m_controller.repeatMode();
+        if (mode == AppController::RepeatMode::Shuffle) {
+            const float w = dip(11.0), h = dip(6.0);
+            // 上行/下行两条折线在中间交叉，右端各一个箭头
+            const float pts[2][4][2] = {
+                {{cx - w, cy + h}, {cx - w * 0.35f, cy + h},
+                 {cx + w * 0.35f, cy - h}, {cx + w - dip(2.0), cy - h}},
+                {{cx - w, cy - h}, {cx - w * 0.35f, cy - h},
+                 {cx + w * 0.35f, cy + h}, {cx + w - dip(2.0), cy + h}}};
+            for (const auto &path : pts) {
+                for (int i = 0; i < 3; ++i)
+                    drawLine(path[i][0], path[i][1], path[i + 1][0],
+                             path[i + 1][1], textColor, stroke);
+                const float tipX = cx + w + dip(1.5);
+                const float tipY = path[3][1];
+                drawLine(tipX, tipY, tipX - dip(4.5), tipY - dip(3.2),
+                         textColor, stroke);
+                drawLine(tipX, tipY, tipX - dip(4.5), tipY + dip(3.2),
+                         textColor, stroke);
+            }
+            return;
+        }
+        const float rx = dip(10.0), ry = dip(7.0);
+        constexpr float kPi = 3.14159265358979323846f;
+        // 两段 220° 弧：一段过顶部箭头朝下（右侧），一段过底部箭头朝上（左侧）
+        const float arcs[2][2] = {{160.0f, 380.0f}, {340.0f, 560.0f}};
+        for (const auto &arc : arcs) {
+            constexpr int kSeg = 28;
+            float prevX = 0.0f, prevY = 0.0f;
+            for (int i = 0; i <= kSeg; ++i) {
+                const float deg = arc[0] + (arc[1] - arc[0]) *
+                    static_cast<float>(i) / static_cast<float>(kSeg);
+                const float rad = deg * kPi / 180.0f;
+                const float x = cx + rx * std::cos(rad);
+                const float y = cy + ry * std::sin(rad);
+                if (i > 0)
+                    drawLine(prevX, prevY, x, y, textColor, stroke);
+                prevX = x;
+                prevY = y;
+            }
+            const float rad = arc[1] * kPi / 180.0f;
+            const float tipX = prevX - std::sin(rad) * dip(3.0);
+            const float tipY = prevY + std::cos(rad) * dip(3.0);
+            for (const float side : {-1.0f, 1.0f}) {
+                const float wingX = prevX + std::sin(rad) * dip(1.0) +
+                    std::cos(rad) * side * dip(3.4);
+                const float wingY = prevY - std::cos(rad) * dip(1.0) +
+                    std::sin(rad) * side * dip(3.4);
+                drawLine(tipX, tipY, wingX, wingY, textColor, stroke);
+            }
+        }
+        if (mode == AppController::RepeatMode::RepeatOne)
+            drawText(L"1",
+                     D2D1::RectF(cx - dip(8.0), cy - dip(9.0),
+                                 cx + dip(8.0), cy + dip(9.0)),
+                     m_formats.smallCenter.Get(), textColor);
         return;
     }
     if (button.id == ButtonId::Previous || button.id == ButtonId::Next) {
