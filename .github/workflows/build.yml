@@ -88,6 +88,21 @@ jobs:
           if (-not (Test-Path dist\skins\default.json)) {
             throw "发布包缺 skins\default.json"
           }
+          # 版本资源中文防乱码：.rc 按 UTF-8 读（/c 65001 + pragma），
+          # FileDescription/ProductName 必须是 “JT Player 静听”，
+          # 任务管理器进程名取的就是 FileDescription。期望值用码点拼，
+          # 不依赖本脚本自身的编码。静=U+9759，听=U+542C。
+          $vi = (Get-Item dist\JTPlayer.exe).VersionInfo
+          $expect = "JT Player " + [char]0x9759 + [char]0x542C
+          Write-Host "FileDescription: $($vi.FileDescription)"
+          Write-Host "ProductName: $($vi.ProductName)"
+          Write-Host "LegalCopyright: $($vi.LegalCopyright)"
+          if ($vi.FileDescription -ne $expect) {
+            throw "FileDescription 不是期望值，版本资源中文乱码"
+          }
+          if ($vi.ProductName -ne $expect) {
+            throw "ProductName 不是期望值，版本资源中文乱码"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

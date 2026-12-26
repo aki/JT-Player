@@ -1,3 +1,8 @@
+#pragma code_page(65001)
+// 上行必须在文件最前面：本文件是 UTF-8 无 BOM，rc.exe 默认按系统
+// ANSI 代码页读（CI 英文 runner 是 1252），不声明则“静听”的 UTF-8
+// 字节被误读，版本资源存成乱码，任务管理器进程名显示 “JT Player é™…”。
+// CMakeLists 另给 rc 传 /c 65001 双保险。C++ 的 /utf-8 管不到 rc。
 // JT Player exe 版本资源（W6）：CMake configure_file 按 PROJECT_VERSION
 // 生成 JTPlayer.rc，改版本只改 CMakeLists.txt 的 project() 一处。
 // 应用图标（耳朵声波，ID 1，Explorer/任务栏/托盘共用）：

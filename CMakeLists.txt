@@ -9,6 +9,12 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
     WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
 add_compile_options(/utf-8)
 
+# .rc 是 UTF-8 无 BOM，rc.exe 不吃上面的 /utf-8，默认按系统 ANSI
+# 代码页读会把版本资源中文存成乱码（任务管理器进程名 “JT Player é™…”）。
+# /c 65001 明确告诉 rc 按 UTF-8 读；JTPlayer.rc.in 首行另有
+# #pragma code_page(65001) 双保险，任一生效即可。
+set(CMAKE_RC_FLAGS "/c 65001")
+
 # 静态 CRT：单 exe 不依赖 VC++ 运行库
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
